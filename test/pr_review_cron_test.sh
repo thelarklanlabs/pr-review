@@ -6,7 +6,9 @@ test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 
 unset PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
-    PR_REVIEW_LABEL PR_REVIEW_MAX_FOLLOWUPS PR_REVIEW_MAX_FAILURES PR_REVIEW_TIMEOUT \
+    PR_REVIEW_LABEL PR_REVIEW_MAX_FOLLOWUPS PR_REVIEW_MAX_FAILURES \
+    PR_REVIEW_MAX_RATE_LIMIT_FAILURES PR_REVIEW_RETRY_BACKOFF_SECONDS \
+    PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS PR_REVIEW_TIMEOUT \
     PR_REVIEW_WORK_ROOT PR_REVIEW_PATH PR_REVIEW_GEMINI_DRIVER \
     PR_REVIEW_CODEX_MODEL PR_REVIEW_CODEX_EFFORT PR_REVIEW_CLAUDE_MODEL \
     PR_REVIEW_CLAUDE_EFFORT PR_REVIEW_ANTIGRAVITY_MODEL \
@@ -334,6 +336,7 @@ expected_scratch="$home_dir/.local/share/pr-review/work/prs/owner__repository__p
     fail "worktree was not checked out at exact PR head"
 assert_arg_pair "$provider_args" --add-dir "$expected_worktree" "Codex --add-dir did not include PR worktree"
 assert_arg_pair "$provider_args" "$expected_worktree" -- "Codex prompt separator missing"
+assert_arg_pair "$provider_args" --skip-git-repo-check --json "Codex did not request JSONL events"
 assert_arg_pair "$provider_args" --model gpt-6.2-sol "Codex model was not pinned to gpt-6.2-sol"
 assert_arg_pair "$provider_args" --config 'model_reasoning_effort="high"' \
     "Codex reasoning effort was not pinned"
@@ -799,6 +802,7 @@ for attempt in 1 2; do
         PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
         PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
         PR_REVIEW_MAX_FAILURES=2 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=0 \
         PR_REVIEW_ALERT_REPO=owner/pr-review \
         ALERT_LOG="$alert_log" \
         OPEN_ALERT_ISSUE_FILE="$open_alert_file" \
@@ -869,7 +873,289 @@ REVIEW_SUBMITTED="$review_marker" \
 [[ ! -e "$home_dir/.local/state/pr-review/last-alert-key" ]] ||
     fail "last-alert-key remained after closing the health alert issue"
 
-# 11. Config and missing-skill validation fail closed.
+# 11. Retry backoff defers retries without closing alerts, and rate-limit failures use their own cooldown and limit.
+rm -f -- "$review_marker" "$home_dir/.local/state/pr-review/provider-failures" \
+    "$home_dir/.local/state/pr-review/last-alert-key"
+backoff_calls="$test_dir/backoff-calls"
+: >"$alert_log"
+printf '[]\n' >"$open_alert_file"
+
+# Auth error opens an alert, schedules backoff, and keeps the alert open while deferred.
+if HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=codex \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_MAX_FAILURES=2 \
+    PR_REVIEW_RETRY_BACKOFF_SECONDS=600 \
+    PR_REVIEW_ALERT_REPO=owner/pr-review \
+    ALERT_LOG="$alert_log" \
+    OPEN_ALERT_ISSUE_FILE="$open_alert_file" \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_CALLS="$backoff_calls" \
+        "$project_dir/bin/pr-review-cron"; then
+    fail "first backoff failure run succeeded"
+fi
+[[ "$(cat "$backoff_calls")" == "1" ]] || fail "first backoff run did not invoke provider"
+[[ "$(grep -Fc 'create:' "$alert_log")" == 1 ]] || fail "auth failure did not create health alert"
+
+# Immediate next poll must defer without calling the provider or closing the alert.
+HOME="$home_dir" \
+PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+PR_REVIEW_PROVIDER=codex \
+PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+PR_REVIEW_MAX_FAILURES=2 \
+PR_REVIEW_RETRY_BACKOFF_SECONDS=600 \
+PR_REVIEW_ALERT_REPO=owner/pr-review \
+ALERT_LOG="$alert_log" \
+OPEN_ALERT_ISSUE_FILE="$open_alert_file" \
+PR_REVIEW_TIMEOUT=5s \
+PR_WATCH_ITEM=owner/another#8 \
+PR_WATCH_RECORD_STATE=0 \
+PR_META_FILE="$pr_meta_file" \
+REVIEW_SUBMITTED="$review_marker" \
+PROVIDER_CALLS="$backoff_calls" \
+    "$project_dir/bin/pr-review-cron"
+[[ "$(cat "$backoff_calls")" == "1" ]] || fail "provider ran again before retry backoff expired"
+[[ "$(grep -Fc 'close:' "$alert_log")" == 0 ]] || fail "health alert closed while item was deferred"
+grep -Fq "owner/another#8 at $another_head waiting for retry after" \
+    "$home_dir/.local/state/pr-review/cron.log" || fail "deferred retry was not logged"
+
+# Rate-limit failures classify as rate-limit, wait for cooldown, and use PR_REVIEW_MAX_RATE_LIMIT_FAILURES.
+rm -f -- "$home_dir/.local/state/pr-review/provider-failures" "$home_dir/.local/state/pr-review/last-alert-key"
+rate_calls="$test_dir/rate-calls"
+cat >"$fake_bin/claude" <<'EOF'
+#!/usr/bin/env bash
+count=0
+[[ ! -e "$PROVIDER_CALLS" ]] || read -r count <"$PROVIDER_CALLS"
+printf '%s\n' "$((count + 1))" >"$PROVIDER_CALLS"
+printf "You've hit your 5-hour limit - resets 4:40pm (America/Denver)\n"
+exit 1
+EOF
+chmod +x "$fake_bin/claude"
+
+# Attempt 1 with backoff > 0 schedules a rate-limit cooldown.
+if HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=claude \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CLAUDE_BIN="$fake_bin/claude" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_MAX_FAILURES=2 \
+    PR_REVIEW_MAX_RATE_LIMIT_FAILURES=3 \
+    PR_REVIEW_RETRY_BACKOFF_SECONDS=0 \
+    PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_CALLS="$rate_calls" \
+        "$project_dir/bin/pr-review-cron"; then
+    fail "rate-limited provider run succeeded"
+fi
+grep -Fq "owner/another#8 $another_head 1 " "$home_dir/.local/state/pr-review/provider-failures" ||
+    fail "rate-limit failure count was not recorded"
+grep -Fq " rate-limit 3" "$home_dir/.local/state/pr-review/provider-failures" ||
+    fail "rate-limit kind and applied limit were not recorded"
+
+# Next immediate poll defers during rate-limit cooldown.
+HOME="$home_dir" \
+PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+PR_REVIEW_PROVIDER=claude \
+PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+PR_REVIEW_CLAUDE_BIN="$fake_bin/claude" \
+PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+PR_REVIEW_MAX_FAILURES=2 \
+PR_REVIEW_MAX_RATE_LIMIT_FAILURES=3 \
+PR_REVIEW_RETRY_BACKOFF_SECONDS=0 \
+PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
+PR_REVIEW_TIMEOUT=5s \
+PR_WATCH_ITEM=owner/another#8 \
+PR_WATCH_RECORD_STATE=0 \
+PR_META_FILE="$pr_meta_file" \
+REVIEW_SUBMITTED="$review_marker" \
+PROVIDER_CALLS="$rate_calls" \
+    "$project_dir/bin/pr-review-cron"
+[[ "$(cat "$rate_calls")" == "1" ]] || fail "rate-limited item retried before cooldown expired"
+
+# Expire cooldown twice: attempt 2 must still not pause even though PR_REVIEW_MAX_FAILURES=2,
+# and attempt 3 reaches PR_REVIEW_MAX_RATE_LIMIT_FAILURES=3 and pauses.
+printf 'owner/another#8 %s 1 0 rate-limit\n' "$another_head" >"$home_dir/.local/state/pr-review/provider-failures"
+for rl_attempt in 2 3; do
+    if HOME="$home_dir" \
+        PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=claude \
+        PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_CLAUDE_BIN="$fake_bin/claude" \
+        PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_REVIEW_MAX_FAILURES=2 \
+        PR_REVIEW_MAX_RATE_LIMIT_FAILURES=3 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=0 \
+        PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=0 \
+        PR_REVIEW_TIMEOUT=5s \
+        PR_WATCH_ITEM=owner/another#8 \
+        PR_WATCH_RECORD_STATE=0 \
+        PR_META_FILE="$pr_meta_file" \
+        REVIEW_SUBMITTED="$review_marker" \
+        PROVIDER_CALLS="$rate_calls" \
+            "$project_dir/bin/pr-review-cron"; then
+        fail "rate-limited attempt $rl_attempt succeeded"
+    fi
+done
+[[ "$(cat "$rate_calls")" == "3" ]] || fail "rate-limit retries did not reach PR_REVIEW_MAX_RATE_LIMIT_FAILURES"
+grep -Fq 'ESCALATE: owner/another#8 failed 3 consecutive attempt(s)' \
+    "$home_dir/.local/state/pr-review/cron.log" || fail "rate-limit failures did not escalate at max limit"
+
+# Quota-related review prose (in JSONL items or stderr) followed by a non-quota error must not classify as rate-limit.
+rm -f -- "$home_dir/.local/state/pr-review/provider-failures" "$home_dir/.local/state/pr-review/last-alert-key"
+cat >"$fake_bin/codex" <<'EOF'
+#!/usr/bin/env bash
+case "${FAKE_MODE:-timeout}" in
+    timeout)
+        printf 'The rate-limit handling is part of this diff.\n' >&2
+        exit 124
+        ;;
+    stderr-mixed)
+        printf 'The rate-limit handling is part of this diff.\n' >&2
+        printf 'ERROR: upstream connection closed\n' >&2
+        exit 1
+        ;;
+    jsonl-mixed)
+        printf '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"The rate-limit handling is part of this diff.\\nERROR: rate-limit"}}\n'
+        printf '{"type":"turn.failed","error":{"message":"upstream connection closed"}}\n'
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$fake_bin/codex"
+
+for non_quota_mode in timeout stderr-mixed jsonl-mixed; do
+    rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
+    if HOME="$home_dir" \
+        PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=codex \
+        PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+        PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_REVIEW_MAX_FAILURES=3 \
+        PR_REVIEW_MAX_RATE_LIMIT_FAILURES=6 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=60 \
+        PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=3600 \
+        PR_REVIEW_TIMEOUT=5s \
+        PR_WATCH_ITEM=owner/another#8 \
+        PR_WATCH_RECORD_STATE=0 \
+        PR_META_FILE="$pr_meta_file" \
+        REVIEW_SUBMITTED="$review_marker" \
+        FAKE_MODE="$non_quota_mode" \
+            "$project_dir/bin/pr-review-cron"; then
+        fail "non-quota failure ($non_quota_mode) succeeded"
+    fi
+    grep -Fq " error 3" "$home_dir/.local/state/pr-review/provider-failures" ||
+        fail "review prose mentioning rate-limit misclassified $non_quota_mode as rate-limit"
+done
+
+# Structured Codex JSONL turn.failed quota event (including multiline) and stderr ERROR 429 both classify as rate-limit.
+for quota_mode in jsonl-quota jsonl-multiline stderr-429; do
+    rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
+    cat >"$fake_bin/codex" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$FAKE_QUOTA_MODE" == "jsonl-quota" ]]; then
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"Checking PR"}}\n'
+    printf '{"type":"turn.failed","error":{"message":"You\x27ve hit your usage limit"}}\n'
+elif [[ "$FAKE_QUOTA_MODE" == "jsonl-multiline" ]]; then
+    printf '{"type":"turn.failed","error":{"message":"HTTP/1.1 429 Too Many Requests\\nbody detail line"}}\n'
+else
+    printf 'ERROR: HTTP/1.1 429 Too Many Requests\n' >&2
+fi
+exit 1
+EOF
+    chmod +x "$fake_bin/codex"
+    if HOME="$home_dir" \
+        PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=codex \
+        PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+        PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_REVIEW_MAX_FAILURES=3 \
+        PR_REVIEW_MAX_RATE_LIMIT_FAILURES=4 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=60 \
+        PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
+        PR_REVIEW_TIMEOUT=5s \
+        PR_WATCH_ITEM=owner/another#8 \
+        PR_WATCH_RECORD_STATE=0 \
+        PR_META_FILE="$pr_meta_file" \
+        REVIEW_SUBMITTED="$review_marker" \
+        FAKE_QUOTA_MODE="$quota_mode" \
+            "$project_dir/bin/pr-review-cron"; then
+        fail "$quota_mode failure succeeded"
+    fi
+    grep -Fq " rate-limit 4" "$home_dir/.local/state/pr-review/provider-failures" ||
+        fail "$quota_mode did not classify as rate-limit with persisted limit"
+done
+
+# Antigravity (gemini default driver) AGY_ERROR: diagnostics distinguish quota exhaustion from ordinary errors.
+cat >"$fake_bin/agy" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$FAKE_AGY_MODE" == "quota" ]]; then
+    printf 'AGY_ERROR: RESOURCE_EXHAUSTED: model quota exceeded\n' >&2
+else
+    printf 'The rate-limit handling is part of this diff.\n'
+    printf 'AGY_ERROR: INTERNAL: backend disconnected\n' >&2
+fi
+exit 3
+EOF
+chmod +x "$fake_bin/agy"
+
+for agy_case in quota:rate-limit:4 other:error:3; do
+    IFS=: read -r agy_mode expected_kind expected_limit <<<"$agy_case"
+    rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
+    if HOME="$home_dir" \
+        PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=gemini \
+        PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_GEMINI_BIN="$fake_bin/agy" \
+        PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_REVIEW_MAX_FAILURES=3 \
+        PR_REVIEW_MAX_RATE_LIMIT_FAILURES=4 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=60 \
+        PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
+        PR_REVIEW_TIMEOUT=5s \
+        PR_WATCH_ITEM=owner/another#8 \
+        PR_WATCH_RECORD_STATE=0 \
+        PR_META_FILE="$pr_meta_file" \
+        REVIEW_SUBMITTED="$review_marker" \
+        FAKE_AGY_MODE="$agy_mode" \
+            "$project_dir/bin/pr-review-cron"; then
+        fail "agy $agy_mode failure succeeded"
+    fi
+    grep -Fq " $expected_kind $expected_limit" "$home_dir/.local/state/pr-review/provider-failures" ||
+        fail "agy $agy_mode did not classify as $expected_kind $expected_limit"
+done
+
+# 12. Config and missing-skill validation fail closed.
+if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RETRY_BACKOFF_SECONDS=-1 \
+    "$project_dir/bin/pr-review-cron" 2>/dev/null; then
+    fail "negative retry backoff was accepted"
+fi
+
+if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=abc \
+    "$project_dir/bin/pr-review-cron" 2>/dev/null; then
+    fail "non-numeric rate-limit backoff was accepted"
+fi
+
+if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_MAX_RATE_LIMIT_FAILURES=0 \
+    "$project_dir/bin/pr-review-cron" 2>/dev/null; then
+    fail "zero max rate-limit failures was accepted"
+fi
+
 if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_SKILL_DIR="$test_dir/missing-skill" \
     PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" "$project_dir/bin/pr-review-cron" 2>/dev/null; then
     fail "missing review skill directory was accepted"

@@ -221,16 +221,47 @@ check_runner() {
 check_failures() {
     local file="$state_root/pr-review/provider-failures"
     local max="${PR_REVIEW_MAX_FAILURES:-3}"
+    local max_rate_limit="${PR_REVIEW_MAX_RATE_LIMIT_FAILURES:-6}"
     if [[ ! -s "$file" ]]; then
         report OK failures "no failed review attempts"
         return
     fi
 
-    local paused retrying
-    paused=$(awk -v max="$max" '$3 >= max { printf "%s%s@%s", sep, $1, substr($2, 1, 7); sep = ", " }' "$file")
-    retrying=$(awk -v max="$max" '$3 < max { n++ } END { print n + 0 }' "$file")
+    local paused paused_limit paused_rate_limit paused_rl_limit retrying
+    local -a summary=()
+    mapfile -t summary < <(awk -v max="$max" -v max_rl="$max_rate_limit" '
+        NF >= 3 && $3 ~ /^[0-9]+$/ {
+            kind = ($5 != "") ? $5 : "error"
+            limit = ($6 ~ /^[1-9][0-9]*$/) ? $6 + 0 : (kind == "rate-limit" ? max_rl + 0 : max + 0)
+            if ($3 + 0 >= limit) {
+                entry = $1 "@" substr($2, 1, 7)
+                if (kind == "rate-limit") {
+                    paused_rl = paused_rl (paused_rl ? ", " : "") entry
+                    if (rl_limit == "") rl_limit = limit
+                    else if (rl_limit != limit) rl_limit = "repeated"
+                } else {
+                    paused = paused (paused ? ", " : "") entry
+                    if (err_limit == "") err_limit = limit
+                    else if (err_limit != limit) err_limit = "repeated"
+                }
+            } else {
+                retrying++
+            }
+        }
+        END {
+            printf "%s\n%s\n%s\n%s\n%d\n", paused, err_limit, paused_rl, rl_limit, retrying + 0
+        }
+    ' "$file")
+    paused="${summary[0]:-}"
+    paused_limit="${summary[1]:-}"
+    paused_rate_limit="${summary[2]:-}"
+    paused_rl_limit="${summary[3]:-}"
+    retrying="${summary[4]:-0}"
     if [[ -n "$paused" ]]; then
-        report WARN failures "paused after $max failed attempts: $paused; remove the line from $file to retry"
+        report WARN failures "paused after $paused_limit failed attempts: $paused; remove the line from $file to retry"
+    fi
+    if [[ -n "$paused_rate_limit" ]]; then
+        report WARN failures "paused after $paused_rl_limit rate-limit attempts: $paused_rate_limit; remove the line from $file to retry"
     fi
     if ((retrying > 0)); then
         report WARN failures "$retrying pull request(s) with failed attempts that will retry"

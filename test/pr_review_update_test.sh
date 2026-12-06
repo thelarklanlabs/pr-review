@@ -30,6 +30,11 @@ cat >"$upstream_work/scripts/verify.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ ! -e "$UPDATE_VERIFY_FAIL" ]] || exit 42
+if [[ -n "${PR_REVIEW_ROLE:-}" || -n "${PR_REVIEW_UPDATE_SOURCE:-}" ]]; then
+    printf 'leaked PR_REVIEW env: role=%s source=%s\n' \
+        "${PR_REVIEW_ROLE:-}" "${PR_REVIEW_UPDATE_SOURCE:-}" >&2
+    exit 43
+fi
 printf 'verify\n' >>"$UPDATE_TRACE"
 EOF
 cat >"$upstream_work/install.sh" <<'EOF'

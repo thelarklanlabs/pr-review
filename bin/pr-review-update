@@ -151,7 +151,14 @@ verify_dir=$(mktemp -d "${TMPDIR:-/tmp}/pr-review-verify.XXXXXXXX")
 git -C "$source_dir" archive --format=tar "$candidate" | tar -x -C "$verify_dir"
 [[ -f "$verify_dir/scripts/verify.sh" ]] || fail "candidate $candidate is missing scripts/verify.sh"
 [[ -f "$verify_dir/install.sh" ]] || fail "candidate $candidate is missing install.sh"
-if ! (cd -- "$verify_dir" && bash scripts/verify.sh); then
+# Scrub role and quorum environment variables so candidate tests do not inherit host settings.
+if ! (
+    cd -- "$verify_dir"
+    for var in "${!PR_REVIEW_@}" "${!QUORUM_@}"; do
+        unset "$var"
+    done
+    bash scripts/verify.sh
+); then
     fail "verification failed for $candidate; source stays at $current"
 fi
 rm -rf -- "$verify_dir"
