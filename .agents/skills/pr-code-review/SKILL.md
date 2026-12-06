@@ -44,13 +44,16 @@ Classify each finding in this order:
 1. A finding is blocking if it has one of these impacts, however rare the trigger:
    - A security risk, for example a leaked secret, a permission bypass, or unsafe shell input.
    - Data that can be lost or corrupted.
-   - A required build, test, or check that fails.
+   - A required build, test, or check that fails on the files, tests, or realistic inputs of the repository.
+     A failure on a synthetic fixture for syntax or features that the repository does not use is not in this class.
+     Put that failure in `Non-blocking notes`.
 2. Otherwise, a finding is blocking if a user or a scheduled job meets it in normal use or with a likely configuration.
    This includes a documented behavior that fails in normal use.
 3. All other findings are non-blocking. These are examples:
    - The failure needs a contrived setup, for example an unusual manual edit of a managed file, crontab, or config.
    - The failure needs a narrow race between independent processes.
    - No realistic input reaches an untested path.
+   - A linter or checker fails only on a synthetic edge-case input that no file of the repository or normal workflow contains.
    - The finding is about style, names, or a cleaner design.
 
 For step 2, if you are not sure, ask: "Will the owner meet this failure in normal use of the tool?"

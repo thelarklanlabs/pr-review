@@ -782,9 +782,11 @@ while IFS= read -r item; do
     if [[ -f "$baseline_file" ]]; then
         IFS=$'\t' read -r baseline_id baseline_ref baseline_merge_base <"$baseline_file" || true
     fi
+    # A clean merge of the base branch moves the merge base but keeps the prior
+    # review commit in the history, so the delta review stays valid. A rebase or
+    # force-push breaks that ancestry and falls back to rebased-re-review.
     if [[ -n "$prior_review_commit" && -n "$merge_base" &&
         "$prior_review_id" == "$baseline_id" && "$base_ref" == "$baseline_ref" &&
-        "$merge_base" == "$baseline_merge_base" &&
         ( "$prior_review_state" == "APPROVED" || "$prior_review_state" == "CHANGES_REQUESTED" ||
           "$prior_review_state" == "APPROVED (dismissed on push)" ) ]]; then
         if [[ "$prior_review_commit" == "$current_head" ]]; then
@@ -800,6 +802,12 @@ while IFS= read -r item; do
             delta_stat=$(git -C "$pr_worktree" diff --stat "$diff_range" 2>/dev/null | head -n 40 || true)
             delta_summary=$(printf 'Commits since prior review: %s\nDelta diffstat (%s):\n%s' \
                 "$delta_commit_count" "$diff_range" "${delta_stat:-none}")
+            if [[ -n "$baseline_merge_base" && "$merge_base" != "$baseline_merge_base" ]]; then
+                own_commit_count=$(git -C "$pr_worktree" rev-list --count "$diff_range" \
+                    --not "refs/pr-review/bases/$number" 2>/dev/null || printf '0')
+                delta_summary=$(printf '%s\nBase branch merged since prior review: origin/%s changes are in the delta range but are not part of this pull request.\nPull-request commits since prior review (excluding base-branch commits): %s\nList them with: git log --oneline %s --not refs/pr-review/bases/%s' \
+                    "$delta_summary" "$base_ref" "$own_commit_count" "$diff_range" "$number")
+            fi
         else
             review_mode="rebased-re-review"
             branch_body="$skill_first_pass_body"
