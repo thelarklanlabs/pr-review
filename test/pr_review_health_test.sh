@@ -3,6 +3,13 @@
 # shellcheck disable=SC2016
 set -euo pipefail
 
+unset PR_REVIEW_ROLE PR_REVIEW_HEALTH_REPO PR_REVIEW_HEALTH_UPSTREAM \
+    PR_REVIEW_HEALTH_MAX_IDLE PR_REVIEW_HEALTH_UPDATER_MAX_AGE \
+    PR_REVIEW_HEALTH_REVIEW_MAX PR_REVIEW_HEALTH_REGISTRY \
+    PR_REVIEW_MAX_FAILURES PR_REVIEW_MAX_RATE_LIMIT_FAILURES \
+    PR_REVIEW_PROVIDER PR_REVIEW_REVIEWER PR_REVIEW_GEMINI_DRIVER \
+    PR_REVIEW_PATH QUORUM_CONFIG_FILE QUORUM_CONFIG_FILES XDG_STATE_HOME
+
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 test_dir=$(mktemp -d)
 review_pid=""
@@ -257,11 +264,15 @@ assert_contains "$output" 'FAIL runner    run in progress has not written its lo
 stop_fake_runner
 write_clean_run
 
-# 7. Paused and retrying pull requests are warnings.
+# 7. Paused and retrying pull requests are warnings, including rate-limit cooldown records.
 printf 'thelarklanlabs/example#7 64cf1701234 3\nthelarklanlabs/example#8 aaaaaaa1111 1\n' >"$failure_file"
 run_health || fail "failure records must only warn"
 assert_contains "$output" 'WARN failures  paused after 3 failed attempts: thelarklanlabs/example#7@64cf170' "paused review missing"
 assert_contains "$output" 'WARN failures  1 pull request(s) with failed attempts that will retry' "retry count missing"
+printf 'thelarklanlabs/example#9 bbbbbbb2222 4 9999999999 rate-limit\nthelarklanlabs/example#10 ccccccc3333 6 9999999999 rate-limit\n' >"$failure_file"
+run_health || fail "rate-limit failure records must only warn"
+assert_contains "$output" 'WARN failures  paused after 6 rate-limit attempts: thelarklanlabs/example#10@ccccccc' "rate-limit paused review missing"
+assert_contains "$output" 'WARN failures  1 pull request(s) with failed attempts that will retry' "rate-limit retry count missing"
 : >"$failure_file"
 
 # 8. A wrong or missing GitHub login fails.

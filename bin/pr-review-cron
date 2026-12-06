@@ -44,6 +44,24 @@ if [[ ! "$max_failures" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 
+max_rate_limit_failures="${PR_REVIEW_MAX_RATE_LIMIT_FAILURES:-6}"
+if [[ ! "$max_rate_limit_failures" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_MAX_RATE_LIMIT_FAILURES must be a positive integer\n' >&2
+    exit 2
+fi
+
+retry_backoff="${PR_REVIEW_RETRY_BACKOFF_SECONDS:-900}"
+if [[ ! "$retry_backoff" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_RETRY_BACKOFF_SECONDS must be a non-negative integer\n' >&2
+    exit 2
+fi
+
+rate_limit_backoff="${PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS:-3600}"
+if [[ ! "$rate_limit_backoff" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS must be a non-negative integer\n' >&2
+    exit 2
+fi
+
 cleanup_interval="${PR_REVIEW_CLEANUP_INTERVAL_SECONDS:-3600}"
 if [[ ! "$cleanup_interval" =~ ^(0|[1-9][0-9]*)$ ]]; then
     printf 'pr-review-cron: PR_REVIEW_CLEANUP_INTERVAL_SECONDS must be a non-negative integer\n' >&2
@@ -165,21 +183,28 @@ commit_item_state() {
     sort -u -o "$state_file" -- "$state_file"
 }
 
-failure_count() {
+failure_state() {
     local item="$1" head="$2"
     awk -v item="$item" -v head="$head" '
-        $1 == item && $2 == head { print $3; found = 1; exit }
-        END { if (!found) print 0 }
+        $1 == item && $2 == head {
+            count = ($3 ~ /^[0-9]+$/) ? $3 : 0
+            next_retry = ($4 ~ /^[0-9]+$/) ? $4 : 0
+            kind = ($5 != "") ? $5 : "error"
+            printf "%s %s %s\n", count, next_retry, kind
+            found = 1
+            exit
+        }
+        END { if (!found) printf "0 0 error\n" }
     ' "$failure_file"
 }
 
 record_failure() {
-    local item="$1" head="$2" count
-    count=$(failure_count "$item" "$head")
+    local item="$1" head="$2" kind="$3" next_retry="$4" count _next _kind
+    read -r count _next _kind < <(failure_state "$item" "$head")
     count=$((count + 1))
     awk -v item="$item" -v head="$head" \
         '!($1 == item && $2 == head)' "$failure_file" >"$failure_next"
-    printf '%s %s %s\n' "$item" "$head" "$count" >>"$failure_next"
+    printf '%s %s %s %s %s\n' "$item" "$head" "$count" "$next_retry" "$kind" >>"$failure_next"
     mv -f -- "$failure_next" "$failure_file"
     printf '%s\n' "$count"
 }
@@ -610,10 +635,12 @@ prune_inactive_failures
 processed=0
 failed=0
 paused=0
+deferred=0
 auth_alert=0
 declare -a alert_reasons=()
 declare -a alert_lines=()
 auth_pattern='Failed to authenticate|Failed to refresh token|sign-in can end|claude auth login|Please log out and sign in again|token expired|invalid_jwt'
+rate_limit_pattern='hit your .*limit|usage limit|rate[ -]?limit|too many requests|HTTP[/ ]429|status[=: ]429|overloaded_error'
 
 while IFS= read -r item; do
     [[ -n "$item" ]] || continue
@@ -664,11 +691,24 @@ while IFS= read -r item; do
     earlier_change_requests="${before_review[6]:-0}"
 
     prune_other_heads "$item" "$current_head"
-    attempt_count=$(failure_count "$item" "$current_head")
-    if ((attempt_count >= max_failures)); then
+    read -r attempt_count next_retry failure_kind < <(failure_state "$item" "$current_head")
+    item_max_failures="$max_failures"
+    if [[ "$failure_kind" == "rate-limit" ]]; then
+        item_max_failures="$max_rate_limit_failures"
+    fi
+    if ((attempt_count >= item_max_failures)); then
         paused=$((paused + 1))
         printf '[%s] %s at %s remains paused after %s unconfirmed attempt(s)\n' \
             "$(date --iso-8601=seconds)" "$item" "$current_head" "$attempt_count"
+        continue
+    fi
+    now=$(date +%s)
+    if ((attempt_count > 0 && next_retry > now)); then
+        deferred=$((deferred + 1))
+        next_retry_iso=$(date --iso-8601=seconds -d "@$next_retry")
+        printf '[%s] %s at %s waiting for retry after %s (%s, attempt %s/%s)\n' \
+            "$(date --iso-8601=seconds)" "$item" "$current_head" "$next_retry_iso" \
+            "$failure_kind" "$attempt_count" "$item_max_failures"
         continue
     fi
 
@@ -764,8 +804,10 @@ while IFS= read -r item; do
     set -e
     cat -- "$provider_out"
 
+    item_auth_alert=0
     if grep -Eiq "$auth_pattern" "$provider_out"; then
         auth_alert=1
+        item_auth_alert=1
         auth_line=$(grep -Eim 1 "$auth_pattern" "$provider_out" | cut -c 1-200)
         alert_reasons+=("auth:$provider")
         alert_lines+=("- Authentication diagnostic for \`$provider\`: \`$auth_line\`")
@@ -795,7 +837,20 @@ while IFS= read -r item; do
             "$(date --iso-8601=seconds)" "$after_review_id" "$item" "$after_head"
     else
         failed=$((failed + 1))
-        attempt_count=$(record_failure "$item" "$current_head")
+        next_attempt=$((attempt_count + 1))
+        failure_kind="error"
+        item_max_failures="$max_failures"
+        retry_delay=$((retry_backoff * next_attempt))
+        if ((item_auth_alert == 0)) && grep -Eiq "$rate_limit_pattern" "$provider_out"; then
+            failure_kind="rate-limit"
+            item_max_failures="$max_rate_limit_failures"
+            retry_delay="$rate_limit_backoff"
+        fi
+        next_retry=0
+        if ((next_attempt < item_max_failures && retry_delay > 0)); then
+            next_retry=$(( $(date +%s) + retry_delay ))
+        fi
+        attempt_count=$(record_failure "$item" "$current_head" "$failure_kind" "$next_retry")
         if ((after_head_status != 0 || after_review_status != 0)); then
             printf 'pr-review-cron: confirmation query failed for %s (head-status=%s, review-status=%s)\n' \
                 "$item" "$after_head_status" "$after_review_status"
@@ -803,12 +858,17 @@ while IFS= read -r item; do
         printf 'pr-review-cron: %s was not confirmed (provider=%s, before=%s, after=%s, head=%s)\n' \
             "$item" "$provider_status" "${before_review_id:-none}" "${after_review_id:-none}" \
             "${after_head:-unknown}"
-        if ((attempt_count >= max_failures)); then
+        if ((attempt_count >= item_max_failures)); then
             commit_item_state "$item"
             printf 'pr-review-cron: ESCALATE: %s failed %s consecutive attempt(s) at %s; automatic retries paused\n' \
                 "$item" "$attempt_count" "$current_head"
             alert_reasons+=("escalate:$item@$current_head")
             alert_lines+=("- Review paused after $attempt_count failure(s): $item at \`$current_head\`")
+        elif ((next_retry > 0)); then
+            next_retry_iso=$(date --iso-8601=seconds -d "@$next_retry")
+            printf '[%s] %s at %s (%s) retry %s/%s scheduled after %s\n' \
+                "$(date --iso-8601=seconds)" "$item" "$current_head" "$failure_kind" \
+                "$attempt_count" "$item_max_failures" "$next_retry_iso"
         fi
     fi
 done <"$work_file"
@@ -819,10 +879,15 @@ if (( ${#alert_reasons[@]} > 0 )); then
     alert_fingerprint=$(printf '%s\n' "${alert_reasons[@]}" | LC_ALL=C sort -u | paste -sd ',' -)
     alert_summary=$(printf '%s\n' "${alert_lines[@]}" | awk '!seen[$0]++')
     emit_health_alert "$alert_fingerprint" "$alert_summary"
-elif (( failed == 0 && paused == 0 && auth_alert == 0 )); then
+elif (( failed == 0 && paused == 0 && deferred == 0 && auth_alert == 0 )); then
     resolve_health_alert
 fi
 
-printf '[%s] %s watcher finished: %s confirmed, %s failed, %s paused\n' \
-    "$(date --iso-8601=seconds)" "$provider" "$processed" "$failed" "$paused"
+if (( deferred > 0 )); then
+    printf '[%s] %s watcher finished: %s confirmed, %s failed, %s paused, %s deferred\n' \
+        "$(date --iso-8601=seconds)" "$provider" "$processed" "$failed" "$paused" "$deferred"
+else
+    printf '[%s] %s watcher finished: %s confirmed, %s failed, %s paused\n' \
+        "$(date --iso-8601=seconds)" "$provider" "$processed" "$failed" "$paused"
+fi
 (( failed == 0 ))

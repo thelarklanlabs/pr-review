@@ -6,7 +6,9 @@ test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 
 unset PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
-    PR_REVIEW_LABEL PR_REVIEW_MAX_FOLLOWUPS PR_REVIEW_MAX_FAILURES PR_REVIEW_TIMEOUT \
+    PR_REVIEW_LABEL PR_REVIEW_MAX_FOLLOWUPS PR_REVIEW_MAX_FAILURES \
+    PR_REVIEW_MAX_RATE_LIMIT_FAILURES PR_REVIEW_RETRY_BACKOFF_SECONDS \
+    PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS PR_REVIEW_TIMEOUT \
     PR_REVIEW_WORK_ROOT PR_REVIEW_PATH PR_REVIEW_GEMINI_DRIVER \
     PR_REVIEW_CODEX_MODEL PR_REVIEW_CODEX_EFFORT PR_REVIEW_CLAUDE_MODEL \
     PR_REVIEW_CLAUDE_EFFORT PR_REVIEW_ANTIGRAVITY_MODEL \
@@ -799,6 +801,7 @@ for attempt in 1 2; do
         PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
         PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
         PR_REVIEW_MAX_FAILURES=2 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=0 \
         PR_REVIEW_ALERT_REPO=owner/pr-review \
         ALERT_LOG="$alert_log" \
         OPEN_ALERT_ISSUE_FILE="$open_alert_file" \
@@ -869,7 +872,163 @@ REVIEW_SUBMITTED="$review_marker" \
 [[ ! -e "$home_dir/.local/state/pr-review/last-alert-key" ]] ||
     fail "last-alert-key remained after closing the health alert issue"
 
-# 11. Config and missing-skill validation fail closed.
+# 11. Retry backoff defers retries without closing alerts, and rate-limit failures use their own cooldown and limit.
+rm -f -- "$review_marker" "$home_dir/.local/state/pr-review/provider-failures" \
+    "$home_dir/.local/state/pr-review/last-alert-key"
+backoff_calls="$test_dir/backoff-calls"
+: >"$alert_log"
+printf '[]\n' >"$open_alert_file"
+
+# Auth error opens an alert, schedules backoff, and keeps the alert open while deferred.
+if HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=codex \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_MAX_FAILURES=2 \
+    PR_REVIEW_RETRY_BACKOFF_SECONDS=600 \
+    PR_REVIEW_ALERT_REPO=owner/pr-review \
+    ALERT_LOG="$alert_log" \
+    OPEN_ALERT_ISSUE_FILE="$open_alert_file" \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_CALLS="$backoff_calls" \
+        "$project_dir/bin/pr-review-cron"; then
+    fail "first backoff failure run succeeded"
+fi
+[[ "$(cat "$backoff_calls")" == "1" ]] || fail "first backoff run did not invoke provider"
+[[ "$(grep -Fc 'create:' "$alert_log")" == 1 ]] || fail "auth failure did not create health alert"
+
+# Immediate next poll must defer without calling the provider or closing the alert.
+HOME="$home_dir" \
+PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+PR_REVIEW_PROVIDER=codex \
+PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+PR_REVIEW_MAX_FAILURES=2 \
+PR_REVIEW_RETRY_BACKOFF_SECONDS=600 \
+PR_REVIEW_ALERT_REPO=owner/pr-review \
+ALERT_LOG="$alert_log" \
+OPEN_ALERT_ISSUE_FILE="$open_alert_file" \
+PR_REVIEW_TIMEOUT=5s \
+PR_WATCH_ITEM=owner/another#8 \
+PR_WATCH_RECORD_STATE=0 \
+PR_META_FILE="$pr_meta_file" \
+REVIEW_SUBMITTED="$review_marker" \
+PROVIDER_CALLS="$backoff_calls" \
+    "$project_dir/bin/pr-review-cron"
+[[ "$(cat "$backoff_calls")" == "1" ]] || fail "provider ran again before retry backoff expired"
+[[ "$(grep -Fc 'close:' "$alert_log")" == 0 ]] || fail "health alert closed while item was deferred"
+grep -Fq "owner/another#8 at $another_head waiting for retry after" \
+    "$home_dir/.local/state/pr-review/cron.log" || fail "deferred retry was not logged"
+
+# Rate-limit failures classify as rate-limit, wait for cooldown, and use PR_REVIEW_MAX_RATE_LIMIT_FAILURES.
+rm -f -- "$home_dir/.local/state/pr-review/provider-failures" "$home_dir/.local/state/pr-review/last-alert-key"
+rate_calls="$test_dir/rate-calls"
+cat >"$fake_bin/claude" <<'EOF'
+#!/usr/bin/env bash
+count=0
+[[ ! -e "$PROVIDER_CALLS" ]] || read -r count <"$PROVIDER_CALLS"
+printf '%s\n' "$((count + 1))" >"$PROVIDER_CALLS"
+printf "You've hit your 5-hour limit - resets 4:40pm (America/Denver)\n"
+exit 1
+EOF
+chmod +x "$fake_bin/claude"
+
+# Attempt 1 with backoff > 0 schedules a rate-limit cooldown.
+if HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=claude \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CLAUDE_BIN="$fake_bin/claude" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_MAX_FAILURES=2 \
+    PR_REVIEW_MAX_RATE_LIMIT_FAILURES=3 \
+    PR_REVIEW_RETRY_BACKOFF_SECONDS=0 \
+    PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_CALLS="$rate_calls" \
+        "$project_dir/bin/pr-review-cron"; then
+    fail "rate-limited provider run succeeded"
+fi
+grep -Fq "owner/another#8 $another_head 1 " "$home_dir/.local/state/pr-review/provider-failures" ||
+    fail "rate-limit failure count was not recorded"
+grep -Fq " rate-limit" "$home_dir/.local/state/pr-review/provider-failures" ||
+    fail "rate-limit kind was not recorded"
+
+# Next immediate poll defers during rate-limit cooldown.
+HOME="$home_dir" \
+PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+PR_REVIEW_PROVIDER=claude \
+PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+PR_REVIEW_CLAUDE_BIN="$fake_bin/claude" \
+PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+PR_REVIEW_MAX_FAILURES=2 \
+PR_REVIEW_MAX_RATE_LIMIT_FAILURES=3 \
+PR_REVIEW_RETRY_BACKOFF_SECONDS=0 \
+PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
+PR_REVIEW_TIMEOUT=5s \
+PR_WATCH_ITEM=owner/another#8 \
+PR_WATCH_RECORD_STATE=0 \
+PR_META_FILE="$pr_meta_file" \
+REVIEW_SUBMITTED="$review_marker" \
+PROVIDER_CALLS="$rate_calls" \
+    "$project_dir/bin/pr-review-cron"
+[[ "$(cat "$rate_calls")" == "1" ]] || fail "rate-limited item retried before cooldown expired"
+
+# Expire cooldown twice: attempt 2 must still not pause even though PR_REVIEW_MAX_FAILURES=2,
+# and attempt 3 reaches PR_REVIEW_MAX_RATE_LIMIT_FAILURES=3 and pauses.
+printf 'owner/another#8 %s 1 0 rate-limit\n' "$another_head" >"$home_dir/.local/state/pr-review/provider-failures"
+for rl_attempt in 2 3; do
+    if HOME="$home_dir" \
+        PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=claude \
+        PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_CLAUDE_BIN="$fake_bin/claude" \
+        PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_REVIEW_MAX_FAILURES=2 \
+        PR_REVIEW_MAX_RATE_LIMIT_FAILURES=3 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=0 \
+        PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=0 \
+        PR_REVIEW_TIMEOUT=5s \
+        PR_WATCH_ITEM=owner/another#8 \
+        PR_WATCH_RECORD_STATE=0 \
+        PR_META_FILE="$pr_meta_file" \
+        REVIEW_SUBMITTED="$review_marker" \
+        PROVIDER_CALLS="$rate_calls" \
+            "$project_dir/bin/pr-review-cron"; then
+        fail "rate-limited attempt $rl_attempt succeeded"
+    fi
+done
+[[ "$(cat "$rate_calls")" == "3" ]] || fail "rate-limit retries did not reach PR_REVIEW_MAX_RATE_LIMIT_FAILURES"
+grep -Fq 'ESCALATE: owner/another#8 failed 3 consecutive attempt(s)' \
+    "$home_dir/.local/state/pr-review/cron.log" || fail "rate-limit failures did not escalate at max limit"
+
+# 12. Config and missing-skill validation fail closed.
+if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RETRY_BACKOFF_SECONDS=-1 \
+    "$project_dir/bin/pr-review-cron" 2>/dev/null; then
+    fail "negative retry backoff was accepted"
+fi
+
+if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=abc \
+    "$project_dir/bin/pr-review-cron" 2>/dev/null; then
+    fail "non-numeric rate-limit backoff was accepted"
+fi
+
+if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_MAX_RATE_LIMIT_FAILURES=0 \
+    "$project_dir/bin/pr-review-cron" 2>/dev/null; then
+    fail "zero max rate-limit failures was accepted"
+fi
+
 if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_SKILL_DIR="$test_dir/missing-skill" \
     PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" "$project_dir/bin/pr-review-cron" 2>/dev/null; then
     fail "missing review skill directory was accepted"
