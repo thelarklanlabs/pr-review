@@ -498,7 +498,7 @@ run_provider() {
             codex_model="${PR_REVIEW_CODEX_MODEL:-gpt-6.2-sol}"
             codex_effort="${PR_REVIEW_CODEX_EFFORT:-high}"
             codex_args=(
-                exec --ephemeral --approve-for-me --skip-git-repo-check
+                exec --ephemeral --approve-for-me --skip-git-repo-check --json
                 --model "$codex_model"
             )
             if [[ -n "$codex_effort" ]]; then
@@ -647,19 +647,34 @@ auth_alert=0
 declare -a alert_reasons=()
 declare -a alert_lines=()
 auth_pattern='Failed to authenticate|Failed to refresh token|sign-in can end|claude auth login|Please log out and sign in again|token expired|invalid_jwt'
-rate_limit_err_pattern='hit your .*limit|usage limit|rate[ -]?limit|too many requests|HTTP/[0-9.]+ 429|status[=: ]429|overloaded_error|RESOURCE_EXHAUSTED'
-rate_limit_out_pattern="^(You've hit your .*limit|You have hit your .*limit|API Error: 429\\b|(ERROR|Error):.*(usage limit|rate[ -]?limit|too many requests|429|overloaded_error|RESOURCE_EXHAUSTED))"
+rate_limit_msg_pattern='hit your .*limit|usage limit|rate[ -]?limit|too many requests|HTTP/[0-9.]+ 429|status[=: ]429|(^|[^0-9])429([^0-9]|$)|overloaded_error|RESOURCE_EXHAUSTED'
 
 is_rate_limit_failure() {
-    local status="$1" out_file="$2" err_file="$3"
+    local prov="$1" status="$2" out_file="$3" err_file="$4"
+    local structured_errors="" last_diag=""
     # Exit 0 (unconfirmed review) and timeout/signal exits (124/137/143) are not quota errors.
     if (( status == 0 || status == 124 || status == 137 || status == 143 )); then
         return 1
     fi
-    if grep -Eiq "$rate_limit_err_pattern" "$err_file"; then
-        return 0
+    if [[ "$prov" == "codex" ]]; then
+        structured_errors=$(jq -Rr '
+            fromjson? | select(type == "object") |
+            if .type == "error" then (.message // empty)
+            elif .type == "turn.failed" then (.error.message // empty)
+            else empty end
+        ' "$out_file" 2>/dev/null || true)
+        if [[ -n "$structured_errors" ]]; then
+            last_diag=$(tail -n 1 <<<"$structured_errors")
+            grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
+            return $?
+        fi
+        last_diag=$(grep -Eih '^(ERROR|Error|FATAL|Fatal):[[:space:]]' "$err_file" | tail -n 1 || true)
+        [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
+        return $?
     fi
-    grep -Eiq "$rate_limit_out_pattern" "$out_file"
+    last_diag=$(grep -Eih "^(You've hit your .*limit|You have hit your .*limit|API Error:[[:space:]]|(ERROR|Error|FATAL|Fatal):[[:space:]]|\\{.*\"error\")" \
+        "$out_file" "$err_file" | tail -n 1 || true)
+    [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
 }
 
 while IFS= read -r item; do
@@ -866,7 +881,7 @@ while IFS= read -r item; do
         failure_kind="error"
         item_max_failures="$max_failures"
         retry_delay=$((retry_backoff * next_attempt))
-        if ((item_auth_alert == 0)) && is_rate_limit_failure "$provider_status" "$provider_out" "$provider_err"; then
+        if ((item_auth_alert == 0)) && is_rate_limit_failure "$provider" "$provider_status" "$provider_out" "$provider_err"; then
             failure_kind="rate-limit"
             item_max_failures="$max_rate_limit_failures"
             retry_delay="$rate_limit_backoff"

@@ -336,6 +336,7 @@ expected_scratch="$home_dir/.local/share/pr-review/work/prs/owner__repository__p
     fail "worktree was not checked out at exact PR head"
 assert_arg_pair "$provider_args" --add-dir "$expected_worktree" "Codex --add-dir did not include PR worktree"
 assert_arg_pair "$provider_args" "$expected_worktree" -- "Codex prompt separator missing"
+assert_arg_pair "$provider_args" --skip-git-repo-check --json "Codex did not request JSONL events"
 assert_arg_pair "$provider_args" --model gpt-6.2-sol "Codex model was not pinned to gpt-6.2-sol"
 assert_arg_pair "$provider_args" --config 'model_reasoning_effort="high"' \
     "Codex reasoning effort was not pinned"
@@ -1013,16 +1014,30 @@ done
 grep -Fq 'ESCALATE: owner/another#8 failed 3 consecutive attempt(s)' \
     "$home_dir/.local/state/pr-review/cron.log" || fail "rate-limit failures did not escalate at max limit"
 
-# Quota-related review prose followed by a timeout or unrelated failure must not classify as rate-limit.
+# Quota-related review prose (in JSONL items or stderr) followed by a non-quota error must not classify as rate-limit.
 rm -f -- "$home_dir/.local/state/pr-review/provider-failures" "$home_dir/.local/state/pr-review/last-alert-key"
 cat >"$fake_bin/codex" <<'EOF'
 #!/usr/bin/env bash
-printf 'The rate-limit handling is part of this diff.\n'
-exit "${FAKE_EXIT_CODE:-124}"
+case "${FAKE_MODE:-timeout}" in
+    timeout)
+        printf 'The rate-limit handling is part of this diff.\n' >&2
+        exit 124
+        ;;
+    stderr-mixed)
+        printf 'The rate-limit handling is part of this diff.\n' >&2
+        printf 'ERROR: upstream connection closed\n' >&2
+        exit 1
+        ;;
+    jsonl-mixed)
+        printf '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"The rate-limit handling is part of this diff.\\nERROR: rate-limit"}}\n'
+        printf '{"type":"turn.failed","error":{"message":"upstream connection closed"}}\n'
+        exit 1
+        ;;
+esac
 EOF
 chmod +x "$fake_bin/codex"
 
-for non_quota_exit in 124 1; do
+for non_quota_mode in timeout stderr-mixed jsonl-mixed; do
     rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
     if HOME="$home_dir" \
         PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
@@ -1039,42 +1054,50 @@ for non_quota_exit in 124 1; do
         PR_WATCH_RECORD_STATE=0 \
         PR_META_FILE="$pr_meta_file" \
         REVIEW_SUBMITTED="$review_marker" \
-        FAKE_EXIT_CODE="$non_quota_exit" \
+        FAKE_MODE="$non_quota_mode" \
             "$project_dir/bin/pr-review-cron"; then
-        fail "non-quota failure (exit $non_quota_exit) succeeded"
+        fail "non-quota failure ($non_quota_mode) succeeded"
     fi
     grep -Fq " error 3" "$home_dir/.local/state/pr-review/provider-failures" ||
-        fail "review prose mentioning rate-limit misclassified exit $non_quota_exit as rate-limit"
+        fail "review prose mentioning rate-limit misclassified $non_quota_mode as rate-limit"
 done
 
-# Provider stderr quota diagnostic with non-zero non-timeout exit classifies as rate-limit.
-rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
-cat >"$fake_bin/codex" <<'EOF'
+# Structured Codex JSONL turn.failed quota event and stderr ERROR 429 both classify as rate-limit.
+for quota_mode in jsonl-quota stderr-429; do
+    rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
+    cat >"$fake_bin/codex" <<'EOF'
 #!/usr/bin/env bash
-printf 'ERROR: HTTP/1.1 429 Too Many Requests\n' >&2
+if [[ "$FAKE_QUOTA_MODE" == "jsonl-quota" ]]; then
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"Checking PR"}}\n'
+    printf '{"type":"turn.failed","error":{"message":"You\x27ve hit your usage limit"}}\n'
+else
+    printf 'ERROR: HTTP/1.1 429 Too Many Requests\n' >&2
+fi
 exit 1
 EOF
-chmod +x "$fake_bin/codex"
-if HOME="$home_dir" \
-    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
-    PR_REVIEW_PROVIDER=codex \
-    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
-    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
-    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
-    PR_REVIEW_MAX_FAILURES=3 \
-    PR_REVIEW_MAX_RATE_LIMIT_FAILURES=4 \
-    PR_REVIEW_RETRY_BACKOFF_SECONDS=60 \
-    PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
-    PR_REVIEW_TIMEOUT=5s \
-    PR_WATCH_ITEM=owner/another#8 \
-    PR_WATCH_RECORD_STATE=0 \
-    PR_META_FILE="$pr_meta_file" \
-    REVIEW_SUBMITTED="$review_marker" \
-        "$project_dir/bin/pr-review-cron"; then
-    fail "stderr rate-limit failure succeeded"
-fi
-grep -Fq " rate-limit 4" "$home_dir/.local/state/pr-review/provider-failures" ||
-    fail "stderr 429 diagnostic did not classify as rate-limit with persisted limit"
+    chmod +x "$fake_bin/codex"
+    if HOME="$home_dir" \
+        PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=codex \
+        PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+        PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_REVIEW_MAX_FAILURES=3 \
+        PR_REVIEW_MAX_RATE_LIMIT_FAILURES=4 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=60 \
+        PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
+        PR_REVIEW_TIMEOUT=5s \
+        PR_WATCH_ITEM=owner/another#8 \
+        PR_WATCH_RECORD_STATE=0 \
+        PR_META_FILE="$pr_meta_file" \
+        REVIEW_SUBMITTED="$review_marker" \
+        FAKE_QUOTA_MODE="$quota_mode" \
+            "$project_dir/bin/pr-review-cron"; then
+        fail "$quota_mode failure succeeded"
+    fi
+    grep -Fq " rate-limit 4" "$home_dir/.local/state/pr-review/provider-failures" ||
+        fail "$quota_mode did not classify as rate-limit with persisted limit"
+done
 
 # 12. Config and missing-skill validation fail closed.
 if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RETRY_BACKOFF_SECONDS=-1 \
