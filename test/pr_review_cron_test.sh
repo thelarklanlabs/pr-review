@@ -962,8 +962,8 @@ if HOME="$home_dir" \
 fi
 grep -Fq "owner/another#8 $another_head 1 " "$home_dir/.local/state/pr-review/provider-failures" ||
     fail "rate-limit failure count was not recorded"
-grep -Fq " rate-limit" "$home_dir/.local/state/pr-review/provider-failures" ||
-    fail "rate-limit kind was not recorded"
+grep -Fq " rate-limit 3" "$home_dir/.local/state/pr-review/provider-failures" ||
+    fail "rate-limit kind and applied limit were not recorded"
 
 # Next immediate poll defers during rate-limit cooldown.
 HOME="$home_dir" \
@@ -1012,6 +1012,69 @@ done
 [[ "$(cat "$rate_calls")" == "3" ]] || fail "rate-limit retries did not reach PR_REVIEW_MAX_RATE_LIMIT_FAILURES"
 grep -Fq 'ESCALATE: owner/another#8 failed 3 consecutive attempt(s)' \
     "$home_dir/.local/state/pr-review/cron.log" || fail "rate-limit failures did not escalate at max limit"
+
+# Quota-related review prose followed by a timeout or unrelated failure must not classify as rate-limit.
+rm -f -- "$home_dir/.local/state/pr-review/provider-failures" "$home_dir/.local/state/pr-review/last-alert-key"
+cat >"$fake_bin/codex" <<'EOF'
+#!/usr/bin/env bash
+printf 'The rate-limit handling is part of this diff.\n'
+exit "${FAKE_EXIT_CODE:-124}"
+EOF
+chmod +x "$fake_bin/codex"
+
+for non_quota_exit in 124 1; do
+    rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
+    if HOME="$home_dir" \
+        PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=codex \
+        PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+        PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_REVIEW_MAX_FAILURES=3 \
+        PR_REVIEW_MAX_RATE_LIMIT_FAILURES=6 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=60 \
+        PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=3600 \
+        PR_REVIEW_TIMEOUT=5s \
+        PR_WATCH_ITEM=owner/another#8 \
+        PR_WATCH_RECORD_STATE=0 \
+        PR_META_FILE="$pr_meta_file" \
+        REVIEW_SUBMITTED="$review_marker" \
+        FAKE_EXIT_CODE="$non_quota_exit" \
+            "$project_dir/bin/pr-review-cron"; then
+        fail "non-quota failure (exit $non_quota_exit) succeeded"
+    fi
+    grep -Fq " error 3" "$home_dir/.local/state/pr-review/provider-failures" ||
+        fail "review prose mentioning rate-limit misclassified exit $non_quota_exit as rate-limit"
+done
+
+# Provider stderr quota diagnostic with non-zero non-timeout exit classifies as rate-limit.
+rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
+cat >"$fake_bin/codex" <<'EOF'
+#!/usr/bin/env bash
+printf 'ERROR: HTTP/1.1 429 Too Many Requests\n' >&2
+exit 1
+EOF
+chmod +x "$fake_bin/codex"
+if HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=codex \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_MAX_FAILURES=3 \
+    PR_REVIEW_MAX_RATE_LIMIT_FAILURES=4 \
+    PR_REVIEW_RETRY_BACKOFF_SECONDS=60 \
+    PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    REVIEW_SUBMITTED="$review_marker" \
+        "$project_dir/bin/pr-review-cron"; then
+    fail "stderr rate-limit failure succeeded"
+fi
+grep -Fq " rate-limit 4" "$home_dir/.local/state/pr-review/provider-failures" ||
+    fail "stderr 429 diagnostic did not classify as rate-limit with persisted limit"
 
 # 12. Config and missing-skill validation fail closed.
 if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RETRY_BACKOFF_SECONDS=-1 \

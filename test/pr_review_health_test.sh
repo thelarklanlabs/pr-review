@@ -273,6 +273,11 @@ printf 'thelarklanlabs/example#9 bbbbbbb2222 4 9999999999 rate-limit\nthelarklan
 run_health || fail "rate-limit failure records must only warn"
 assert_contains "$output" 'WARN failures  paused after 6 rate-limit attempts: thelarklanlabs/example#10@ccccccc' "rate-limit paused review missing"
 assert_contains "$output" 'WARN failures  1 pull request(s) with failed attempts that will retry' "rate-limit retry count missing"
+# Persisted cron limit in column 6 overrides the default limit without reading provider.env.
+printf 'thelarklanlabs/example#11 ddddddd4444 3 0 rate-limit 3\n' >"$failure_file"
+run_health || fail "persisted rate-limit pause record must only warn"
+assert_contains "$output" 'WARN failures  paused after 3 rate-limit attempts: thelarklanlabs/example#11@ddddddd' "persisted rate-limit pause missing"
+assert_not_contains "$output" 'will retry' "persisted rate-limit pause was misreported as retrying"
 : >"$failure_file"
 
 # 8. A wrong or missing GitHub login fails.
