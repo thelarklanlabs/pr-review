@@ -337,7 +337,7 @@ expected_scratch="$home_dir/.local/share/pr-review/work/prs/owner__repository__p
 assert_arg_pair "$provider_args" --add-dir "$expected_worktree" "Codex --add-dir did not include PR worktree"
 assert_arg_pair "$provider_args" "$expected_worktree" -- "Codex prompt separator missing"
 assert_arg_pair "$provider_args" --skip-git-repo-check --json "Codex did not request JSONL events"
-assert_arg_pair "$provider_args" --model gpt-6.2-sol "Codex model was not pinned to gpt-6.2-sol"
+assert_arg_pair "$provider_args" --model gpt-6.1-terra "Codex model was not pinned to gpt-6.1-terra"
 assert_arg_pair "$provider_args" --config 'model_reasoning_effort="high"' \
     "Codex reasoning effort was not pinned"
 grep -Fq 'Review mode: first-pass' "$provider_args" || fail "first-pass mode missing"
@@ -667,7 +667,7 @@ REVIEW_SUBMITTED="$review_marker" \
 PROVIDER_ARGS="$provider_args" \
 TOKEN_CAPTURE="$token_capture" \
     "$project_dir/bin/pr-review-cron"
-assert_arg_pair "$provider_args" --model claude-opus-5-5 "Claude model was not pinned to claude-opus-5-5"
+assert_arg_pair "$provider_args" --model sonnet "Claude model was not pinned to sonnet"
 assert_arg_pair "$provider_args" --effort high "Claude effort was not pinned"
 assert_arg_pair "$provider_args" --add-dir \
     "$home_dir/.local/share/pr-review/work/prs/owner__claude__pr-8/repo" \
@@ -703,8 +703,8 @@ ACTIVE_HEAD_SHA="$gemini_head" \
 REVIEW_SUBMITTED="$review_marker" \
 PROVIDER_ARGS="$provider_args" \
     "$project_dir/bin/pr-review-cron"
-assert_arg_pair "$provider_args" --model gemini-4-neon-high \
-    "Antigravity model did not default to gemini-4-neon-high"
+assert_arg_pair "$provider_args" --model gemini-4-hydrogen-medium \
+    "Antigravity model did not default to gemini-4-hydrogen-medium"
 assert_no_arg "$provider_args" --effort \
     "Antigravity passed --effort when PR_REVIEW_ANTIGRAVITY_EFFORT was empty"
 assert_no_arg "$provider_args" --add-dir \

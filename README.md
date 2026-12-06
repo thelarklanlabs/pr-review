@@ -86,9 +86,9 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 
 | Role | Provider | Model | Reasoning or effort option |
 | --- | --- | --- | --- |
-| `codex` | `codex` | `gpt-6.2-sol` | `PR_REVIEW_CODEX_EFFORT=medium` |
-| `claude` | `claude` | `claude-opus-5-5` | `PR_REVIEW_CLAUDE_EFFORT=medium` |
-| `gemini` | `agy` | `gemini-4-neon-medium` | In the model name. `--effort` is omitted. |
+| `codex` | `codex` | `gpt-6.1-terra` | `PR_REVIEW_CODEX_EFFORT=medium` |
+| `claude` | `claude` | `sonnet` | `PR_REVIEW_CLAUDE_EFFORT=medium` |
+| `gemini` | `agy` | `gemini-4-hydrogen-medium` | In the model name. `--effort` is omitted. |
 
 Set `PR_REVIEW_ALERT_REPO=thelarklanlabs/pr-review` to open or update one health issue on escalations or auth failures.
 Store optional unattended tokens (such as `CLAUDE_CODE_OAUTH_TOKEN`) in `~/.config/pr-review/provider.env` with mode `600`.
