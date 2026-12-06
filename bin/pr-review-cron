@@ -495,7 +495,7 @@ run_provider() {
                 printf 'pr-review-cron: Codex CLI is not installed\n' >&2
                 return 127
             }
-            codex_model="${PR_REVIEW_CODEX_MODEL:-gpt-6.2-sol}"
+            codex_model="${PR_REVIEW_CODEX_MODEL:-gpt-6.1-terra}"
             codex_effort="${PR_REVIEW_CODEX_EFFORT:-high}"
             codex_args=(
                 exec --ephemeral --approve-for-me --skip-git-repo-check --json
@@ -513,7 +513,7 @@ run_provider() {
                 printf 'pr-review-cron: Claude CLI is not installed\n' >&2
                 return 127
             }
-            claude_model="${PR_REVIEW_CLAUDE_MODEL:-claude-opus-5-5}"
+            claude_model="${PR_REVIEW_CLAUDE_MODEL:-sonnet}"
             claude_effort="${PR_REVIEW_CLAUDE_EFFORT:-high}"
             claude_args=(
                 --print --permission-mode bypassPermissions
@@ -544,7 +544,7 @@ run_provider() {
                         printf 'pr-review-cron: Antigravity CLI (agy) is not installed\n' >&2
                         return 127
                     }
-                    agy_model="${PR_REVIEW_ANTIGRAVITY_MODEL:-gemini-4-neon-high}"
+                    agy_model="${PR_REVIEW_ANTIGRAVITY_MODEL:-gemini-4-hydrogen-medium}"
                     agy_effort="${PR_REVIEW_ANTIGRAVITY_EFFORT:-}"
                     agy_args=(
                         --dangerously-skip-permissions
