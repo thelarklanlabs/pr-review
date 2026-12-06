@@ -482,6 +482,58 @@ grep -Fq 'Review mode: first-pass' "$provider_args" || fail "changed base entere
 
 sed -i 's/^102/101/' "$(dirname "$expected_worktree")/review-baseline"
 
+# 2b. A clean merge of the base branch into the PR keeps delta-re-review.
+merge_work="$test_dir/merge-work"
+git clone -q -b main "$remotes_root/owner/repository.git" "$merge_work"
+git -C "$merge_work" config user.email "test@example.com"
+git -C "$merge_work" config user.name "Test User"
+printf 'main advance\n' >"$merge_work/main.txt"
+git -C "$merge_work" add main.txt
+git -C "$merge_work" commit -q -m "advance main"
+repo_main_advanced=$(git -C "$merge_work" rev-parse HEAD)
+git -C "$merge_work" push -q origin HEAD:refs/heads/main
+git -C "$merge_work" checkout -q --detach "$repo_commit_b"
+git -C "$merge_work" merge -q --no-edit "$repo_main_advanced"
+repo_commit_merged=$(git -C "$merge_work" rev-parse HEAD)
+git -C "$merge_work" push -q origin HEAD:refs/pull/7/head
+sed -i "s|$repo_commit_b\tmain\t$repo_base_sha|$repo_commit_merged\tmain\t$repo_main_advanced|" "$pr_meta_file"
+grep -Fq "$repo_commit_merged" "$pr_meta_file" || fail "merge test did not update PR metadata"
+rm -- "$review_marker"
+
+HOME="$home_dir" \
+PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+PR_REVIEW_PROVIDER=codex \
+PR_REVIEW_PATH="$fake_bin:$toolchain_bin:/usr/local/bin:/usr/bin:/bin" \
+PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+PR_REVIEW_TIMEOUT=5s \
+PR_WATCH_ITEM=owner/repository#7 \
+PR_WATCH_RECORD_STATE=0 \
+PR_META_FILE="$pr_meta_file" \
+ACTIVE_HEAD_SHA="$repo_commit_merged" \
+BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:30:00Z\tCHANGES_REQUESTED' "$repo_commit_b")" \
+REVIEW_SUBMITTED="$review_marker" \
+PROVIDER_ARGS="$provider_args" \
+PROVIDER_HEAD_FILE="$provider_head" \
+    "$project_dir/bin/pr-review-cron"
+
+[[ "$(cat "$provider_head")" == "$repo_commit_merged" ]] || fail "worktree did not advance to the merge commit"
+grep -Fq 'Review mode: delta-re-review' "$provider_args" ||
+    fail "clean merge of the base branch did not stay in delta review"
+grep -Fq "Primary diff range: $repo_commit_b..$repo_commit_merged" "$provider_args" ||
+    fail "clean merge delta range was not passed"
+grep -Fq 'Base branch merged since prior review' "$provider_args" ||
+    fail "clean merge delta review did not report the base-branch merge"
+grep -Fq 'Pull-request commits since prior review (excluding base-branch commits): 1' "$provider_args" ||
+    fail "clean merge delta review counted base-branch commits"
+
+# Restore main, the PR head, and the baseline for the rebase test.
+git -C "$remotes_root/owner/repository.git" update-ref refs/heads/main "$repo_base_sha"
+git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_b"
+sed -i "s|$repo_commit_merged\tmain\t$repo_main_advanced|$repo_commit_b\tmain\t$repo_base_sha|" "$pr_meta_file"
+printf '101\tmain\t%s\n' "$repo_base_sha" >"$(dirname "$expected_worktree")/review-baseline"
+
 # 3. Rebased (force-pushed) PR falls back to rebased-re-review + FIRST-PASS.md.
 git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_c"
 sed -i "s|$repo_commit_b|$repo_commit_c|" "$pr_meta_file"
