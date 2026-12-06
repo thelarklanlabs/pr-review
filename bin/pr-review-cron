@@ -651,20 +651,21 @@ rate_limit_msg_pattern='hit your .*limit|usage limit|rate[ -]?limit|too many req
 
 is_rate_limit_failure() {
     local prov="$1" status="$2" out_file="$3" err_file="$4"
-    local structured_errors="" last_diag=""
+    local last_diag=""
     # Exit 0 (unconfirmed review) and timeout/signal exits (124/137/143) are not quota errors.
     if (( status == 0 || status == 124 || status == 137 || status == 143 )); then
         return 1
     fi
     if [[ "$prov" == "codex" ]]; then
-        structured_errors=$(jq -Rr '
-            fromjson? | select(type == "object") |
-            if .type == "error" then (.message // empty)
-            elif .type == "turn.failed" then (.error.message // empty)
-            else empty end
+        last_diag=$(jq -Rsr '
+            split("\n")
+            | map(fromjson? | select(type == "object") |
+                if .type == "error" then (.message // empty)
+                elif .type == "turn.failed" then (.error.message // empty)
+                else empty end)
+            | last // empty
         ' "$out_file" 2>/dev/null || true)
-        if [[ -n "$structured_errors" ]]; then
-            last_diag=$(tail -n 1 <<<"$structured_errors")
+        if [[ -n "$last_diag" ]]; then
             grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
             return $?
         fi
@@ -672,7 +673,14 @@ is_rate_limit_failure() {
         [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
         return $?
     fi
-    last_diag=$(grep -Eih "^(You've hit your .*limit|You have hit your .*limit|API Error:[[:space:]]|(ERROR|Error|FATAL|Fatal):[[:space:]]|\\{.*\"error\")" \
+    if [[ "$prov" == "gemini" ]]; then
+        last_diag=$(grep -Eih '^AGY_ERROR:' "$err_file" "$out_file" | tail -n 1 || true)
+        if [[ -n "$last_diag" ]]; then
+            grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
+            return $?
+        fi
+    fi
+    last_diag=$(grep -Eih "^(You've hit your .*limit|You have hit your .*limit|API Error:[[:space:]]|AGY_ERROR:|(ERROR|Error|FATAL|Fatal):[[:space:]]|\\{.*\"error\")" \
         "$out_file" "$err_file" | tail -n 1 || true)
     [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
 }

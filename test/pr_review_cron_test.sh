@@ -1062,14 +1062,16 @@ for non_quota_mode in timeout stderr-mixed jsonl-mixed; do
         fail "review prose mentioning rate-limit misclassified $non_quota_mode as rate-limit"
 done
 
-# Structured Codex JSONL turn.failed quota event and stderr ERROR 429 both classify as rate-limit.
-for quota_mode in jsonl-quota stderr-429; do
+# Structured Codex JSONL turn.failed quota event (including multiline) and stderr ERROR 429 both classify as rate-limit.
+for quota_mode in jsonl-quota jsonl-multiline stderr-429; do
     rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
     cat >"$fake_bin/codex" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$FAKE_QUOTA_MODE" == "jsonl-quota" ]]; then
     printf '{"type":"item.completed","item":{"type":"agent_message","text":"Checking PR"}}\n'
     printf '{"type":"turn.failed","error":{"message":"You\x27ve hit your usage limit"}}\n'
+elif [[ "$FAKE_QUOTA_MODE" == "jsonl-multiline" ]]; then
+    printf '{"type":"turn.failed","error":{"message":"HTTP/1.1 429 Too Many Requests\\nbody detail line"}}\n'
 else
     printf 'ERROR: HTTP/1.1 429 Too Many Requests\n' >&2
 fi
@@ -1097,6 +1099,45 @@ EOF
     fi
     grep -Fq " rate-limit 4" "$home_dir/.local/state/pr-review/provider-failures" ||
         fail "$quota_mode did not classify as rate-limit with persisted limit"
+done
+
+# Antigravity (gemini default driver) AGY_ERROR: diagnostics distinguish quota exhaustion from ordinary errors.
+cat >"$fake_bin/agy" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$FAKE_AGY_MODE" == "quota" ]]; then
+    printf 'AGY_ERROR: RESOURCE_EXHAUSTED: model quota exceeded\n' >&2
+else
+    printf 'The rate-limit handling is part of this diff.\n'
+    printf 'AGY_ERROR: INTERNAL: backend disconnected\n' >&2
+fi
+exit 3
+EOF
+chmod +x "$fake_bin/agy"
+
+for agy_case in quota:rate-limit:4 other:error:3; do
+    IFS=: read -r agy_mode expected_kind expected_limit <<<"$agy_case"
+    rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
+    if HOME="$home_dir" \
+        PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=gemini \
+        PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_GEMINI_BIN="$fake_bin/agy" \
+        PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_REVIEW_MAX_FAILURES=3 \
+        PR_REVIEW_MAX_RATE_LIMIT_FAILURES=4 \
+        PR_REVIEW_RETRY_BACKOFF_SECONDS=60 \
+        PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS=600 \
+        PR_REVIEW_TIMEOUT=5s \
+        PR_WATCH_ITEM=owner/another#8 \
+        PR_WATCH_RECORD_STATE=0 \
+        PR_META_FILE="$pr_meta_file" \
+        REVIEW_SUBMITTED="$review_marker" \
+        FAKE_AGY_MODE="$agy_mode" \
+            "$project_dir/bin/pr-review-cron"; then
+        fail "agy $agy_mode failure succeeded"
+    fi
+    grep -Fq " $expected_kind $expected_limit" "$home_dir/.local/state/pr-review/provider-failures" ||
+        fail "agy $agy_mode did not classify as $expected_kind $expected_limit"
 done
 
 # 12. Config and missing-skill validation fail closed.
