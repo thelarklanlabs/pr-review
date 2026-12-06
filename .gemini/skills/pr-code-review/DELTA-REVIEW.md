@@ -32,6 +32,7 @@ When that number is 2 or more, keep the review on the fixes and the newest chang
 In that case, block only for one of these findings:
 
 - A prior blocking finding that is not fixed.
+- A required build, test, or check failure on the repository's actual files, tests, or realistic inputs that the newest changes introduce.
 - A security, data-loss, or normal-use regression that the newest changes introduce, with clear evidence.
 
 Report all other findings as non-blocking notes.
