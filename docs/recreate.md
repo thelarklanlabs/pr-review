@@ -130,6 +130,7 @@ Run these steps on `codex`, `claude`, and `gemini`.
 1. Sign in to `gh` as the bot account.
 2. Sign in to the AI CLI:
    - `codex`: run `codex login`.
+     Optionally put `PR_REVIEW_CODEX_FALLBACK_API_KEY=<key>` in `~/.config/pr-review/provider.env` with mode `600` to retry rate-limited reviews with API credits.
    - `claude`: run `claude setup-token`.
      Put `CLAUDE_CODE_OAUTH_TOKEN=<token>` in `~/.config/pr-review/provider.env` with mode `600`.
    - `gemini`: sign in to `agy`.

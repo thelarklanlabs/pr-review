@@ -29,6 +29,10 @@ elif (( explicit_provider_env == 1 )); then
     exit 1
 fi
 
+# Keep the Codex fallback key unexported so primary runs and helper tools never see it.
+codex_fallback_api_key="${PR_REVIEW_CODEX_FALLBACK_API_KEY:-}"
+unset PR_REVIEW_CODEX_FALLBACK_API_KEY
+
 provider="${PR_REVIEW_PROVIDER:-}"
 case "$provider" in
     codex | claude | gemini) ;;
@@ -647,7 +651,7 @@ auth_alert=0
 declare -a alert_reasons=()
 declare -a alert_lines=()
 auth_pattern='Failed to authenticate|Failed to refresh token|sign-in can end|claude auth login|Please log out and sign in again|token expired|invalid_jwt'
-rate_limit_msg_pattern='hit your .*limit|usage limit|rate[ -]?limit|too many requests|HTTP/[0-9.]+ 429|status[=: ]429|(^|[^0-9])429([^0-9]|$)|overloaded_error|RESOURCE_EXHAUSTED'
+rate_limit_msg_pattern='hit your .*limit|usage limit|rate[ _-]?limit|too many requests|HTTP/[0-9.]+ 429|status[=: ]429|(^|[^0-9])429([^0-9]|$)|overloaded_error|RESOURCE_EXHAUSTED'
 
 is_rate_limit_failure() {
     local prov="$1" status="$2" out_file="$3" err_file="$4"
@@ -683,6 +687,49 @@ is_rate_limit_failure() {
     last_diag=$(grep -Eih "^(You've hit your .*limit|You have hit your .*limit|API Error:[[:space:]]|AGY_ERROR:|(ERROR|Error|FATAL|Fatal):[[:space:]]|\\{.*\"error\")" \
         "$out_file" "$err_file" | tail -n 1 || true)
     [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
+}
+
+check_provider_auth_alert() {
+    local auth_line
+    if grep -Eiq "$auth_pattern" "$provider_out" "$provider_err"; then
+        auth_alert=1
+        item_auth_alert=1
+        auth_line=$(grep -hEim 1 "$auth_pattern" "$provider_out" "$provider_err" | cut -c 1-200)
+        alert_reasons+=("auth:$provider")
+        alert_lines+=("- Authentication diagnostic for \`$provider\`: \`$auth_line\`")
+    fi
+}
+
+query_after_review() {
+    local target_repo="$1" target_number="$2"
+    local after_review_raw
+    local -a after_review=()
+    set +e
+    after_head=$(gh pr view "$target_number" --repo "$target_repo" --json headRefOid --jq '.headRefOid')
+    after_head_status=$?
+    after_review_raw=$(inspect_reviewer_state "$target_repo" "$target_number" 0)
+    after_review_status=$?
+    set -e
+    mapfile -t after_review <<<"$after_review_raw"
+    after_review_id="${after_review[0]:-}"
+    after_review_commit="${after_review[1]:-}"
+    after_review_state="${after_review[5]:-}"
+}
+
+is_review_confirmed() {
+    (( provider_status == 0 && after_head_status == 0 && after_review_status == 0 )) &&
+        [[ -n "$after_review_id" ]] &&
+        [[ "$after_review_id" != "$before_review_id" ]] &&
+        [[ "$after_review_commit" == "$current_head" && "$after_head" == "$current_head" ]]
+}
+
+can_retry_codex_fallback() {
+    [[ "$provider" == "codex" && -n "$codex_fallback_api_key" && -z "${CODEX_API_KEY:-}" ]] &&
+        (( item_auth_alert == 0 )) &&
+        is_rate_limit_failure "$provider" "$provider_status" "$provider_out" "$provider_err" &&
+        (( after_head_status == 0 && after_review_status == 0 )) &&
+        [[ "$after_head" == "$current_head" ]] &&
+        [[ -z "$after_review_id" || "$after_review_id" == "$before_review_id" || "$after_review_commit" != "$current_head" ]]
 }
 
 while IFS= read -r item; do
@@ -861,28 +908,28 @@ while IFS= read -r item; do
     cat -- "$provider_err"
 
     item_auth_alert=0
-    if grep -Eiq "$auth_pattern" "$provider_out" "$provider_err"; then
-        auth_alert=1
-        item_auth_alert=1
-        auth_line=$(grep -hEim 1 "$auth_pattern" "$provider_out" "$provider_err" | cut -c 1-200)
-        alert_reasons+=("auth:$provider")
-        alert_lines+=("- Authentication diagnostic for \`$provider\`: \`$auth_line\`")
+    check_provider_auth_alert
+    query_after_review "$repo" "$number"
+
+    if ! is_review_confirmed && can_retry_codex_fallback; then
+        printf '[%s] %s hit Codex rate limit; retrying with fallback API key\n' \
+            "$(date --iso-8601=seconds)" "$item"
+        printf '[%s] reviewing %s at %s (mode=%s, fallback=api-key, worktree=%s)\n' \
+            "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
+        : >"$provider_out"
+        : >"$provider_err"
+        set +e
+        (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+        provider_status=$?
+        set -e
+        cat -- "$provider_out"
+        cat -- "$provider_err"
+
+        check_provider_auth_alert
+        query_after_review "$repo" "$number"
     fi
 
-    set +e
-    after_head=$(gh pr view "$number" --repo "$repo" --json headRefOid --jq '.headRefOid')
-    after_head_status=$?
-    after_review_raw=$(inspect_reviewer_state "$repo" "$number" 0)
-    after_review_status=$?
-    set -e
-    mapfile -t after_review <<<"$after_review_raw"
-    after_review_id="${after_review[0]:-}"
-    after_review_commit="${after_review[1]:-}"
-    after_review_state="${after_review[5]:-}"
-    if (( provider_status == 0 && after_head_status == 0 && after_review_status == 0 )) &&
-        [[ -n "$after_review_id" ]] &&
-        [[ "$after_review_id" != "$before_review_id" ]] &&
-        [[ "$after_review_commit" == "$current_head" && "$after_head" == "$current_head" ]]; then
+    if is_review_confirmed; then
         if [[ "$after_review_state" == "APPROVED" || "$after_review_state" == "CHANGES_REQUESTED" ]]; then
             printf '%s\t%s\t%s\n' "$after_review_id" "$base_ref" "$merge_base" >"$baseline_file"
         fi
