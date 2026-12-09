@@ -339,6 +339,8 @@ assert_arg_pair "$provider_args" --add-dir "$expected_worktree" "Codex --add-dir
 assert_arg_pair "$provider_args" "$expected_worktree" -- "Codex prompt separator missing"
 assert_arg_pair "$provider_args" --skip-git-repo-check --json "Codex did not request JSONL events"
 assert_arg_pair "$provider_args" --model gpt-6.1-terra "Codex model was not pinned to gpt-6.1-terra"
+assert_arg_pair "$provider_args" --config 'shell_environment_policy.filters.CODEX_API_KEY="exclude"' \
+    "Codex did not exclude CODEX_API_KEY from child shell commands"
 assert_arg_pair "$provider_args" --config 'model_reasoning_effort="high"' \
     "Codex reasoning effort was not pinned"
 grep -Fq 'Review mode: first-pass' "$provider_args" || fail "first-pass mode missing"
@@ -1207,8 +1209,22 @@ count=0
 [[ ! -e "$PROVIDER_CALLS" ]] || read -r count <"$PROVIDER_CALLS"
 count=$((count + 1))
 printf '%s\n' "$count" >"$PROVIDER_CALLS"
-printf 'call=%s codex_key=%s fallback_var=%s\n' \
-    "$count" "${CODEX_API_KEY:-}" "${PR_REVIEW_CODEX_FALLBACK_API_KEY:-}" >>"$FALLBACK_ENV_LOG"
+exclude_codex_key=0
+prev=""
+for arg in "$@"; do
+    if [[ "$prev" == "--config" && "$arg" == 'shell_environment_policy.filters.CODEX_API_KEY="exclude"' ]]; then
+        exclude_codex_key=1
+    fi
+    prev="$arg"
+done
+if ((exclude_codex_key == 1)); then
+    child_codex_key=$(env -u CODEX_API_KEY printenv CODEX_API_KEY || true)
+else
+    child_codex_key=$(printenv CODEX_API_KEY || true)
+fi
+printf 'call=%s codex_key=%s fallback_var=%s exclude_codex_key=%s child_codex_key=%s\n' \
+    "$count" "${CODEX_API_KEY:-}" "${PR_REVIEW_CODEX_FALLBACK_API_KEY:-}" \
+    "$exclude_codex_key" "$child_codex_key" >>"$FALLBACK_ENV_LOG"
 case "${FAKE_FALLBACK_MODE:-primary-ok}" in
     primary-ok)
         touch "$REVIEW_SUBMITTED"
@@ -1272,7 +1288,7 @@ FALLBACK_ENV_LOG="$fallback_env_log" \
 FAKE_FALLBACK_MODE=primary-ok \
     "$project_dir/bin/pr-review-cron"
 [[ "$(cat "$fallback_calls")" == "1" ]] || fail "primary-ok unexpectedly invoked codex more than once"
-grep -Fqx 'call=1 codex_key= fallback_var=' "$fallback_env_log" ||
+grep -Fqx 'call=1 codex_key= fallback_var= exclude_codex_key=1 child_codex_key=' "$fallback_env_log" ||
     fail "fallback API key leaked into primary codex environment"
 
 # 12b. Primary hits usage limit (and underscore turn_rate_limit_exceeded): retries once with CODEX_API_KEY and confirms.
@@ -1298,10 +1314,10 @@ for fb_mode in rate-limit-then-ok underscore-rate-limit-then-ok; do
     FAKE_FALLBACK_MODE="$fb_mode" \
         "$project_dir/bin/pr-review-cron"
     [[ "$(cat "$fallback_calls")" == "2" ]] || fail "$fb_mode did not retry codex once with fallback key"
-    grep -Fqx 'call=1 codex_key= fallback_var=' "$fallback_env_log" ||
+    grep -Fqx 'call=1 codex_key= fallback_var= exclude_codex_key=1 child_codex_key=' "$fallback_env_log" ||
         fail "$fb_mode leaked API key into primary attempt"
-    grep -Fqx 'call=2 codex_key=sk-fallback-test-key fallback_var=' "$fallback_env_log" ||
-        fail "$fb_mode did not scope CODEX_API_KEY to fallback attempt"
+    grep -Fqx 'call=2 codex_key=sk-fallback-test-key fallback_var= exclude_codex_key=1 child_codex_key=' "$fallback_env_log" ||
+        fail "$fb_mode did not scope CODEX_API_KEY to fallback attempt and exclude it from child shells"
     grep -Fq "confirmed review 102 for owner/another#8 at $another_head" \
         "$home_dir/.local/state/pr-review/cron.log" ||
         fail "$fb_mode fallback review was not confirmed"
@@ -1365,8 +1381,8 @@ if HOME="$home_dir" \
     fail "explicit CODEX_API_KEY rate-limit unexpectedly succeeded"
 fi
 [[ "$(cat "$fallback_calls")" == "1" ]] || fail "explicit CODEX_API_KEY retried a second time"
-grep -Fqx 'call=1 codex_key=sk-explicit-key fallback_var=' "$fallback_env_log" ||
-    fail "explicit CODEX_API_KEY was not passed to primary attempt"
+grep -Fqx 'call=1 codex_key=sk-explicit-key fallback_var= exclude_codex_key=1 child_codex_key=' "$fallback_env_log" ||
+    fail "explicit CODEX_API_KEY was not passed to primary attempt with child-shell exclusion"
 
 # 12e. Fallback failure records one failure attempt using the fallback run's classification.
 rm -f -- "$review_marker" "$fallback_calls" "$fallback_env_log" \

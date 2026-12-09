@@ -504,6 +504,7 @@ run_provider() {
             codex_args=(
                 exec --ephemeral --approve-for-me --skip-git-repo-check --json
                 --model "$codex_model"
+                --config 'shell_environment_policy.filters.CODEX_API_KEY="exclude"'
             )
             if [[ -n "$codex_effort" ]]; then
                 codex_args+=(--config "model_reasoning_effort=\"$codex_effort\"")
