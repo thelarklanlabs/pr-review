@@ -92,6 +92,7 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 
 Set `PR_REVIEW_ALERT_REPO=thelarklanlabs/pr-review` to open or update one health issue on escalations or auth failures.
 Store optional unattended tokens (such as `CLAUDE_CODE_OAUTH_TOKEN`) in `~/.config/pr-review/provider.env` with mode `600`.
+To fall back to OpenAI API credits when Codex hits a rate limit, add `PR_REVIEW_CODEX_FALLBACK_API_KEY=<key>` to that file.
 
 ## Quorum deployment
 

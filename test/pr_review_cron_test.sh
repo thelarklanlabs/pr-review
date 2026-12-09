@@ -14,6 +14,7 @@ unset PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
     PR_REVIEW_CLAUDE_EFFORT PR_REVIEW_ANTIGRAVITY_MODEL \
     PR_REVIEW_ANTIGRAVITY_EFFORT PR_REVIEW_CODEX_BIN PR_REVIEW_CLAUDE_BIN \
     PR_REVIEW_GEMINI_BIN PR_REVIEW_WATCH_BIN PR_REVIEW_PROVIDER_ENV_FILE \
+    PR_REVIEW_CODEX_FALLBACK_API_KEY CODEX_API_KEY \
     PR_REVIEW_ALERT_REPO PR_REVIEW_GIT_BASE_URL PR_REVIEW_SKILL_DIR \
     PR_REVIEW_CLEANUP_INTERVAL_SECONDS PR_WATCH_OWNER PR_WATCH_REVIEWER \
     PR_WATCH_COHORT PR_WATCH_LABEL PR_WATCH_MAX_FOLLOWUPS PR_WATCH_VERBOSE \
@@ -338,6 +339,8 @@ assert_arg_pair "$provider_args" --add-dir "$expected_worktree" "Codex --add-dir
 assert_arg_pair "$provider_args" "$expected_worktree" -- "Codex prompt separator missing"
 assert_arg_pair "$provider_args" --skip-git-repo-check --json "Codex did not request JSONL events"
 assert_arg_pair "$provider_args" --model gpt-6.1-terra "Codex model was not pinned to gpt-6.1-terra"
+assert_arg_pair "$provider_args" --config 'shell_environment_policy.filters.CODEX_API_KEY="exclude"' \
+    "Codex did not exclude CODEX_API_KEY from child shell commands"
 assert_arg_pair "$provider_args" --config 'model_reasoning_effort="high"' \
     "Codex reasoning effort was not pinned"
 grep -Fq 'Review mode: first-pass' "$provider_args" || fail "first-pass mode missing"
@@ -1192,7 +1195,251 @@ for agy_case in quota:rate-limit:4 other:error:3; do
         fail "agy $agy_mode did not classify as $expected_kind $expected_limit"
 done
 
-# 12. Config and missing-skill validation fail closed.
+# 12. Codex fallback API key retries only on rate-limit failures and stays out of primary env.
+fallback_env_file="$test_dir/codex-fallback.env"
+fallback_env_log="$test_dir/codex-fallback-env.log"
+fallback_calls="$test_dir/codex-fallback-calls"
+printf 'PR_REVIEW_CODEX_FALLBACK_API_KEY=sk-fallback-test-key\n' >"$fallback_env_file"
+chmod 600 "$fallback_env_file"
+
+cat >"$fake_bin/codex" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[[ ! -e "$PROVIDER_CALLS" ]] || read -r count <"$PROVIDER_CALLS"
+count=$((count + 1))
+printf '%s\n' "$count" >"$PROVIDER_CALLS"
+exclude_codex_key=0
+prev=""
+for arg in "$@"; do
+    if [[ "$prev" == "--config" && "$arg" == 'shell_environment_policy.filters.CODEX_API_KEY="exclude"' ]]; then
+        exclude_codex_key=1
+    fi
+    prev="$arg"
+done
+if ((exclude_codex_key == 1)); then
+    child_codex_key=$(env -u CODEX_API_KEY printenv CODEX_API_KEY || true)
+else
+    child_codex_key=$(printenv CODEX_API_KEY || true)
+fi
+printf 'call=%s codex_key=%s fallback_var=%s exclude_codex_key=%s child_codex_key=%s\n' \
+    "$count" "${CODEX_API_KEY:-}" "${PR_REVIEW_CODEX_FALLBACK_API_KEY:-}" \
+    "$exclude_codex_key" "$child_codex_key" >>"$FALLBACK_ENV_LOG"
+case "${FAKE_FALLBACK_MODE:-primary-ok}" in
+    primary-ok)
+        touch "$REVIEW_SUBMITTED"
+        printf '{"type":"turn.completed"}\n'
+        ;;
+    rate-limit-then-ok)
+        if ((count == 1)); then
+            printf '{"type":"turn.failed","error":{"message":"You\x27ve hit your usage limit"}}\n'
+            exit 1
+        fi
+        touch "$REVIEW_SUBMITTED"
+        printf '{"type":"turn.completed"}\n'
+        ;;
+    underscore-rate-limit-then-ok)
+        if ((count == 1)); then
+            printf '{"type":"turn.failed","error":{"message":"turn_rate_limit_exceeded"}}\n'
+            exit 1
+        fi
+        touch "$REVIEW_SUBMITTED"
+        printf '{"type":"turn.completed"}\n'
+        ;;
+    non-quota-error)
+        printf '{"type":"turn.failed","error":{"message":"upstream connection closed"}}\n'
+        exit 1
+        ;;
+    both-fail)
+        if ((count == 1)); then
+            printf '{"type":"turn.failed","error":{"message":"You\x27ve hit your usage limit"}}\n'
+            exit 1
+        fi
+        printf '{"type":"turn.failed","error":{"message":"upstream connection closed"}}\n'
+        exit 1
+        ;;
+    posted-then-rate-limit)
+        touch "$REVIEW_SUBMITTED"
+        printf '{"type":"turn.failed","error":{"message":"You\x27ve hit your usage limit"}}\n'
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$fake_bin/codex"
+
+# 12a. Primary succeeds: runs once with neither CODEX_API_KEY nor PR_REVIEW_CODEX_FALLBACK_API_KEY exported.
+rm -f -- "$review_marker" "$fallback_calls" "$fallback_env_log" \
+    "$home_dir/.local/state/pr-review/provider-failures" \
+    "$home_dir/.local/state/pr-review/pr-watch.seen"
+HOME="$home_dir" \
+PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+PR_REVIEW_PROVIDER=codex \
+PR_REVIEW_PROVIDER_ENV_FILE="$fallback_env_file" \
+PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+PR_REVIEW_TIMEOUT=5s \
+PR_WATCH_ITEM=owner/another#8 \
+PR_META_FILE="$pr_meta_file" \
+ACTIVE_HEAD_SHA="$another_head" \
+REVIEW_SUBMITTED="$review_marker" \
+PROVIDER_CALLS="$fallback_calls" \
+FALLBACK_ENV_LOG="$fallback_env_log" \
+FAKE_FALLBACK_MODE=primary-ok \
+    "$project_dir/bin/pr-review-cron"
+[[ "$(cat "$fallback_calls")" == "1" ]] || fail "primary-ok unexpectedly invoked codex more than once"
+grep -Fqx 'call=1 codex_key= fallback_var= exclude_codex_key=1 child_codex_key=' "$fallback_env_log" ||
+    fail "fallback API key leaked into primary codex environment"
+
+# 12b. Primary hits usage limit (and underscore turn_rate_limit_exceeded): retries once with CODEX_API_KEY and confirms.
+for fb_mode in rate-limit-then-ok underscore-rate-limit-then-ok; do
+    rm -f -- "$review_marker" "$fallback_calls" "$fallback_env_log" \
+        "$home_dir/.local/state/pr-review/provider-failures" \
+        "$home_dir/.local/state/pr-review/pr-watch.seen"
+    : >"$home_dir/.local/state/pr-review/cron.log"
+    HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=codex \
+    PR_REVIEW_PROVIDER_ENV_FILE="$fallback_env_file" \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_META_FILE="$pr_meta_file" \
+    ACTIVE_HEAD_SHA="$another_head" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_CALLS="$fallback_calls" \
+    FALLBACK_ENV_LOG="$fallback_env_log" \
+    FAKE_FALLBACK_MODE="$fb_mode" \
+        "$project_dir/bin/pr-review-cron"
+    [[ "$(cat "$fallback_calls")" == "2" ]] || fail "$fb_mode did not retry codex once with fallback key"
+    grep -Fqx 'call=1 codex_key= fallback_var= exclude_codex_key=1 child_codex_key=' "$fallback_env_log" ||
+        fail "$fb_mode leaked API key into primary attempt"
+    grep -Fqx 'call=2 codex_key=sk-fallback-test-key fallback_var= exclude_codex_key=1 child_codex_key=' "$fallback_env_log" ||
+        fail "$fb_mode did not scope CODEX_API_KEY to fallback attempt and exclude it from child shells"
+    grep -Fq "confirmed review 102 for owner/another#8 at $another_head" \
+        "$home_dir/.local/state/pr-review/cron.log" ||
+        fail "$fb_mode fallback review was not confirmed"
+    grep -Fq 'fallback=api-key' "$home_dir/.local/state/pr-review/cron.log" ||
+        fail "$fb_mode did not log fallback review marker"
+    if grep -Fq 'sk-fallback-test-key' "$home_dir/.local/state/pr-review/cron.log"; then
+        fail "$fb_mode printed the fallback API key in cron.log"
+    fi
+    if grep -Eq '^pr-review-cron: ' "$home_dir/.local/state/pr-review/cron.log"; then
+        fail "$fb_mode emitted a pr-review-cron error line on recovered fallback run"
+    fi
+done
+
+# 12c. Non-quota error does not retry with fallback API key.
+rm -f -- "$review_marker" "$fallback_calls" "$fallback_env_log" \
+    "$home_dir/.local/state/pr-review/provider-failures"
+if HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=codex \
+    PR_REVIEW_PROVIDER_ENV_FILE="$fallback_env_file" \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    ACTIVE_HEAD_SHA="$another_head" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_CALLS="$fallback_calls" \
+    FALLBACK_ENV_LOG="$fallback_env_log" \
+    FAKE_FALLBACK_MODE=non-quota-error \
+        "$project_dir/bin/pr-review-cron"; then
+    fail "non-quota-error unexpectedly succeeded"
+fi
+[[ "$(cat "$fallback_calls")" == "1" ]] || fail "non-quota error retried with fallback API key"
+
+# 12d. Explicit CODEX_API_KEY already set does not retry again on rate-limit.
+explicit_key_env_file="$test_dir/codex-explicit.env"
+printf 'CODEX_API_KEY=sk-explicit-key\nPR_REVIEW_CODEX_FALLBACK_API_KEY=sk-fallback-test-key\n' >"$explicit_key_env_file"
+chmod 600 "$explicit_key_env_file"
+rm -f -- "$review_marker" "$fallback_calls" "$fallback_env_log" \
+    "$home_dir/.local/state/pr-review/provider-failures"
+if HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=codex \
+    PR_REVIEW_PROVIDER_ENV_FILE="$explicit_key_env_file" \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    ACTIVE_HEAD_SHA="$another_head" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_CALLS="$fallback_calls" \
+    FALLBACK_ENV_LOG="$fallback_env_log" \
+    FAKE_FALLBACK_MODE=rate-limit-then-ok \
+        "$project_dir/bin/pr-review-cron"; then
+    fail "explicit CODEX_API_KEY rate-limit unexpectedly succeeded"
+fi
+[[ "$(cat "$fallback_calls")" == "1" ]] || fail "explicit CODEX_API_KEY retried a second time"
+grep -Fqx 'call=1 codex_key=sk-explicit-key fallback_var= exclude_codex_key=1 child_codex_key=' "$fallback_env_log" ||
+    fail "explicit CODEX_API_KEY was not passed to primary attempt with child-shell exclusion"
+
+# 12e. Fallback failure records one failure attempt using the fallback run's classification.
+rm -f -- "$review_marker" "$fallback_calls" "$fallback_env_log" \
+    "$home_dir/.local/state/pr-review/provider-failures"
+if HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=codex \
+    PR_REVIEW_PROVIDER_ENV_FILE="$fallback_env_file" \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_MAX_FAILURES=3 \
+    PR_REVIEW_RETRY_BACKOFF_SECONDS=60 \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    ACTIVE_HEAD_SHA="$another_head" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_CALLS="$fallback_calls" \
+    FALLBACK_ENV_LOG="$fallback_env_log" \
+    FAKE_FALLBACK_MODE=both-fail \
+        "$project_dir/bin/pr-review-cron"; then
+    fail "both-fail unexpectedly succeeded"
+fi
+[[ "$(cat "$fallback_calls")" == "2" ]] || fail "both-fail did not make exactly two attempts"
+grep -Fq "owner/another#8 $another_head 1 " "$home_dir/.local/state/pr-review/provider-failures" ||
+    fail "both-fail did not record exactly one failure attempt"
+grep -Fq " error 3" "$home_dir/.local/state/pr-review/provider-failures" ||
+    fail "both-fail did not classify failure from the fallback attempt"
+
+# 12f. Rate-limit after a review was already posted does not retry and duplicate the review.
+rm -f -- "$review_marker" "$fallback_calls" "$fallback_env_log" \
+    "$home_dir/.local/state/pr-review/provider-failures"
+if HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=codex \
+    PR_REVIEW_PROVIDER_ENV_FILE="$fallback_env_file" \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    ACTIVE_HEAD_SHA="$another_head" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_CALLS="$fallback_calls" \
+    FALLBACK_ENV_LOG="$fallback_env_log" \
+    FAKE_FALLBACK_MODE=posted-then-rate-limit \
+        "$project_dir/bin/pr-review-cron"; then
+    fail "posted-then-rate-limit unexpectedly succeeded"
+fi
+[[ "$(cat "$fallback_calls")" == "1" ]] ||
+    fail "rate-limit after posting a review retried and risked a duplicate review"
+
+# 13. Config and missing-skill validation fail closed.
 if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RETRY_BACKOFF_SECONDS=-1 \
     "$project_dir/bin/pr-review-cron" 2>/dev/null; then
     fail "negative retry backoff was accepted"
