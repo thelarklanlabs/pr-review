@@ -33,6 +33,10 @@ fi
 codex_fallback_api_key="${PR_REVIEW_CODEX_FALLBACK_API_KEY:-}"
 unset PR_REVIEW_CODEX_FALLBACK_API_KEY
 
+# Keep the Gemini fallback key unexported so agy runs and helper tools never see it.
+gemini_fallback_api_key="${PR_REVIEW_GEMINI_FALLBACK_API_KEY:-}"
+unset PR_REVIEW_GEMINI_FALLBACK_API_KEY
+
 provider="${PR_REVIEW_PROVIDER:-}"
 case "$provider" in
     codex | claude | gemini) ;;
@@ -488,10 +492,35 @@ resolve_executable() {
     fi
 }
 
+# Write the Gemini CLI system settings for one unattended review.
+# Folder trust is off so that --approval-mode yolo works in new PR worktrees.
+# Redaction keeps API keys out of the shell commands that the agent runs.
+# gh keeps its token because the agent must post the review with gh.
+write_gemini_cli_settings() {
+    local settings_file="$1" auth_type=""
+    if [[ -n "${GEMINI_API_KEY:-}" ]]; then
+        auth_type="gemini-api-key"
+    fi
+    jq -n --arg auth_type "$auth_type" '
+        {
+            security: {
+                folderTrust: {enabled: false},
+                environmentVariableRedaction: {
+                    enabled: true,
+                    allowed: ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GH_HOST"],
+                    blocked: ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+                }
+            }
+        }
+        | if $auth_type == "" then . else .security.auth.selectedType = $auth_type end
+    ' >"$settings_file"
+}
+
 run_provider() {
     local prompt="$1" pr_worktree="$2" pr_scratch="$3" executable driver
     local codex_model codex_effort claude_model claude_effort agy_model agy_effort
-    local -a codex_args claude_args agy_args
+    local gemini_settings_file
+    local -a codex_args claude_args agy_args gemini_args
 
     case "$provider" in
         codex)
@@ -540,9 +569,15 @@ run_provider() {
                         printf 'pr-review-cron: Gemini CLI is not installed\n' >&2
                         return 127
                     }
-                    timeout --signal=TERM --kill-after=2m "${PR_REVIEW_TIMEOUT:-45m}" \
-                        "$executable" --prompt "$prompt" --approval-mode yolo \
-                        --output-format text
+                    gemini_args=(--prompt "$prompt" --approval-mode yolo --output-format text)
+                    if [[ -n "${PR_REVIEW_GEMINI_MODEL:-}" ]]; then
+                        gemini_args+=(--model "$PR_REVIEW_GEMINI_MODEL")
+                    fi
+                    gemini_settings_file="$run_dir/gemini-cli-settings.json"
+                    write_gemini_cli_settings "$gemini_settings_file"
+                    GEMINI_CLI_SYSTEM_SETTINGS_PATH="$gemini_settings_file" \
+                        timeout --signal=TERM --kill-after=2m "${PR_REVIEW_TIMEOUT:-45m}" \
+                        "$executable" "${gemini_args[@]}"
                     ;;
                 agy)
                     executable=$(resolve_executable "${PR_REVIEW_GEMINI_BIN:-}" agy) || {
@@ -733,6 +768,26 @@ can_retry_codex_fallback() {
         [[ -z "$after_review_id" || "$after_review_id" == "$before_review_id" || "$after_review_commit" != "$current_head" ]]
 }
 
+# agy signs in with Google OAuth and cannot use an API key.
+# On an agy quota or sign-in failure, retry once with the Gemini CLI and the fallback key.
+can_retry_gemini_fallback() {
+    [[ "$provider" == "gemini" && "${PR_REVIEW_GEMINI_DRIVER:-agy}" == "agy" ]] &&
+        [[ -n "$gemini_fallback_api_key" ]] &&
+        { (( item_auth_alert == 1 )) ||
+            is_rate_limit_failure "$provider" "$provider_status" "$provider_out" "$provider_err"; } &&
+        (( after_head_status == 0 && after_review_status == 0 )) &&
+        [[ "$after_head" == "$current_head" ]] &&
+        [[ -z "$after_review_id" || "$after_review_id" == "$before_review_id" || "$after_review_commit" != "$current_head" ]]
+}
+
+run_gemini_fallback_provider() {
+    PR_REVIEW_GEMINI_DRIVER=gemini \
+        PR_REVIEW_GEMINI_BIN="${PR_REVIEW_GEMINI_FALLBACK_BIN:-}" \
+        PR_REVIEW_GEMINI_MODEL="${PR_REVIEW_GEMINI_FALLBACK_MODEL:-${PR_REVIEW_GEMINI_MODEL:-}}" \
+        GEMINI_API_KEY="$gemini_fallback_api_key" \
+        run_provider "$@"
+}
+
 while IFS= read -r item; do
     [[ -n "$item" ]] || continue
     if [[ ! "$item" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$ ]]; then
@@ -912,15 +967,30 @@ while IFS= read -r item; do
     check_provider_auth_alert
     query_after_review "$repo" "$number"
 
-    if ! is_review_confirmed && can_retry_codex_fallback; then
-        printf '[%s] %s hit Codex rate limit; retrying with fallback API key\n' \
-            "$(date --iso-8601=seconds)" "$item"
+    fallback_kind=""
+    if ! is_review_confirmed; then
+        if can_retry_codex_fallback; then
+            fallback_kind=codex
+            printf '[%s] %s hit Codex rate limit; retrying with fallback API key\n' \
+                "$(date --iso-8601=seconds)" "$item"
+        elif can_retry_gemini_fallback; then
+            fallback_kind=gemini
+            printf '[%s] %s hit an agy quota or sign-in failure; retrying with Gemini CLI and fallback API key\n' \
+                "$(date --iso-8601=seconds)" "$item"
+        fi
+    fi
+
+    if [[ -n "$fallback_kind" ]]; then
         printf '[%s] reviewing %s at %s (mode=%s, fallback=api-key, worktree=%s)\n' \
             "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
         : >"$provider_out"
         : >"$provider_err"
         set +e
-        (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+        if [[ "$fallback_kind" == "codex" ]]; then
+            (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+        else
+            (cd -- "$pr_scratch" && run_gemini_fallback_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+        fi
         provider_status=$?
         set -e
         cat -- "$provider_out"

@@ -93,6 +93,9 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 Set `PR_REVIEW_ALERT_REPO=thelarklanlabs/pr-review` to open or update one health issue on escalations or auth failures.
 Store optional unattended tokens (such as `CLAUDE_CODE_OAUTH_TOKEN`) in `~/.config/pr-review/provider.env` with mode `600`.
 To fall back to OpenAI API credits when Codex hits a rate limit, add `PR_REVIEW_CODEX_FALLBACK_API_KEY=<key>` to that file.
+To fall back to a Gemini API key when `agy` hits a quota or sign-in failure, add `PR_REVIEW_GEMINI_FALLBACK_API_KEY=<key>` to that file.
+The retry uses the Gemini CLI (`gemini`), because `agy` cannot use an API key.
+Set `PR_REVIEW_GEMINI_FALLBACK_MODEL` to a Gemini API model name. `agy` model names do not work with the Gemini API.
 
 ## Quorum deployment
 
