@@ -137,6 +137,8 @@ Run these steps on `codex`, `claude`, and `gemini`.
      Optionally install the Gemini CLI (`@google/gemini-cli`) in `~/.local`.
      Then put `PR_REVIEW_GEMINI_FALLBACK_API_KEY=<key>` in `~/.config/pr-review/provider.env` with mode `600`.
      The cron retries an `agy` quota or sign-in failure once with that key.
+     The review agent can read that file, so restrict the key to the Generative Language API.
+     Set a budget on the Cloud project of the key.
 3. Clone, verify, and install the role:
 
    ```bash

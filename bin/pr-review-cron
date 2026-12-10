@@ -497,7 +497,10 @@ resolve_executable() {
 # Write the Gemini CLI user settings for one API-key review into a private GEMINI_CLI_HOME.
 # The Gemini CLI ignores a system settings file unless root owns its directory.
 # A private home also keeps the run away from the agy OAuth files in ~/.gemini.
-# Redaction keeps API keys out of the shell commands that the agent runs.
+# Redaction removes API keys from the environment of the shell commands that the agent runs,
+# so a command does not print the key by accident.
+# Redaction is not a security boundary: the commands run as the same user,
+# so they can read provider.env and the environment of the gemini process.
 # gh keeps its token because the agent must post the review with gh.
 write_gemini_cli_home() {
     local cli_home="$1"
@@ -569,7 +572,12 @@ run_provider() {
                         printf 'pr-review-cron: Gemini CLI is not installed\n' >&2
                         return 127
                     }
-                    gemini_args=(--prompt "$prompt" --approval-mode yolo --output-format text)
+                    # The CLI starts in pr_scratch. Add the sibling worktree to its workspace,
+                    # or the file and shell tools reject paths in the checkout.
+                    gemini_args=(
+                        --prompt "$prompt" --approval-mode yolo --output-format text
+                        --include-directories "$pr_worktree"
+                    )
                     if [[ -n "${PR_REVIEW_GEMINI_MODEL:-}" ]]; then
                         gemini_args+=(--model "$PR_REVIEW_GEMINI_MODEL")
                     fi
@@ -989,6 +997,10 @@ while IFS= read -r item; do
             "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
         : >"$provider_out"
         : >"$provider_err"
+        # An agy sign-in failure starts the Gemini fallback.
+        # Classify the fallback run on its own output, so a fallback rate limit gets the rate-limit backoff.
+        # auth_alert and the alert reasons stay set, so the health alert still reports the agy sign-in failure.
+        item_auth_alert=0
         set +e
         if [[ "$fallback_kind" == "codex" ]]; then
             (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
