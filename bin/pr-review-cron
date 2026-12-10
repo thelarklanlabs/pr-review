@@ -153,11 +153,13 @@ provider_out="$run_dir/provider.out"
 provider_err="$run_dir/provider.err"
 alert_next="$run_dir/last-alert-key.next"
 cleanup_stamp_next="$run_dir/last-cleanup.next"
+gemini_cli_home="$run_dir/gemini-cli-home"
 
 cleanup() {
     rm -f -- "$work_file" "$error_file" "$candidate_state" "$before_state" \
         "$delta_file" "$failure_next" "$provider_out" "$provider_err" "$alert_next" \
         "$cleanup_stamp_next" "${candidate_state}.lock"
+    rm -rf -- "$gemini_cli_home"
     rmdir -- "$run_dir" 2>/dev/null || true
 }
 trap cleanup EXIT HUP INT TERM
@@ -492,16 +494,15 @@ resolve_executable() {
     fi
 }
 
-# Write the Gemini CLI system settings for one unattended review.
-# Folder trust is off so that --approval-mode yolo works in new PR worktrees.
+# Write the Gemini CLI user settings for one API-key review into a private GEMINI_CLI_HOME.
+# The Gemini CLI ignores a system settings file unless root owns its directory.
+# A private home also keeps the run away from the agy OAuth files in ~/.gemini.
 # Redaction keeps API keys out of the shell commands that the agent runs.
 # gh keeps its token because the agent must post the review with gh.
-write_gemini_cli_settings() {
-    local settings_file="$1" auth_type=""
-    if [[ -n "${GEMINI_API_KEY:-}" ]]; then
-        auth_type="gemini-api-key"
-    fi
-    jq -n --arg auth_type "$auth_type" '
+write_gemini_cli_home() {
+    local cli_home="$1"
+    mkdir -p -- "$cli_home/.gemini"
+    jq -n '
         {
             security: {
                 folderTrust: {enabled: false},
@@ -509,18 +510,17 @@ write_gemini_cli_settings() {
                     enabled: true,
                     allowed: ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GH_HOST"],
                     blocked: ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
-                }
+                },
+                auth: {selectedType: "gemini-api-key"}
             }
         }
-        | if $auth_type == "" then . else .security.auth.selectedType = $auth_type end
-    ' >"$settings_file"
+    ' >"$cli_home/.gemini/settings.json"
 }
 
 run_provider() {
     local prompt="$1" pr_worktree="$2" pr_scratch="$3" executable driver
     local codex_model codex_effort claude_model claude_effort agy_model agy_effort
-    local gemini_settings_file
-    local -a codex_args claude_args agy_args gemini_args
+    local -a codex_args claude_args agy_args gemini_args gemini_env
 
     case "$provider" in
         codex)
@@ -573,9 +573,13 @@ run_provider() {
                     if [[ -n "${PR_REVIEW_GEMINI_MODEL:-}" ]]; then
                         gemini_args+=(--model "$PR_REVIEW_GEMINI_MODEL")
                     fi
-                    gemini_settings_file="$run_dir/gemini-cli-settings.json"
-                    write_gemini_cli_settings "$gemini_settings_file"
-                    GEMINI_CLI_SYSTEM_SETTINGS_PATH="$gemini_settings_file" \
+                    # Headless runs need a trusted folder, or the CLI drops yolo mode and stops.
+                    gemini_env=(GEMINI_CLI_TRUST_WORKSPACE=true)
+                    if [[ -n "${GEMINI_API_KEY:-}" ]]; then
+                        write_gemini_cli_home "$gemini_cli_home"
+                        gemini_env+=("GEMINI_CLI_HOME=$gemini_cli_home")
+                    fi
+                    env "${gemini_env[@]}" \
                         timeout --signal=TERM --kill-after=2m "${PR_REVIEW_TIMEOUT:-45m}" \
                         "$executable" "${gemini_args[@]}"
                     ;;

@@ -46,6 +46,7 @@ assert_contains "$gemini_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-rev
 assert_contains "$gemini_cron" 'PR_REVIEW_GEMINI_DRIVER=agy' "gemini driver mismatch"
 assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_MODEL=gemini-4-hydrogen-medium' "gemini model mismatch"
 assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_EFFORT=""' "gemini effort should be empty"
+assert_contains "$gemini_cron" 'PR_REVIEW_GEMINI_FALLBACK_MODEL="gemini-4-hydrogen"' "gemini fallback model mismatch"
 for cron in "$codex_cron" "$claude_cron" "$gemini_cron"; do
     assert_contains "$cron" 'PR_REVIEW_LABEL=bot-review' "bot cron line is missing the opt-in label"
     assert_contains "$cron" 'PR_REVIEW_COHORT=larkbot-codex,larkbot-claude,larkbot-gemini' "bot cron line is missing the review cohort"

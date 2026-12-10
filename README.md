@@ -95,7 +95,8 @@ Store optional unattended tokens (such as `CLAUDE_CODE_OAUTH_TOKEN`) in `~/.conf
 To fall back to OpenAI API credits when Codex hits a rate limit, add `PR_REVIEW_CODEX_FALLBACK_API_KEY=<key>` to that file.
 To fall back to a Gemini API key when `agy` hits a quota or sign-in failure, add `PR_REVIEW_GEMINI_FALLBACK_API_KEY=<key>` to that file.
 The retry uses the Gemini CLI (`gemini`), because `agy` cannot use an API key.
-Set `PR_REVIEW_GEMINI_FALLBACK_MODEL` to a Gemini API model name. `agy` model names do not work with the Gemini API.
+`hosts/gemini.env` sets the retry model in `PR_REVIEW_GEMINI_FALLBACK_MODEL` (`gemini-4-hydrogen`).
+Use a Gemini API model name. The `agy` names with an effort suffix, such as `gemini-4-hydrogen-medium`, are not API names.
 
 ## Quorum deployment
 

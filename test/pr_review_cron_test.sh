@@ -17,7 +17,7 @@ unset PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
     PR_REVIEW_CODEX_FALLBACK_API_KEY CODEX_API_KEY \
     PR_REVIEW_GEMINI_FALLBACK_API_KEY PR_REVIEW_GEMINI_FALLBACK_BIN \
     PR_REVIEW_GEMINI_FALLBACK_MODEL PR_REVIEW_GEMINI_MODEL GEMINI_API_KEY \
-    GOOGLE_API_KEY GEMINI_CLI_SYSTEM_SETTINGS_PATH \
+    GOOGLE_API_KEY GEMINI_CLI_HOME GEMINI_CLI_TRUST_WORKSPACE \
     PR_REVIEW_ALERT_REPO PR_REVIEW_GIT_BASE_URL PR_REVIEW_SKILL_DIR \
     PR_REVIEW_CLEANUP_INTERVAL_SECONDS PR_WATCH_OWNER PR_WATCH_REVIEWER \
     PR_WATCH_COHORT PR_WATCH_LABEL PR_WATCH_MAX_FOLLOWUPS PR_WATCH_VERBOSE \
@@ -1481,9 +1481,9 @@ settings=$(jq -c '{
     redact: .security.environmentVariableRedaction.enabled,
     blocked: (.security.environmentVariableRedaction.blocked | index("GEMINI_API_KEY") != null),
     auth: .security.auth.selectedType
-}' "$GEMINI_CLI_SYSTEM_SETTINGS_PATH")
-printf 'gemini gemini_key=%s fallback_var=%s model=%s settings=%s\n' \
-    "${GEMINI_API_KEY:-}" "${PR_REVIEW_GEMINI_FALLBACK_API_KEY:-}" "$model" "$settings" >>"$GEMINI_FALLBACK_LOG"
+}' "$GEMINI_CLI_HOME/.gemini/settings.json")
+printf 'gemini gemini_key=%s fallback_var=%s trust_env=%s model=%s settings=%s\n' \
+    "${GEMINI_API_KEY:-}" "${PR_REVIEW_GEMINI_FALLBACK_API_KEY:-}" "${GEMINI_CLI_TRUST_WORKSPACE:-}" "$model" "$settings" >>"$GEMINI_FALLBACK_LOG"
 touch "$REVIEW_SUBMITTED"
 EOF
 chmod +x "$fake_bin/gemini"
@@ -1513,7 +1513,7 @@ run_gemini_fallback_case() {
         "$project_dir/bin/pr-review-cron"
 }
 
-expected_gemini_call='gemini gemini_key=gemini-fallback-test-key fallback_var= model=gemini-test-pro settings={"trust":false,"redact":true,"blocked":true,"auth":"gemini-api-key"}'
+expected_gemini_call='gemini gemini_key=gemini-fallback-test-key fallback_var= trust_env=true model=gemini-test-pro settings={"trust":false,"redact":true,"blocked":true,"auth":"gemini-api-key"}'
 
 # 12g-1. agy succeeds: no fallback, and agy never sees the key.
 run_gemini_fallback_case ok "$gemini_fallback_env_file" || fail "agy ok run failed"
@@ -1534,6 +1534,9 @@ for agy_mode in quota auth; do
         fail "agy $agy_mode did not log the fallback review marker"
     if grep -Fq 'gemini-fallback-test-key' "$home_dir/.local/state/pr-review/cron.log"; then
         fail "agy $agy_mode printed the fallback key in cron.log"
+    fi
+    if compgen -G "$home_dir/.cache/pr-review/run.*" >/dev/null; then
+        fail "agy $agy_mode left the Gemini CLI home or run directory behind"
     fi
 done
 
