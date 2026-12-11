@@ -95,6 +95,21 @@ main() {
         fi
         owner_args+=(--label "$label")
     fi
+    # Comment triggers (review commands, deferral overrides, and thread replies) count only
+    # when GitHub reports one of these author associations for the commenter.
+    # The label limits which pull requests are watched. It does not limit who can comment.
+    local trusted_associations="${PR_WATCH_TRUSTED_ASSOCIATIONS:-OWNER,MEMBER,COLLABORATOR}"
+    if [[ ! "$trusted_associations" =~ ^[A-Z_]+(,[A-Z_]+)*$ ]]; then
+        _pr_watch_error "PR_WATCH_TRUSTED_ASSOCIATIONS must be a comma-separated list of GitHub author associations, for example OWNER,MEMBER,COLLABORATOR"
+        return 2
+    fi
+    local trusted_jq_list="" trusted_association trusted_comment_filter
+    local -a trusted_association_list=()
+    IFS=',' read -r -a trusted_association_list <<<"$trusted_associations"
+    for trusted_association in "${trusted_association_list[@]}"; do
+        trusted_jq_list+="${trusted_jq_list:+,}\"$trusted_association\""
+    done
+    trusted_comment_filter="((.author_association // \"\") | IN($trusted_jq_list))"
     if [[ "$verbose" != "0" && "$verbose" != "1" ]]; then
         _pr_watch_error "PR_WATCH_VERBOSE must be 0 or 1"
         return 2
@@ -180,7 +195,7 @@ main() {
             nodes {
               isResolved
               comments(first: 100) {
-                nodes { databaseId createdAt author { login } }
+                nodes { databaseId createdAt author { login } authorAssociation }
                 pageInfo { hasNextPage }
               }
             }
@@ -323,7 +338,7 @@ main() {
                         if [[ -n "$my_latest_time" ]]; then
                             override_rows=$(gh api --paginate \
                                 "/repos/$repo/issues/$number/comments?per_page=100&since=$my_latest_time" \
-                                --jq ".[] | select(((.user.login // \"\") | ascii_downcase) != (\"$reviewer\" | ascii_downcase) and .created_at > \"$my_latest_time\" and (((.body // \"\") | ascii_downcase) | (contains(\"@${reviewer,,}\") or contains(\"/review ${reviewer,,}\")) and contains(\"review\"))) | [(.id | tostring), .created_at] | @tsv") || {
+                                --jq ".[] | select(((.user.login // \"\") | ascii_downcase) != (\"$reviewer\" | ascii_downcase) and $trusted_comment_filter and .created_at > \"$my_latest_time\" and (((.body // \"\") | ascii_downcase) | (contains(\"@${reviewer,,}\") or contains(\"/review ${reviewer,,}\")) and contains(\"review\"))) | [(.id | tostring), .created_at] | @tsv") || {
                                 _pr_watch_error "cannot read review commands for $repo#$number"
                                 return 1
                             }
@@ -383,14 +398,14 @@ main() {
         # shellcheck disable=SC2016 # The jq program consumes GraphQL fields literally.
         thread_rows=$(gh api graphql --paginate \
             -f query="$graphql_query" -F owner="$repo_owner" -F name="$repo_name" -F number="$number" \
-            --jq '.data.repository.pullRequest.reviewThreads.nodes[] as $thread | $thread.comments.nodes[] | [($thread.isResolved | tostring), ($thread.comments.pageInfo.hasNextPage | tostring), ($thread.comments.nodes[0].author.login // ""), (.databaseId | tostring), .createdAt, (.author.login // "")] | @tsv') || {
+            --jq '.data.repository.pullRequest.reviewThreads.nodes[] as $thread | $thread.comments.nodes[] | [($thread.isResolved | tostring), ($thread.comments.pageInfo.hasNextPage | tostring), ($thread.comments.nodes[0].author.login // ""), (.databaseId | tostring), .createdAt, (.author.login // ""), (.authorAssociation // "")] | @tsv') || {
             _pr_watch_error "cannot read review threads for $repo#$number"
             return 1
         }
         conversation_id=""
         conversation_time=""
         conversation_kind=""
-        while IFS=$'\t' read -r resolved comments_truncated root_author event_id event_time comment_author; do
+        while IFS=$'\t' read -r resolved comments_truncated root_author event_id event_time comment_author comment_association; do
             [[ -n "$event_id" ]] || continue
             if [[ "$comments_truncated" == "true" ]]; then
                 _pr_watch_error "review thread exceeds 100 comments for $repo#$number"
@@ -398,6 +413,7 @@ main() {
             fi
             if [[ "$resolved" == "false" && "${root_author,,}" == "${reviewer,,}" &&
                 "${comment_author,,}" != "${reviewer,,}" && "$event_time" > "$last_review" &&
+                ",$trusted_associations," == *",${comment_association:-NONE},"* &&
                 ( -z "$conversation_time" || "$event_time" > "$conversation_time" ) ]]; then
                 conversation_id="$event_id"
                 conversation_time="$event_time"
@@ -407,7 +423,7 @@ main() {
 
         command_rows=$(gh api --paginate \
             "/repos/$repo/issues/$number/comments?per_page=100&since=$last_review" \
-            --jq ".[] | select(((.user.login // \"\") | ascii_downcase) != (\"$reviewer\" | ascii_downcase) and .created_at > \"$last_review\" and (((.body // \"\") | ascii_downcase) | (contains(\"@${reviewer,,}\") or contains(\"/review ${reviewer,,}\")) and contains(\"review\"))) | [(.id | tostring), .created_at] | @tsv") || {
+            --jq ".[] | select(((.user.login // \"\") | ascii_downcase) != (\"$reviewer\" | ascii_downcase) and $trusted_comment_filter and .created_at > \"$last_review\" and (((.body // \"\") | ascii_downcase) | (contains(\"@${reviewer,,}\") or contains(\"/review ${reviewer,,}\")) and contains(\"review\"))) | [(.id | tostring), .created_at] | @tsv") || {
             _pr_watch_error "cannot read review commands for $repo#$number"
             return 1
         }
