@@ -15,6 +15,9 @@ unset PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
     PR_REVIEW_ANTIGRAVITY_EFFORT PR_REVIEW_CODEX_BIN PR_REVIEW_CLAUDE_BIN \
     PR_REVIEW_GEMINI_BIN PR_REVIEW_WATCH_BIN PR_REVIEW_PROVIDER_ENV_FILE \
     PR_REVIEW_CODEX_FALLBACK_API_KEY CODEX_API_KEY \
+    PR_REVIEW_GEMINI_FALLBACK_API_KEY PR_REVIEW_GEMINI_FALLBACK_BIN \
+    PR_REVIEW_GEMINI_FALLBACK_MODEL PR_REVIEW_GEMINI_MODEL GEMINI_API_KEY \
+    GOOGLE_API_KEY GEMINI_CLI_HOME GEMINI_CLI_TRUST_WORKSPACE \
     PR_REVIEW_ALERT_REPO PR_REVIEW_GIT_BASE_URL PR_REVIEW_SKILL_DIR \
     PR_REVIEW_CLEANUP_INTERVAL_SECONDS PR_WATCH_OWNER PR_WATCH_REVIEWER \
     PR_WATCH_COHORT PR_WATCH_LABEL PR_WATCH_MAX_FOLLOWUPS PR_WATCH_VERBOSE \
@@ -1438,6 +1441,139 @@ if HOME="$home_dir" \
 fi
 [[ "$(cat "$fallback_calls")" == "1" ]] ||
     fail "rate-limit after posting a review retried and risked a duplicate review"
+
+# 12g. Gemini fallback: agy quota or sign-in failures retry once with the Gemini CLI and the fallback key.
+gemini_fallback_env_file="$test_dir/gemini-fallback.env"
+printf 'PR_REVIEW_GEMINI_FALLBACK_API_KEY=gemini-fallback-test-key\n' >"$gemini_fallback_env_file"
+chmod 600 "$gemini_fallback_env_file"
+gemini_no_key_env_file="$test_dir/gemini-no-key.env"
+printf 'PR_REVIEW_TIMEOUT=5s\n' >"$gemini_no_key_env_file"
+chmod 600 "$gemini_no_key_env_file"
+gemini_fallback_log="$test_dir/gemini-fallback.log"
+
+cat >"$fake_bin/agy" <<'EOF'
+#!/usr/bin/env bash
+printf 'agy gemini_key=%s fallback_var=%s\n' \
+    "${GEMINI_API_KEY:-}" "${PR_REVIEW_GEMINI_FALLBACK_API_KEY:-}" >>"$GEMINI_FALLBACK_LOG"
+case "$FAKE_AGY_MODE" in
+    ok)
+        touch "$REVIEW_SUBMITTED"
+        exit 0
+        ;;
+    quota) printf 'AGY_ERROR: RESOURCE_EXHAUSTED: model quota exceeded\n' >&2 ;;
+    auth) printf 'AGY_ERROR: Failed to refresh token\n' >&2 ;;
+    *) printf 'AGY_ERROR: INTERNAL: backend disconnected\n' >&2 ;;
+esac
+exit 3
+EOF
+chmod +x "$fake_bin/agy"
+
+cat >"$fake_bin/gemini" <<'EOF'
+#!/usr/bin/env bash
+model=""
+include=""
+prev=""
+for arg in "$@"; do
+    [[ "$prev" != "--model" ]] || model="$arg"
+    [[ "$prev" != "--include-directories" ]] || include="$arg"
+    prev="$arg"
+done
+# The CLI starts in the scratch directory. The worktree is a sibling, so it must be in --include-directories.
+include_state=missing
+if [[ -n "$include" && -f "$include/.git" && "$(dirname -- "$include")" == "$(dirname -- "$PWD")" && "$include" != "$PWD" ]]; then
+    include_state=worktree
+fi
+settings=$(jq -c '{
+    trust: .security.folderTrust.enabled,
+    redact: .security.environmentVariableRedaction.enabled,
+    blocked: (.security.environmentVariableRedaction.blocked | index("GEMINI_API_KEY") != null),
+    auth: .security.auth.selectedType
+}' "$GEMINI_CLI_HOME/.gemini/settings.json")
+printf 'gemini gemini_key=%s fallback_var=%s trust_env=%s model=%s include=%s settings=%s\n' \
+    "${GEMINI_API_KEY:-}" "${PR_REVIEW_GEMINI_FALLBACK_API_KEY:-}" "${GEMINI_CLI_TRUST_WORKSPACE:-}" "$model" "$include_state" "$settings" >>"$GEMINI_FALLBACK_LOG"
+if [[ "${FAKE_GEMINI_MODE:-ok}" == "quota" ]]; then
+    printf 'Error: [429] RESOURCE_EXHAUSTED: quota exceeded\n' >&2
+    exit 1
+fi
+touch "$REVIEW_SUBMITTED"
+EOF
+chmod +x "$fake_bin/gemini"
+
+run_gemini_fallback_case() {
+    local agy_mode="$1" env_file="$2" gemini_mode="${3:-ok}"
+    rm -f -- "$review_marker" "$gemini_fallback_log" \
+        "$home_dir/.local/state/pr-review/provider-failures"
+    : >"$home_dir/.local/state/pr-review/cron.log"
+    HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=gemini \
+    PR_REVIEW_PROVIDER_ENV_FILE="$env_file" \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_GEMINI_BIN="$fake_bin/agy" \
+    PR_REVIEW_GEMINI_FALLBACK_BIN="$fake_bin/gemini" \
+    PR_REVIEW_GEMINI_FALLBACK_MODEL=gemini-test-pro \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/another#8 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    ACTIVE_HEAD_SHA="$another_head" \
+    REVIEW_SUBMITTED="$review_marker" \
+    GEMINI_FALLBACK_LOG="$gemini_fallback_log" \
+    FAKE_AGY_MODE="$agy_mode" \
+    FAKE_GEMINI_MODE="$gemini_mode" \
+        "$project_dir/bin/pr-review-cron"
+}
+
+expected_gemini_call='gemini gemini_key=gemini-fallback-test-key fallback_var= trust_env=true model=gemini-test-pro include=worktree settings={"trust":false,"redact":true,"blocked":true,"auth":"gemini-api-key"}'
+
+# 12g-1. agy succeeds: no fallback, and agy never sees the key.
+run_gemini_fallback_case ok "$gemini_fallback_env_file" || fail "agy ok run failed"
+[[ "$(cat "$gemini_fallback_log")" == "agy gemini_key= fallback_var=" ]] ||
+    fail "agy ok run used the Gemini fallback or leaked the key: $(cat "$gemini_fallback_log")"
+
+# 12g-2. agy quota and sign-in failures retry once with the Gemini CLI.
+for agy_mode in quota auth; do
+    run_gemini_fallback_case "$agy_mode" "$gemini_fallback_env_file" || true
+    [[ "$(grep -c '^agy ' "$gemini_fallback_log")" == "1" ]] || fail "agy $agy_mode did not run agy once"
+    grep -Fqx "$expected_gemini_call" "$gemini_fallback_log" ||
+        fail "agy $agy_mode did not retry with the Gemini CLI as expected: $(cat "$gemini_fallback_log")"
+    grep -Fqx 'agy gemini_key= fallback_var=' "$gemini_fallback_log" ||
+        fail "agy $agy_mode primary run saw the fallback key"
+    grep -Fq "owner/another#8 $another_head" "$home_dir/.local/state/pr-review/provider-failures" &&
+        fail "agy $agy_mode fallback review was not confirmed"
+    grep -Fq 'fallback=api-key' "$home_dir/.local/state/pr-review/cron.log" ||
+        fail "agy $agy_mode did not log the fallback review marker"
+    if grep -Fq 'gemini-fallback-test-key' "$home_dir/.local/state/pr-review/cron.log"; then
+        fail "agy $agy_mode printed the fallback key in cron.log"
+    fi
+    if compgen -G "$home_dir/.cache/pr-review/run.*" >/dev/null; then
+        fail "agy $agy_mode left the Gemini CLI home or run directory behind"
+    fi
+done
+
+# 12g-2b. After an agy sign-in failure, a fallback rate limit gets the rate-limit backoff.
+if run_gemini_fallback_case auth "$gemini_fallback_env_file" quota; then
+    fail "agy auth failure with a rate-limited fallback unexpectedly succeeded"
+fi
+grep -Fqx "$expected_gemini_call" "$gemini_fallback_log" ||
+    fail "agy auth failure did not retry with the Gemini CLI: $(cat "$gemini_fallback_log")"
+awk -v item=owner/another#8 -v head="$another_head" \
+    '$1 == item && $2 == head && $5 == "rate-limit" { found = 1 } END { exit !found }' \
+    "$home_dir/.local/state/pr-review/provider-failures" ||
+    fail "fallback rate limit after an agy sign-in failure was not recorded as rate-limit: $(cat "$home_dir/.local/state/pr-review/provider-failures")"
+
+# 12g-3. Other agy errors do not use the fallback.
+if run_gemini_fallback_case other "$gemini_fallback_env_file"; then
+    fail "agy other error unexpectedly succeeded"
+fi
+grep -q '^gemini ' "$gemini_fallback_log" && fail "agy other error used the Gemini fallback"
+
+# 12g-4. Without a fallback key, agy quota failures do not use the Gemini CLI.
+if run_gemini_fallback_case quota "$gemini_no_key_env_file"; then
+    fail "agy quota without fallback key unexpectedly succeeded"
+fi
+grep -q '^gemini ' "$gemini_fallback_log" && fail "agy quota without a key used the Gemini fallback"
 
 # 13. Config and missing-skill validation fail closed.
 if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RETRY_BACKOFF_SECONDS=-1 \

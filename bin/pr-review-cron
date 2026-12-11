@@ -33,6 +33,10 @@ fi
 codex_fallback_api_key="${PR_REVIEW_CODEX_FALLBACK_API_KEY:-}"
 unset PR_REVIEW_CODEX_FALLBACK_API_KEY
 
+# Keep the Gemini fallback key unexported so agy runs and helper tools never see it.
+gemini_fallback_api_key="${PR_REVIEW_GEMINI_FALLBACK_API_KEY:-}"
+unset PR_REVIEW_GEMINI_FALLBACK_API_KEY
+
 provider="${PR_REVIEW_PROVIDER:-}"
 case "$provider" in
     codex | claude | gemini) ;;
@@ -149,11 +153,13 @@ provider_out="$run_dir/provider.out"
 provider_err="$run_dir/provider.err"
 alert_next="$run_dir/last-alert-key.next"
 cleanup_stamp_next="$run_dir/last-cleanup.next"
+gemini_cli_home="$run_dir/gemini-cli-home"
 
 cleanup() {
     rm -f -- "$work_file" "$error_file" "$candidate_state" "$before_state" \
         "$delta_file" "$failure_next" "$provider_out" "$provider_err" "$alert_next" \
         "$cleanup_stamp_next" "${candidate_state}.lock"
+    rm -rf -- "$gemini_cli_home"
     rmdir -- "$run_dir" 2>/dev/null || true
 }
 trap cleanup EXIT HUP INT TERM
@@ -488,10 +494,36 @@ resolve_executable() {
     fi
 }
 
+# Write the Gemini CLI user settings for one API-key review into a private GEMINI_CLI_HOME.
+# The Gemini CLI ignores a system settings file unless root owns its directory.
+# A private home also keeps the run away from the agy OAuth files in ~/.gemini.
+# Redaction removes API keys from the environment of the shell commands that the agent runs,
+# so a command does not print the key by accident.
+# Redaction is not a security boundary: the commands run as the same user,
+# so they can read provider.env and the environment of the gemini process.
+# gh keeps its token because the agent must post the review with gh.
+write_gemini_cli_home() {
+    local cli_home="$1"
+    mkdir -p -- "$cli_home/.gemini"
+    jq -n '
+        {
+            security: {
+                folderTrust: {enabled: false},
+                environmentVariableRedaction: {
+                    enabled: true,
+                    allowed: ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GH_HOST"],
+                    blocked: ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+                },
+                auth: {selectedType: "gemini-api-key"}
+            }
+        }
+    ' >"$cli_home/.gemini/settings.json"
+}
+
 run_provider() {
     local prompt="$1" pr_worktree="$2" pr_scratch="$3" executable driver
     local codex_model codex_effort claude_model claude_effort agy_model agy_effort
-    local -a codex_args claude_args agy_args
+    local -a codex_args claude_args agy_args gemini_args gemini_env
 
     case "$provider" in
         codex)
@@ -540,9 +572,24 @@ run_provider() {
                         printf 'pr-review-cron: Gemini CLI is not installed\n' >&2
                         return 127
                     }
-                    timeout --signal=TERM --kill-after=2m "${PR_REVIEW_TIMEOUT:-45m}" \
-                        "$executable" --prompt "$prompt" --approval-mode yolo \
-                        --output-format text
+                    # The CLI starts in pr_scratch. Add the sibling worktree to its workspace,
+                    # or the file and shell tools reject paths in the checkout.
+                    gemini_args=(
+                        --prompt "$prompt" --approval-mode yolo --output-format text
+                        --include-directories "$pr_worktree"
+                    )
+                    if [[ -n "${PR_REVIEW_GEMINI_MODEL:-}" ]]; then
+                        gemini_args+=(--model "$PR_REVIEW_GEMINI_MODEL")
+                    fi
+                    # Headless runs need a trusted folder, or the CLI drops yolo mode and stops.
+                    gemini_env=(GEMINI_CLI_TRUST_WORKSPACE=true)
+                    if [[ -n "${GEMINI_API_KEY:-}" ]]; then
+                        write_gemini_cli_home "$gemini_cli_home"
+                        gemini_env+=("GEMINI_CLI_HOME=$gemini_cli_home")
+                    fi
+                    env "${gemini_env[@]}" \
+                        timeout --signal=TERM --kill-after=2m "${PR_REVIEW_TIMEOUT:-45m}" \
+                        "$executable" "${gemini_args[@]}"
                     ;;
                 agy)
                     executable=$(resolve_executable "${PR_REVIEW_GEMINI_BIN:-}" agy) || {
@@ -733,6 +780,26 @@ can_retry_codex_fallback() {
         [[ -z "$after_review_id" || "$after_review_id" == "$before_review_id" || "$after_review_commit" != "$current_head" ]]
 }
 
+# agy signs in with Google OAuth and cannot use an API key.
+# On an agy quota or sign-in failure, retry once with the Gemini CLI and the fallback key.
+can_retry_gemini_fallback() {
+    [[ "$provider" == "gemini" && "${PR_REVIEW_GEMINI_DRIVER:-agy}" == "agy" ]] &&
+        [[ -n "$gemini_fallback_api_key" ]] &&
+        { (( item_auth_alert == 1 )) ||
+            is_rate_limit_failure "$provider" "$provider_status" "$provider_out" "$provider_err"; } &&
+        (( after_head_status == 0 && after_review_status == 0 )) &&
+        [[ "$after_head" == "$current_head" ]] &&
+        [[ -z "$after_review_id" || "$after_review_id" == "$before_review_id" || "$after_review_commit" != "$current_head" ]]
+}
+
+run_gemini_fallback_provider() {
+    PR_REVIEW_GEMINI_DRIVER=gemini \
+        PR_REVIEW_GEMINI_BIN="${PR_REVIEW_GEMINI_FALLBACK_BIN:-}" \
+        PR_REVIEW_GEMINI_MODEL="${PR_REVIEW_GEMINI_FALLBACK_MODEL:-${PR_REVIEW_GEMINI_MODEL:-}}" \
+        GEMINI_API_KEY="$gemini_fallback_api_key" \
+        run_provider "$@"
+}
+
 while IFS= read -r item; do
     [[ -n "$item" ]] || continue
     if [[ ! "$item" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$ ]]; then
@@ -912,15 +979,34 @@ while IFS= read -r item; do
     check_provider_auth_alert
     query_after_review "$repo" "$number"
 
-    if ! is_review_confirmed && can_retry_codex_fallback; then
-        printf '[%s] %s hit Codex rate limit; retrying with fallback API key\n' \
-            "$(date --iso-8601=seconds)" "$item"
+    fallback_kind=""
+    if ! is_review_confirmed; then
+        if can_retry_codex_fallback; then
+            fallback_kind=codex
+            printf '[%s] %s hit Codex rate limit; retrying with fallback API key\n' \
+                "$(date --iso-8601=seconds)" "$item"
+        elif can_retry_gemini_fallback; then
+            fallback_kind=gemini
+            printf '[%s] %s hit an agy quota or sign-in failure; retrying with Gemini CLI and fallback API key\n' \
+                "$(date --iso-8601=seconds)" "$item"
+        fi
+    fi
+
+    if [[ -n "$fallback_kind" ]]; then
         printf '[%s] reviewing %s at %s (mode=%s, fallback=api-key, worktree=%s)\n' \
             "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
         : >"$provider_out"
         : >"$provider_err"
+        # An agy sign-in failure starts the Gemini fallback.
+        # Classify the fallback run on its own output, so a fallback rate limit gets the rate-limit backoff.
+        # auth_alert and the alert reasons stay set, so the health alert still reports the agy sign-in failure.
+        item_auth_alert=0
         set +e
-        (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+        if [[ "$fallback_kind" == "codex" ]]; then
+            (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+        else
+            (cd -- "$pr_scratch" && run_gemini_fallback_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+        fi
         provider_status=$?
         set -e
         cat -- "$provider_out"
