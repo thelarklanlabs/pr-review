@@ -87,7 +87,7 @@ case " $* " in
                 printf 'larkbot-codex\thead-old\t2026-08-26T10:00:00Z\tAPPROVED\t10\n'
                 printf 'thelarklan\thead-old\t2026-08-26T10:01:00Z\tCHANGES_REQUESTED\t11\n'
                 ;;
-            tiered-override)
+            tiered-override | tiered-override-untrusted)
                 printf 'larkbot-codex\thead-old\t2026-08-26T10:00:00Z\tAPPROVED\t10\n'
                 printf 'larkbot-claude\thead-old\t2026-08-26T10:01:00Z\tCHANGES_REQUESTED\t11\n'
                 ;;
@@ -108,19 +108,39 @@ case " $* " in
     *" api graphql "*)
         case "$GH_SCENARIO" in
             thread)
-                printf 'false\tfalse\tlarkbot-codex\t30\t2026-08-26T10:02:00Z\tother-user\n'
+                printf 'false\tfalse\tlarkbot-codex\t30\t2026-08-26T10:02:00Z\tother-user\tCOLLABORATOR\n'
+                ;;
+            thread-untrusted)
+                printf 'false\tfalse\tlarkbot-codex\t33\t2026-08-26T10:02:00Z\toutsider\tNONE\n'
                 ;;
             resolved-thread)
-                printf 'true\tfalse\tlarkbot-codex\t31\t2026-08-26T10:02:00Z\tother-user\n'
+                printf 'true\tfalse\tlarkbot-codex\t31\t2026-08-26T10:02:00Z\tother-user\tCOLLABORATOR\n'
                 ;;
             truncated-thread)
-                printf 'false\ttrue\tlarkbot-codex\t32\t2026-08-26T10:02:00Z\tother-user\n'
+                printf 'false\ttrue\tlarkbot-codex\t32\t2026-08-26T10:02:00Z\tother-user\tCOLLABORATOR\n'
                 ;;
         esac
         ;;
     *" /repos/thelarklan/repo/issues/1/comments?per_page=100&since=2026-08-26T10:00:00Z "*)
-        if [[ "$GH_SCENARIO" == "command" || "$GH_SCENARIO" == "tiered-override" ]]; then
-            printf '%s\t%s\n' "${GH_EVENT_ID:-40}" "${GH_EVENT_TIME:-2026-08-26T10:03:00Z}"
+        # Apply the real --jq filter of pr-watch to a JSON fixture, so the tests cover the filter.
+        association=""
+        case "$GH_SCENARIO" in
+            command | tiered-override) association=COLLABORATOR ;;
+            command-untrusted | tiered-override-untrusted) association=NONE ;;
+        esac
+        if [[ -n "$association" ]]; then
+            jq_filter=""
+            previous_arg=""
+            for arg in "$@"; do
+                [[ "$previous_arg" != "--jq" ]] || jq_filter="$arg"
+                previous_arg="$arg"
+            done
+            jq -n \
+                --arg id "${GH_EVENT_ID:-40}" \
+                --arg created_at "${GH_EVENT_TIME:-2026-08-26T10:03:00Z}" \
+                --arg association "$association" \
+                '[{id: ($id | tonumber), created_at: $created_at, user: {login: "other-user"}, author_association: $association, body: "@larkbot-codex please review again"}]' |
+                jq -r "$jq_filter"
         fi
         ;;
     *)
@@ -235,6 +255,9 @@ run_watch thread "$thread_state"
 run_watch resolved-thread "$test_dir/resolved.state"
 [[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "resolved thread was reported"
 
+run_watch thread-untrusted "$test_dir/thread-untrusted.state"
+[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "thread reply from an outside commenter was reported"
+
 run_watch truncated-thread "$test_dir/truncated.state"
 [[ "$watch_status" -ne 0 ]] || fail "truncated thread did not fail closed"
 grep -Fq 'review thread exceeds 100 comments' "$test_dir/stderr" || fail "truncation failure was not explained"
@@ -244,6 +267,15 @@ run_watch command "$command_state"
 [[ "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] || fail "explicit review command was not reported"
 run_watch command "$command_state"
 [[ ! -s "$test_dir/stdout" ]] || fail "explicit review command was reported twice"
+
+run_watch command-untrusted "$test_dir/command-untrusted.state"
+[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "review command from an outside commenter was reported"
+
+run_watch command-untrusted "$test_dir/command-custom-trust.state" PR_WATCH_TRUSTED_ASSOCIATIONS=OWNER,NONE
+[[ "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] || fail "PR_WATCH_TRUSTED_ASSOCIATIONS was not applied"
+
+run_watch command "$test_dir/bad-trust.state" 'PR_WATCH_TRUSTED_ASSOCIATIONS=OWNER;NONE'
+[[ "$watch_status" -eq 2 ]] || fail "invalid trusted association list was accepted"
 
 cap_state="$test_dir/cap.state"
 GH_EVENT_ID=50 GH_EVENT_TIME=2026-08-26T10:03:00Z run_watch command "$cap_state"
@@ -314,5 +346,7 @@ run_watch tiered-override "$override_state" PR_WATCH_COHORT="$cohort"
 [[ "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] || fail "explicit review command did not wake deferred bot"
 run_watch tiered-override "$override_state" PR_WATCH_COHORT="$cohort"
 [[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "override command woke deferred bot twice"
+run_watch tiered-override-untrusted "$test_dir/tiered-override-untrusted.state" PR_WATCH_COHORT="$cohort"
+[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "override command from an outside commenter woke deferred bot"
 
 printf 'pr-watch tests passed\n'

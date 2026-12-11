@@ -45,6 +45,10 @@ Add the label when the pull request is ready.
 With `PR_REVIEW_COHORT` set, tiered re-reviews defer previously approved bots while another bot has `CHANGES_REQUESTED`.
 Once no bot requests changes, previously approved bots wake on the next poll for one final delta sign-off review.
 Comment `@<bot> review` or `/review <bot>` to wake a deferred bot immediately.
+Review commands and replies in a bot's review threads count only from a trusted commenter.
+A trusted commenter has the GitHub author association `OWNER`, `MEMBER`, or `COLLABORATOR`.
+Set `PR_WATCH_TRUSTED_ASSOCIATIONS` to change the list.
+Comments from other accounts never start a bot run.
 On a repository with a ruleset, a pull request without the label stays blocked, because `bot-review-quorum` needs the approvals.
 
 Each bot host maintains a bare repository cache under `~/.local/share/pr-review/work/repos/` and one detached worktree per active pull request under `~/.local/share/pr-review/work/prs/`.
