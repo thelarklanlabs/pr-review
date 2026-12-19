@@ -60,6 +60,31 @@ _pr_watch_was_push_dismissed_approval() {
     return 1
 }
 
+_pr_watch_jq_login_list() {
+    local csv="$1" out="" item
+    local -a items=()
+    IFS=',' read -r -a items <<<"$csv"
+    for item in "${items[@]}"; do
+        [[ -n "$item" ]] || continue
+        out+="${out:+,}\"${item,,}\""
+    done
+    printf '%s' "$out"
+}
+
+_pr_watch_has_owner_waiver() {
+    local repo="$1" number="$2" head="$3"
+    local waiver_prefixes waiver_prefix head_lc="${head,,}"
+    waiver_prefixes=$(_pr_watch_gh api --paginate \
+        "/repos/$repo/issues/$number/comments?per_page=100" \
+        --jq "$waiver_jq_filter") || return 2
+    while IFS= read -r waiver_prefix; do
+        if [[ "$waiver_prefix" =~ ^[0-9a-f]{7,40}$ && "$head_lc" == "$waiver_prefix"* ]]; then
+            return 0
+        fi
+    done <<<"$waiver_prefixes"
+    return 1
+}
+
 _pr_watch_thread_replies() {
     local repo="$1" number="$2" since="$3" reviewer="$4" trusted_jq_list="$5"
     local thread_query comments_query reply_filter rows kind id time thread_id cursor page
@@ -153,6 +178,7 @@ main() {
 
     # PR_WATCH_OWNER is one account or a comma-separated list, for example "thelarklan,thelarklanlabs".
     local owners="${PR_WATCH_OWNER:-thelarklan}"
+    local waiver_owners="${PR_WATCH_WAIVER_OWNER:-}"
     local configured_reviewer="${PR_WATCH_REVIEWER:-}"
     # PR_WATCH_COHORT enables tiered re-reviews when set to the automated bot logins.
     local cohort="${PR_WATCH_COHORT:-}"
@@ -164,6 +190,10 @@ main() {
 
     if [[ ! "$owners" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
         _pr_watch_error "PR_WATCH_OWNER must be a GitHub account name or a comma-separated list of names"
+        return 2
+    fi
+    if [[ -n "$waiver_owners" && ! "$waiver_owners" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
+        _pr_watch_error "PR_WATCH_WAIVER_OWNER must be a GitHub login or a comma-separated list of logins"
         return 2
     fi
     IFS=',' read -r -a owner_list <<<"$owners"
@@ -232,6 +262,20 @@ main() {
         return 1
     fi
     command_body_filter="((.body // \"\") | test(\"(^|\\n)[ \\t]*(@${reviewer,,}[ \\t]+(please[ \\t]+)?review|/review[ \\t]+${reviewer,,})($|[^A-Za-z0-9_-])\"; \"i\"))"
+    local waiver_excluded_csv waiver_excluded_jq_list waiver_owner_jq_list owner_jq_list waiver_owner_expr waiver_jq_filter
+    waiver_excluded_csv="${reviewer},larkbot-codex,larkbot-claude,larkbot-gemini${cohort:+,$cohort}"
+    waiver_excluded_jq_list=$(_pr_watch_jq_login_list "$waiver_excluded_csv")
+    if [[ -n "$waiver_owners" ]]; then
+        waiver_owner_jq_list=$(_pr_watch_jq_login_list "$waiver_owners")
+        # shellcheck disable=SC2016 # $login is a jq variable.
+        waiver_owner_expr='($login | IN('"$waiver_owner_jq_list"'))'
+    else
+        owner_jq_list=$(_pr_watch_jq_login_list "$owners")
+        # shellcheck disable=SC2016 # $login is a jq variable.
+        waiver_owner_expr='((.author_association // "") == "OWNER" or ($login | IN('"$owner_jq_list"')))'
+    fi
+    # shellcheck disable=SC2016 # $login is a jq variable.
+    waiver_jq_filter='.[] | ((.user.login // "") | ascii_downcase) as $login | select($login != "" and ($login | IN('"$waiver_excluded_jq_list"') | not) and '"$waiver_owner_expr"') | (.body // "" | split("\n")[]) | sub("\r$"; "") | match("^[ \t]*/quorum[ \t]+waive[ \t]+([A-Za-z0-9-]+)[ \t]+([0-9a-fA-F]{7,40})[ \t]+(.+)$"; "i") | {bot: (.captures[0].string | ascii_downcase), sha: (.captures[1].string | ascii_downcase), reason: (.captures[2].string | gsub("^[[:space:]]+|[[:space:]]+$"; ""))} | select(.reason != "" and .bot == "'"${reviewer,,}"'") | .sha'
     if ! command -v flock >/dev/null 2>&1; then
         _pr_watch_error "flock is not installed"
         return 1
@@ -272,7 +316,7 @@ main() {
     local review_rows login login_lc commit submitted review_state state_uc review_id
     local reviewed="" last_review="" last_review_id=""
     local my_decisive_state="" my_decisive_commit="" my_decisive_time="" my_decisive_id=""
-    local my_latest_time="" prior_approved=0 prior_approved_commit="" push_dismissed_status=0
+    local my_latest_time="" prior_approved=0 prior_approved_commit="" push_dismissed_status=0 waiver_status=0
     local peer_lc blocking_list override_rows override_id override_time override_key
     local timeline_rows event_id event_time ready_id="" ready_time=""
     local thread_rows
@@ -456,6 +500,22 @@ main() {
                         fi
                         continue
                     fi
+                fi
+            fi
+
+            if [[ "$my_decisive_state" != "CHANGES_REQUESTED" ]]; then
+                waiver_status=0
+                _pr_watch_has_owner_waiver "$repo" "$number" "$head" || waiver_status=$?
+                if ((waiver_status == 0)); then
+                    if [[ "$verbose" == "1" ]]; then
+                        printf 'pr-watch: skipping %s#%s at %s (waived by owner)\n' \
+                            "$repo" "$number" "$head" >&2
+                    fi
+                    continue
+                elif ((waiver_status == 2)); then
+                    _pr_watch_warn_skip "$repo" "$number" "cannot read waiver comments"
+                    pr_errors=$((pr_errors + 1))
+                    continue
                 fi
             fi
 
