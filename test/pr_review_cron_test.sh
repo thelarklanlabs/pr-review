@@ -1791,10 +1791,45 @@ fallback_budget_deferral() {
         fail "cron did not log why it skipped the fallback"
 }
 
+budget_clamp_and_validation() {
+    setup_reliability_poll budget-clamp
+    if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RUN_BUDGET_SECONDS=60 PR_REVIEW_KILL_AFTER=60s \
+        "$project_dir/bin/pr-review-cron" 2>/dev/null; then
+        fail "kill-after >= run budget was accepted"
+    fi
+    printf '1000\n' >"$reliability_dir/clock"
+    run_reliability_poll owner/first#10 confirmed \
+        PR_REVIEW_PATH="$budget_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_RUN_BUDGET_SECONDS=200 PR_REVIEW_KILL_AFTER=120s PR_REVIEW_TIMEOUT=45m \
+        FAKE_PROVIDER_END_EPOCH=1010 || fail "clamped short run budget did not run review"
+    [[ "$(<"$reliability_dir/timeout-args")" == '--kill-after=120s 80s' ]] ||
+        fail "short run budget did not clamp min_item_budget and timeout cleanly"
+}
+
+agy_unprefixed_signin_stderr() {
+    setup_reliability_poll agy-signin-stderr
+    local fake_agy="$reliability_dir/fake-agy"
+    cat >"$fake_agy" <<'EOF'
+#!/usr/bin/env bash
+printf 'Your session sign-in can end soon; please sign in again.\n' >&2
+exit 1
+EOF
+    chmod +x "$fake_agy"
+    if run_reliability_poll owner/another#8 unused \
+        PR_REVIEW_PROVIDER=gemini PR_REVIEW_GEMINI_DRIVER=agy PR_REVIEW_GEMINI_BIN="$fake_agy" \
+        PR_REVIEW_MAX_FAILURES=2; then
+        fail "unprefixed agy sign-in stderr unexpectedly succeeded"
+    fi
+    # shellcheck disable=SC2016 # Backticks are literal Markdown spans in alert output.
+    grep -Fq 'Authentication diagnostic for `gemini`:' "$reliability_dir/alert.log" ||
+        fail "unprefixed agy sign-in stderr did not trigger auth alert"
+}
+
 reliability_failures=0
 set +e
 for reliability_case in watch_escalation_lifecycle failure_escalation_lifecycle scoped_auth_diagnostics \
-    redacted_health_alert batch_budget_deferral fallback_budget_deferral; do
+    redacted_health_alert batch_budget_deferral fallback_budget_deferral \
+    budget_clamp_and_validation agy_unprefixed_signin_stderr; do
     (set -e; "$reliability_case")
     reliability_failures=$((reliability_failures + ($? != 0)))
 done

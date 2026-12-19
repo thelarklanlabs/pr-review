@@ -116,6 +116,15 @@ if ! kill_after_s=$(parse_duration_seconds "${PR_REVIEW_KILL_AFTER:-2m}") || (( 
     exit 2
 fi
 
+if (( kill_after_s >= run_budget )); then
+    printf 'pr-review-cron: PR_REVIEW_KILL_AFTER must be smaller than PR_REVIEW_RUN_BUDGET_SECONDS\n' >&2
+    exit 2
+fi
+
+if (( min_item_budget > run_budget - kill_after_s )); then
+    min_item_budget=$((run_budget - kill_after_s))
+fi
+
 git_base_url="${PR_REVIEW_GIT_BASE_URL:-https://github.com}"
 git_base_url="${git_base_url%/}"
 if [[ -z "$git_base_url" ]]; then
@@ -315,7 +324,7 @@ reconcile_escalations() {
         [[ -n "$item" ]] || continue
         if [[ -z "${new_escalations[$item]:-}" ]] &&
             metadata=$(gh pr view "${item##*#}" --repo "${item%#*}" --json state,headRefOid \
-                --jq '[.state, .headRefOid] | @tsv'); then
+                --jq '[.state, .headRefOid] | @tsv' </dev/null); then
             IFS=$'\t' read -r pr_state pr_head <<<"$metadata"
             if [[ "$pr_state" == MERGED || "$pr_state" == CLOSED ||
                 ( -n "$head" && "$head" != - && -n "$pr_head" && "$pr_head" != "$head" ) ]]; then
@@ -842,6 +851,9 @@ check_provider_auth_alert() {
         fi
         diagnostics=$(
             grep -Eih "^($prefix)" "$provider_err" "$provider_out" || true
+            if [[ "$provider" == gemini ]]; then
+                grep -Eih 'sign-in can end' "$provider_err" || true
+            fi
             jq -Rr '
                 fromjson? | objects | .error |
                 if type == "object" then .message else . end | strings
@@ -962,10 +974,6 @@ while IFS= read -r item; do
         commit_item_state "$item"
         continue
     fi
-    if ! set_provider_timeout; then
-        defer_item_for_budget
-        continue
-    fi
 
     set +e
     pr_meta_raw=$(read_pr_metadata "$repo" "$number")
@@ -1019,6 +1027,10 @@ while IFS= read -r item; do
         printf '[%s] %s at %s waiting for retry after %s (%s, attempt %s/%s)\n' \
             "$(date --iso-8601=seconds)" "$item" "$current_head" "$next_retry_iso" \
             "$failure_kind" "$attempt_count" "$item_max_failures"
+        continue
+    fi
+    if ! set_provider_timeout; then
+        defer_item_for_budget
         continue
     fi
 
