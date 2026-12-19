@@ -76,6 +76,46 @@ if [[ ! "$cleanup_interval" =~ ^(0|[1-9][0-9]*)$ ]]; then
     exit 2
 fi
 
+alert_redact="${PR_REVIEW_ALERT_REDACT:-0}"
+if [[ "$alert_redact" != 0 && "$alert_redact" != 1 ]]; then
+    printf 'pr-review-cron: PR_REVIEW_ALERT_REDACT must be 0 or 1\n' >&2
+    exit 2
+fi
+
+run_budget="${PR_REVIEW_RUN_BUDGET_SECONDS:-2400}"
+if [[ ! "$run_budget" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_RUN_BUDGET_SECONDS must be a positive integer\n' >&2
+    exit 2
+fi
+
+min_item_budget="${PR_REVIEW_MIN_ITEM_BUDGET_SECONDS:-300}"
+if [[ ! "$min_item_budget" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_MIN_ITEM_BUDGET_SECONDS must be a non-negative integer\n' >&2
+    exit 2
+fi
+
+parse_duration_seconds() {
+    local duration="$1" multiplier
+    [[ "$duration" =~ ^([0-9]+)([smhd]?)$ ]] || return 1
+    case "${BASH_REMATCH[2]}" in
+        "" | s) multiplier=1 ;;
+        m) multiplier=60 ;;
+        h) multiplier=3600 ;;
+        d) multiplier=86400 ;;
+    esac
+    printf '%d\n' "$((10#${BASH_REMATCH[1]} * multiplier))"
+}
+
+if ! configured_timeout_s=$(parse_duration_seconds "${PR_REVIEW_TIMEOUT:-45m}"); then
+    printf 'pr-review-cron: PR_REVIEW_TIMEOUT must be integer seconds or use a s, m, h, or d suffix\n' >&2
+    exit 2
+fi
+
+if ! kill_after_s=$(parse_duration_seconds "${PR_REVIEW_KILL_AFTER:-2m}") || (( kill_after_s <= 0 )); then
+    printf 'pr-review-cron: PR_REVIEW_KILL_AFTER must be a positive duration in seconds, minutes, hours, or days\n' >&2
+    exit 2
+fi
+
 git_base_url="${PR_REVIEW_GIT_BASE_URL:-https://github.com}"
 git_base_url="${git_base_url%/}"
 if [[ -z "$git_base_url" ]]; then
@@ -104,6 +144,7 @@ prs_root="$work_root/prs"
 log_file="$state_dir/cron.log"
 state_file="$state_dir/pr-watch.seen"
 failure_file="$state_dir/provider-failures"
+escalation_file="$state_dir/escalations.state"
 last_alert_file="$state_dir/last-alert-key"
 cleanup_stamp_file="$state_dir/last-cleanup"
 owner="${PR_REVIEW_OWNER:-${PR_WATCH_OWNER:-thelarklan}}"
@@ -113,7 +154,7 @@ review_label="${PR_REVIEW_LABEL:-${PR_WATCH_LABEL:-}}"
 alert_repo="${PR_REVIEW_ALERT_REPO:-}"
 
 mkdir -p -- "$state_dir" "$cache_dir" "$work_root" "$repos_root" "$prs_root"
-touch -- "$log_file" "$state_file" "$failure_file"
+touch -- "$log_file" "$state_file" "$failure_file" "$escalation_file"
 if (( $(stat -c %s -- "$log_file") > 5242880 )); then
     tail -n 2000 -- "$log_file" >"$log_file.next"
     mv -f -- "$log_file.next" "$log_file"
@@ -154,11 +195,15 @@ provider_err="$run_dir/provider.err"
 alert_next="$run_dir/last-alert-key.next"
 cleanup_stamp_next="$run_dir/last-cleanup.next"
 gemini_cli_home="$run_dir/gemini-cli-home"
+escalation_next=""
 
 cleanup() {
     rm -f -- "$work_file" "$error_file" "$candidate_state" "$before_state" \
         "$delta_file" "$failure_next" "$provider_out" "$provider_err" "$alert_next" \
         "$cleanup_stamp_next" "${candidate_state}.lock"
+    if [[ -n "$escalation_next" ]]; then
+        rm -f -- "$escalation_next"
+    fi
     rm -rf -- "$gemini_cli_home"
     rmdir -- "$run_dir" 2>/dev/null || true
 }
@@ -246,6 +291,41 @@ prune_other_heads() {
     awk -v item="$item" -v head="$head" \
         '!($1 == item && $2 != head)' "$failure_file" >"$failure_next"
     mv -f -- "$failure_next" "$failure_file"
+}
+
+declare -A new_escalations=()
+
+write_escalation_state() {
+    local item="$1" head="${2:-}" reason="${3:-}"
+    escalation_next=$(mktemp "$state_dir/escalations.next.XXXXXXXX")
+    awk -F '\t' -v item="$item" '$1 != item' "$escalation_file" >"$escalation_next"
+    if [[ -n "$reason" ]]; then
+        printf '%s\t%s\t%s\n' "$item" "$head" "$reason" >>"$escalation_next"
+        new_escalations["$item"]=1
+    fi
+    mv -f -- "$escalation_next" "$escalation_file"
+}
+
+reconcile_escalations() {
+    local item head reason metadata pr_state pr_head
+    active_escalations=0
+    [[ -s "$escalation_file" ]] || return 0
+    escalation_next=$(mktemp "$state_dir/escalations.next.XXXXXXXX")
+    while IFS=$'\t' read -r item head reason; do
+        [[ -n "$item" ]] || continue
+        if [[ -z "${new_escalations[$item]:-}" ]] &&
+            metadata=$(gh pr view "${item##*#}" --repo "${item%#*}" --json state,headRefOid \
+                --jq '[.state, .headRefOid] | @tsv'); then
+            IFS=$'\t' read -r pr_state pr_head <<<"$metadata"
+            if [[ "$pr_state" == MERGED || "$pr_state" == CLOSED ||
+                ( -n "$head" && "$head" != - && -n "$pr_head" && "$pr_head" != "$head" ) ]]; then
+                continue
+            fi
+        fi
+        printf '%s\t%s\t%s\n' "$item" "$head" "$reason" >>"$escalation_next"
+        active_escalations=$((active_escalations + 1))
+    done <"$escalation_file"
+    mv -f -- "$escalation_next" "$escalation_file"
 }
 
 is_newer_review() {
@@ -521,7 +601,8 @@ write_gemini_cli_home() {
 }
 
 run_provider() {
-    local prompt="$1" pr_worktree="$2" pr_scratch="$3" executable driver
+    local prompt="$1" pr_worktree="$2" effective_timeout="$3" executable driver
+    local -a timeout_args=(--signal=TERM "--kill-after=${kill_after_s}s" "$effective_timeout")
     local codex_model codex_effort claude_model claude_effort agy_model agy_effort
     local -a codex_args claude_args agy_args gemini_args gemini_env
 
@@ -542,7 +623,7 @@ run_provider() {
                 codex_args+=(--config "model_reasoning_effort=\"$codex_effort\"")
             fi
             codex_args+=(--add-dir "$pr_worktree" -- "$prompt")
-            timeout --signal=TERM --kill-after=2m "${PR_REVIEW_TIMEOUT:-45m}" \
+            timeout "${timeout_args[@]}" \
                 "$executable" "${codex_args[@]}"
             ;;
         claude)
@@ -561,7 +642,7 @@ run_provider() {
                 claude_args+=(--effort "$claude_effort")
             fi
             claude_args+=(--add-dir "$pr_worktree" -- "$prompt")
-            timeout --signal=TERM --kill-after=2m "${PR_REVIEW_TIMEOUT:-45m}" \
+            timeout "${timeout_args[@]}" \
                 "$executable" "${claude_args[@]}"
             ;;
         gemini)
@@ -588,7 +669,7 @@ run_provider() {
                         gemini_env+=("GEMINI_CLI_HOME=$gemini_cli_home")
                     fi
                     env "${gemini_env[@]}" \
-                        timeout --signal=TERM --kill-after=2m "${PR_REVIEW_TIMEOUT:-45m}" \
+                        timeout "${timeout_args[@]}" \
                         "$executable" "${gemini_args[@]}"
                     ;;
                 agy)
@@ -601,14 +682,14 @@ run_provider() {
                     agy_args=(
                         --dangerously-skip-permissions
                         --output-format text
-                        --print-timeout "${PR_REVIEW_TIMEOUT:-45m}"
+                        --print-timeout "$effective_timeout"
                         --model "$agy_model"
                     )
                     if [[ -n "$agy_effort" ]]; then
                         agy_args+=(--effort "$agy_effort")
                     fi
                     agy_args+=("--print=$prompt")
-                    timeout --signal=TERM --kill-after=2m "${PR_REVIEW_TIMEOUT:-45m}" \
+                    timeout "${timeout_args[@]}" \
                         "$executable" "${agy_args[@]}"
                     ;;
                 *)
@@ -700,6 +781,20 @@ declare -a alert_reasons=()
 declare -a alert_lines=()
 auth_pattern='Failed to authenticate|Failed to refresh token|sign-in can end|claude auth login|Please log out and sign in again|token expired|invalid_jwt'
 rate_limit_msg_pattern='hit your .*limit|usage limit|rate[ _-]?limit|too many requests|HTTP/[0-9.]+ 429|status[=: ]429|(^|[^0-9])429([^0-9]|$)|overloaded_error|RESOURCE_EXHAUSTED'
+error_prefix='(ERROR|FATAL):[[:space:]]'
+api_error_prefix='API Error:'
+agy_error_prefix='AGY_ERROR:'
+plain_auth_prefix='Failed to authenticate|Failed to refresh token|Please log out and sign in again'
+
+codex_error_messages() {
+    jq -Rsr --argjson last "${2:-false}" '
+        [splits("\n") | fromjson? | objects |
+            if .type == "error" then .message
+            elif .type == "turn.failed" then .error.message?
+            else empty end | strings]
+        | if $last then last // empty else .[] end
+    ' "$1"
+}
 
 is_rate_limit_failure() {
     local prov="$1" status="$2" out_file="$3" err_file="$4"
@@ -709,42 +804,59 @@ is_rate_limit_failure() {
         return 1
     fi
     if [[ "$prov" == "codex" ]]; then
-        last_diag=$(jq -Rsr '
-            split("\n")
-            | map(fromjson? | select(type == "object") |
-                if .type == "error" then (.message // empty)
-                elif .type == "turn.failed" then (.error.message // empty)
-                else empty end)
-            | last // empty
-        ' "$out_file" 2>/dev/null || true)
+        last_diag=$(codex_error_messages "$out_file" true 2>/dev/null || true)
         if [[ -n "$last_diag" ]]; then
             grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
             return $?
         fi
-        last_diag=$(grep -Eih '^(ERROR|Error|FATAL|Fatal):[[:space:]]' "$err_file" | tail -n 1 || true)
+        last_diag=$(grep -Eih "^$error_prefix" "$err_file" | tail -n 1 || true)
         [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
         return $?
     fi
     if [[ "$prov" == "gemini" ]]; then
-        last_diag=$(grep -Eih '^AGY_ERROR:' "$err_file" "$out_file" | tail -n 1 || true)
+        last_diag=$(grep -Eih "^$agy_error_prefix" "$err_file" "$out_file" | tail -n 1 || true)
         if [[ -n "$last_diag" ]]; then
             grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
             return $?
         fi
     fi
-    last_diag=$(grep -Eih "^(You've hit your .*limit|You have hit your .*limit|API Error:[[:space:]]|AGY_ERROR:|(ERROR|Error|FATAL|Fatal):[[:space:]]|\\{.*\"error\")" \
+    last_diag=$(grep -Eih "^(You've hit your .*limit|You have hit your .*limit|${api_error_prefix}[[:space:]]|$agy_error_prefix|$error_prefix|\\{.*\"error\")" \
         "$out_file" "$err_file" | tail -n 1 || true)
     [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
 }
 
 check_provider_auth_alert() {
-    local auth_line
-    if grep -Eiq "$auth_pattern" "$provider_out" "$provider_err"; then
+    local diagnostics auth_line prefix
+    if [[ "$provider" == codex ]]; then
+        diagnostics=$(
+            codex_error_messages "$provider_out" 2>/dev/null || true
+            grep -Eih "^($error_prefix|$plain_auth_prefix)" "$provider_out" || true
+            grep -Eih "^$error_prefix" "$provider_err" || true
+        )
+    else
+        prefix="$api_error_prefix|$error_prefix|$plain_auth_prefix"
+        if [[ "$provider" == gemini ]]; then
+            prefix="$prefix|$agy_error_prefix"
+        else
+            prefix="$prefix|((Please )?(run|use) )?claude auth login|Not logged in.*claude auth login"
+        fi
+        diagnostics=$(
+            grep -Eih "^($prefix)" "$provider_err" "$provider_out" || true
+            jq -Rr '
+                fromjson? | objects | .error |
+                if type == "object" then .message else . end | strings
+            ' "$provider_err" "$provider_out" 2>/dev/null || true
+        )
+    fi
+    if auth_line=$(grep -Eim 1 "$auth_pattern" <<<"$diagnostics"); then
         auth_alert=1
         item_auth_alert=1
-        auth_line=$(grep -hEim 1 "$auth_pattern" "$provider_out" "$provider_err" | cut -c 1-200)
         alert_reasons+=("auth:$provider")
-        alert_lines+=("- Authentication diagnostic for \`$provider\`: \`$auth_line\`")
+        if (( alert_redact )); then
+            alert_lines+=("- Authentication failure for \`$provider\` (diagnostic redacted; check host cron.log)")
+        else
+            alert_lines+=("- Authentication diagnostic for \`$provider\`: \`${auth_line:0:200}\`")
+        fi
     fi
 }
 
@@ -800,6 +912,28 @@ run_gemini_fallback_provider() {
         run_provider "$@"
 }
 
+set_provider_timeout() {
+    local effective_timeout_s
+    remaining=$((run_deadline - $(date +%s)))
+    if (( remaining < min_item_budget || remaining <= kill_after_s )); then
+        return 1
+    fi
+    effective_timeout_s=$((remaining - kill_after_s))
+    # A configured timeout of zero leaves the run deadline as the only limit.
+    if (( configured_timeout_s > 0 && configured_timeout_s < effective_timeout_s )); then
+        effective_timeout_s="$configured_timeout_s"
+    fi
+    effective_timeout="${effective_timeout_s}s"
+}
+
+defer_item_for_budget() {
+    printf '[%s] deferring %s: run lock budget exhausted (%ss remaining); leaving for next cron tick\n' \
+        "$(date --iso-8601=seconds)" "$item" "$remaining"
+    deferred=$((deferred + 1))
+}
+
+run_start_epoch=$(date +%s)
+run_deadline=$((run_start_epoch + run_budget))
 while IFS= read -r item; do
     [[ -n "$item" ]] || continue
     if [[ ! "$item" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$ ]]; then
@@ -807,17 +941,32 @@ while IFS= read -r item; do
         failed=$((failed + 1))
         continue
     fi
-    if grep -Fq "ESCALATE: $item " "$error_file"; then
+    repo="${item%#*}"
+    number="${item##*#}"
+    if watch_escalation=$(grep -Fm 1 "ESCALATE: $item " "$error_file"); then
+        if [[ "$watch_escalation" =~ [[:space:]]at[[:space:]]([[:xdigit:]]{40}|[[:xdigit:]]{64})[[:space:]]*$ ]]; then
+            watch_head="${BASH_REMATCH[1]}"
+        else
+            watch_meta=$(read_pr_metadata "$repo" "$number") || watch_meta=""
+            watch_head="${watch_meta%%$'\n'*}"
+        fi
+        write_escalation_state "$item" "${watch_head:--}" watch-escalate
         printf '[%s] %s requires human review; autonomous follow-ups stopped\n' \
             "$(date --iso-8601=seconds)" "$item"
         alert_reasons+=("watch-escalate:$item")
-        alert_lines+=("- Escalated from watcher follow-up limit: $item")
+        if (( alert_redact )); then
+            alert_lines+=("- Escalated from watcher follow-up limit (item redacted; check host cron.log)")
+        else
+            alert_lines+=("- Escalated from watcher follow-up limit: $item")
+        fi
         commit_item_state "$item"
         continue
     fi
+    if ! set_provider_timeout; then
+        defer_item_for_budget
+        continue
+    fi
 
-    repo="${item%#*}"
-    number="${item##*#}"
     set +e
     pr_meta_raw=$(read_pr_metadata "$repo" "$number")
     pr_meta_status=$?
@@ -964,35 +1113,47 @@ while IFS= read -r item; do
         "" \
         "$branch_body")"
 
+    if ! set_provider_timeout; then
+        defer_item_for_budget
+        continue
+    fi
     printf '[%s] reviewing %s at %s (mode=%s, worktree=%s)\n' \
         "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
     : >"$provider_out"
     : >"$provider_err"
     set +e
-    (cd -- "$pr_scratch" && run_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+    (cd -- "$pr_scratch" && run_provider "$prompt" "$pr_worktree" "$effective_timeout") </dev/null >"$provider_out" 2>"$provider_err"
     provider_status=$?
     set -e
     cat -- "$provider_out"
     cat -- "$provider_err"
 
     item_auth_alert=0
-    check_provider_auth_alert
     query_after_review "$repo" "$number"
 
     fallback_kind=""
     if ! is_review_confirmed; then
+        check_provider_auth_alert
         if can_retry_codex_fallback; then
             fallback_kind=codex
-            printf '[%s] %s hit Codex rate limit; retrying with fallback API key\n' \
-                "$(date --iso-8601=seconds)" "$item"
         elif can_retry_gemini_fallback; then
             fallback_kind=gemini
-            printf '[%s] %s hit an agy quota or sign-in failure; retrying with Gemini CLI and fallback API key\n' \
-                "$(date --iso-8601=seconds)" "$item"
         fi
     fi
 
+    if [[ -n "$fallback_kind" ]] && ! set_provider_timeout; then
+        printf '[%s] skipping fallback for %s: run lock budget exhausted (%ss remaining)\n' \
+            "$(date --iso-8601=seconds)" "$item" "$remaining"
+        fallback_kind=""
+    fi
     if [[ -n "$fallback_kind" ]]; then
+        if [[ "$fallback_kind" == codex ]]; then
+            printf '[%s] %s hit Codex rate limit; retrying with fallback API key\n' \
+                "$(date --iso-8601=seconds)" "$item"
+        else
+            printf '[%s] %s hit an agy quota or sign-in failure; retrying with Gemini CLI and fallback API key\n' \
+                "$(date --iso-8601=seconds)" "$item"
+        fi
         printf '[%s] reviewing %s at %s (mode=%s, fallback=api-key, worktree=%s)\n' \
             "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
         : >"$provider_out"
@@ -1003,22 +1164,27 @@ while IFS= read -r item; do
         item_auth_alert=0
         set +e
         if [[ "$fallback_kind" == "codex" ]]; then
-            (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+            (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$effective_timeout") </dev/null >"$provider_out" 2>"$provider_err"
         else
-            (cd -- "$pr_scratch" && run_gemini_fallback_provider "$prompt" "$pr_worktree" "$pr_scratch") </dev/null >"$provider_out" 2>"$provider_err"
+            (cd -- "$pr_scratch" && run_gemini_fallback_provider "$prompt" "$pr_worktree" "$effective_timeout") </dev/null >"$provider_out" 2>"$provider_err"
         fi
         provider_status=$?
         set -e
         cat -- "$provider_out"
         cat -- "$provider_err"
 
-        check_provider_auth_alert
         query_after_review "$repo" "$number"
+        if ! is_review_confirmed; then
+            check_provider_auth_alert
+        fi
     fi
 
     if is_review_confirmed; then
         if [[ "$after_review_state" == "APPROVED" || "$after_review_state" == "CHANGES_REQUESTED" ]]; then
             printf '%s\t%s\t%s\n' "$after_review_id" "$base_ref" "$merge_base" >"$baseline_file"
+        fi
+        if [[ -s "$escalation_file" ]]; then
+            write_escalation_state "$item"
         fi
         commit_item_state "$item"
         clear_failures "$item" "$current_head"
@@ -1049,11 +1215,16 @@ while IFS= read -r item; do
             "$item" "$provider_status" "${before_review_id:-none}" "${after_review_id:-none}" \
             "${after_head:-unknown}"
         if ((attempt_count >= item_max_failures)); then
+            write_escalation_state "$item" "$current_head" escalate
             commit_item_state "$item"
             printf 'pr-review-cron: ESCALATE: %s failed %s consecutive attempt(s) at %s; automatic retries paused\n' \
                 "$item" "$attempt_count" "$current_head"
             alert_reasons+=("escalate:$item@$current_head")
-            alert_lines+=("- Review paused after $attempt_count failure(s): $item at \`$current_head\`")
+            if (( alert_redact )); then
+                alert_lines+=("- Review paused after $attempt_count failure(s) (item redacted; check host cron.log)")
+            else
+                alert_lines+=("- Review paused after $attempt_count failure(s): $item at \`$current_head\`")
+            fi
         elif ((next_retry > 0)); then
             next_retry_iso=$(date --iso-8601=seconds -d "@$next_retry")
             printf '[%s] %s at %s (%s) retry %s/%s scheduled after %s\n' \
@@ -1064,12 +1235,13 @@ while IFS= read -r item; do
 done <"$work_file"
 
 cleanup_closed_pr_worktrees
+reconcile_escalations
 
 if (( ${#alert_reasons[@]} > 0 )); then
     alert_fingerprint=$(printf '%s\n' "${alert_reasons[@]}" | LC_ALL=C sort -u | paste -sd ',' -)
     alert_summary=$(printf '%s\n' "${alert_lines[@]}" | awk '!seen[$0]++')
     emit_health_alert "$alert_fingerprint" "$alert_summary"
-elif (( failed == 0 && paused == 0 && deferred == 0 && auth_alert == 0 )); then
+elif (( failed == 0 && paused == 0 && deferred == 0 && auth_alert == 0 && active_escalations == 0 )); then
     resolve_health_alert
 fi
 
