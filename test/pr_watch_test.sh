@@ -2,6 +2,7 @@
 set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+unset PR_REVIEW_NETWORK_TIMEOUT PR_WATCH_NETWORK_TIMEOUT PR_WATCH_TRUSTED_AUTHORS
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 
@@ -16,6 +17,18 @@ cat >"$test_dir/bin/gh" <<'EOF'
 set -euo pipefail
 
 printf '%s\n' "$*" >>"$GH_CALL_LOG"
+
+apply_filter() {
+    while (($# > 1)); do
+        if [[ "$1" == "--jq" ]]; then
+            jq -r "$2"
+            return
+        fi
+        shift
+    done
+    printf 'missing --jq filter\n' >&2
+    return 10
+}
 
 if [[ "$*" == "auth status" ]]; then
     exit 0
@@ -40,14 +53,51 @@ if [[ "$1" == "search" && "${2:-}" == "prs" ]]; then
         printf 'thelarklan/draft\t2\tother-user\ttrue\n'
         exit 0
     fi
+    if [[ "$GH_SCENARIO" == "trusted-authors" ]]; then
+        printf 'thelarklan/repo\t1\toutsider\tfalse\n'
+        printf 'thelarklan/repo\t2\tTHELARKLAN\tfalse\n'
+        printf 'thelarklan/repo\t3\tthelarklan\tfalse\n'
+        exit 0
+    fi
     printf 'thelarklan/repo\t1\tother-user\tfalse\n'
+    if [[ "$GH_SCENARIO" == mixed-* ]]; then
+        printf 'thelarklan/repo\t2\tother-user\tfalse\n'
+    fi
     exit 0
 fi
 
-case " $* " in
+endpoint=" $* "
+case "${GH_FAIL_STAGE:-}" in
+    details) failure_pattern=" /repos/thelarklan/repo/pulls/1 " ;;
+    reviews) failure_pattern=" /repos/thelarklan/repo/pulls/1/reviews?" ;;
+    timeline) failure_pattern=" /repos/thelarklan/repo/issues/1/timeline?" ;;
+    threads) failure_pattern=" api graphql " ;;
+    thread-comments) failure_pattern=" threadId=THREAD_1 " ;;
+    commands) failure_pattern=" /repos/thelarklan/repo/issues/1/comments?" ;;
+    "") failure_pattern="" ;;
+    *) exit 10 ;;
+esac
+if [[ -n "$failure_pattern" && "$endpoint" == *"$failure_pattern"* ]]; then
+    printf 'simulated API failure\n' >&2
+    exit 9
+fi
+
+case "$endpoint" in
     *" /repos/thelarklan/repo/pulls/1 "*)
         printf 'head-one\tfalse\tother-user\n'
         ;;
+    *" /repos/thelarklan/repo/pulls/2 "*)
+        if [[ "$GH_SCENARIO" == "trusted-authors" ]]; then
+            printf 'head-two\tfalse\tTheLarkLan\n'
+        else
+            printf 'head-two\tfalse\tother-user\n'
+        fi
+        ;;
+    *" /repos/thelarklan/repo/pulls/3 "*)
+        printf 'head-three\tfalse\toutsider\n'
+        ;;
+    *" /repos/thelarklan/repo/pulls/2/reviews?per_page=100 "* | \
+    *" /repos/thelarklan/repo/pulls/3/reviews?per_page=100 "*) ;;
     *" /repos/thelarklan/repo/pulls/1/reviews?per_page=100 "*)
         case "$GH_SCENARIO" in
             new-head) ;;
@@ -58,7 +108,7 @@ case " $* " in
                 printf 'larkbot-codex\thead-old\t2026-08-26T10:00:00Z\tAPPROVED\t10\n'
                 printf 'larkbot-claude\thead-old\t2026-08-26T10:01:00Z\tCHANGES_REQUESTED\t11\n'
                 ;;
-            tiered-push-dismissed)
+            tiered-push-dismissed | mixed-push-dismissed-failure)
                 printf 'larkbot-codex\thead-old\t2026-08-26T10:00:00Z\tDISMISSED\t10\n'
                 printf 'larkbot-claude\thead-old\t2026-08-26T10:01:00Z\tCHANGES_REQUESTED\t11\n'
                 ;;
@@ -87,7 +137,7 @@ case " $* " in
                 printf 'larkbot-codex\thead-old\t2026-08-26T10:00:00Z\tAPPROVED\t10\n'
                 printf 'thelarklan\thead-old\t2026-08-26T10:01:00Z\tCHANGES_REQUESTED\t11\n'
                 ;;
-            tiered-override | tiered-override-untrusted)
+            tiered-override | tiered-override-untrusted | mixed-override-failure)
                 printf 'larkbot-codex\thead-old\t2026-08-26T10:00:00Z\tAPPROVED\t10\n'
                 printf 'larkbot-claude\thead-old\t2026-08-26T10:01:00Z\tCHANGES_REQUESTED\t11\n'
                 ;;
@@ -106,20 +156,50 @@ case " $* " in
         fi
         ;;
     *" api graphql "*)
-        case "$GH_SCENARIO" in
-            thread)
-                printf 'false\tfalse\tlarkbot-codex\t30\t2026-08-26T10:02:00Z\tother-user\tCOLLABORATOR\n'
-                ;;
-            thread-untrusted)
-                printf 'false\tfalse\tlarkbot-codex\t33\t2026-08-26T10:02:00Z\toutsider\tNONE\n'
-                ;;
-            resolved-thread)
-                printf 'true\tfalse\tlarkbot-codex\t31\t2026-08-26T10:02:00Z\tother-user\tCOLLABORATOR\n'
-                ;;
-            truncated-thread)
-                printf 'false\ttrue\tlarkbot-codex\t32\t2026-08-26T10:02:00Z\tother-user\tCOLLABORATOR\n'
-                ;;
-        esac
+        if [[ "$endpoint" == *" threadId=THREAD_1 "* ]]; then
+            case "$endpoint" in
+                *" cursor=CURSOR_1 "*)
+                    printf '%s\n' '{"data":{"node":{"comments":{"nodes":[
+                        {"databaseId":130,"createdAt":"2026-08-26T10:04:00Z","author":{"login":"contributor"},"authorAssociation":"MEMBER"}
+                    ],"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR_2"}}}}}'
+                    ;;
+                *" cursor=CURSOR_2 "*)
+                    printf '%s\n' '{"data":{"node":{"comments":{"nodes":[
+                        {"databaseId":131,"createdAt":"2026-08-26T10:05:00Z","author":{"login":"contributor"},"authorAssociation":"MEMBER"},
+                        {"databaseId":132,"createdAt":"2026-08-26T10:06:00Z","author":{"login":"outsider"},"authorAssociation":"NONE"}
+                    ],"pageInfo":{"hasNextPage":false,"endCursor":"CURSOR_3"}}}}}'
+                    ;;
+                *) exit 10 ;;
+            esac | apply_filter "$@"
+            exit
+        fi
+        page_info_key=pageInfo
+        if [[ "$endpoint" == *"commentsPageInfo: pageInfo"* ]]; then
+            page_info_key=commentsPageInfo
+        fi
+        jq -n --arg scenario "$GH_SCENARIO" --arg failure "${GH_FAIL_STAGE:-}" --arg page_info_key "$page_info_key" '
+            def comment($id; $time; $login; $association):
+                {databaseId: $id, createdAt: $time, author: {login: $login}, authorAssociation: $association};
+            def thread($id; $resolved; $root; $reply; $long):
+                {id: $id, isResolved: $resolved, comments: {
+                    nodes: ([comment(1; "2026-08-26T09:59:00Z"; $root; "MEMBER"), $reply] +
+                            (if $long then [range(32; 130) | comment(.; "2026-08-26T10:02:00Z"; "other-user"; "NONE")] else [] end)),
+                    ($page_info_key): {hasNextPage: $long, endCursor: "CURSOR_1"}
+                }};
+            (if $scenario == "thread" then
+                [thread("THREAD_1"; false; "larkbot-codex"; comment(30; "2026-08-26T10:02:00Z"; "other-user"; "COLLABORATOR"); false)]
+            elif $scenario == "thread-untrusted" then
+                [thread("THREAD_1"; false; "larkbot-codex"; comment(33; "2026-08-26T10:02:00Z"; "outsider"; "NONE"); false)]
+            elif $scenario == "resolved-thread" or $scenario == "other-thread" then
+                [thread("THREAD_1"; ($scenario == "resolved-thread");
+                    (if $scenario == "other-thread" then "larkbot-claude" else "larkbot-codex" end);
+                    comment(31; "2026-08-26T10:02:00Z"; "other-user"; "COLLABORATOR"); true)]
+            elif $scenario == "truncated-thread" or $scenario == "mixed-failure" then
+                [thread("THREAD_1"; false; "larkbot-codex"; comment(31; "2026-08-26T10:02:00Z"; "other-user"; "COLLABORATOR");
+                    ($scenario == "truncated-thread" or $failure == "thread-comments"))]
+            else [] end) as $threads |
+            {data: {repository: {pullRequest: {reviewThreads: {nodes: $threads, pageInfo: {hasNextPage: false}}}}}}
+        ' | apply_filter "$@"
         ;;
     *" /repos/thelarklan/repo/issues/1/comments?per_page=100&since=2026-08-26T10:00:00Z "*)
         # Apply the real --jq filter of pr-watch to a JSON fixture, so the tests cover the filter.
@@ -129,19 +209,15 @@ case " $* " in
             command-untrusted | tiered-override-untrusted) association=NONE ;;
         esac
         if [[ -n "$association" ]]; then
-            jq_filter=""
-            previous_arg=""
-            for arg in "$@"; do
-                [[ "$previous_arg" != "--jq" ]] || jq_filter="$arg"
-                previous_arg="$arg"
-            done
-            jq -n \
+            jq -cn \
                 --arg id "${GH_EVENT_ID:-40}" \
                 --arg created_at "${GH_EVENT_TIME:-2026-08-26T10:03:00Z}" \
                 --arg association "$association" \
-                '[{id: ($id | tonumber), created_at: $created_at, user: {login: "other-user"}, author_association: $association, body: "@larkbot-codex please review again"}]' |
-                jq -r "$jq_filter"
-        fi
+                --arg body "${GH_COMMENT_BODY:-@larkbot-codex please review again}" \
+                '[{id: ($id | tonumber), created_at: $created_at, user: {login: "other-user"}, author_association: $association, body: $body}]'
+        else
+            printf '[]\n'
+        fi | apply_filter "$@"
         ;;
     *)
         printf 'unexpected gh call: %s\n' "$*" >&2
@@ -150,6 +226,15 @@ case " $* " in
 esac
 EOF
 chmod +x "$test_dir/bin/gh"
+
+cat >"$test_dir/bin/timeout" <<'EOF'
+#!/bin/bash
+if [[ -n "${WATCH_TIMEOUT_CAPTURE:-}" ]]; then
+    printf '%s %s %s %s %s\n' "$1" "$2" "$3" "$4" "$5" >>"$WATCH_TIMEOUT_CAPTURE"
+fi
+exec /usr/bin/timeout "$@"
+EOF
+chmod +x "$test_dir/bin/timeout"
 
 run_watch() {
     local scenario="$1" state_file="$2"
@@ -212,7 +297,7 @@ exec {held_lock_fd}>&-
 # Link those tools into a separate directory and leave out flock.
 no_flock_bin="$test_dir/no-flock-bin"
 mkdir -p "$no_flock_bin"
-for tool in bash env cat cut date dirname grep jq mkdir mktemp mv rm sed sort touch tr; do
+for tool in bash env cat cut date dirname grep jq mkdir mktemp mv rm sed sort timeout touch tr; do
     if tool_path=$(type -P "$tool"); then
         ln -sf "$tool_path" "$no_flock_bin/$tool"
     fi
@@ -252,21 +337,37 @@ run_watch thread "$thread_state"
 run_watch thread "$thread_state"
 [[ ! -s "$test_dir/stdout" ]] || fail "direct reply was reported twice"
 
-run_watch resolved-thread "$test_dir/resolved.state"
-[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "resolved thread was reported"
+for scenario in resolved-thread other-thread; do
+    run_watch "$scenario" "$test_dir/$scenario.state"
+    [[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "$scenario triggered a follow-up"
+    if grep -Fq 'threadId=THREAD_1' "$test_dir/gh-calls"; then
+        fail "$scenario caused a request for another page of comments"
+    fi
+done
 
 run_watch thread-untrusted "$test_dir/thread-untrusted.state"
 [[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "thread reply from an outside commenter was reported"
 
-run_watch truncated-thread "$test_dir/truncated.state"
-[[ "$watch_status" -ne 0 ]] || fail "truncated thread did not fail closed"
-grep -Fq 'review thread exceeds 100 comments' "$test_dir/stderr" || fail "truncation failure was not explained"
+truncated_state="$test_dir/truncated.state"
+run_watch truncated-thread "$truncated_state"
+[[ "$watch_status" -eq 0 && "$(<"$test_dir/stdout")" == "thelarklan/repo#1" ]] ||
+    fail "the watcher did not report a reply in a thread with over 100 comments"
+grep -Fqx 'thelarklan/repo#1 conversation head-one thread 131' "$truncated_state" ||
+    fail "the watcher did not select the newest trusted reply across all pages"
 
 command_state="$test_dir/command.state"
 run_watch command "$command_state"
 [[ "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] || fail "explicit review command was not reported"
 run_watch command "$command_state"
 [[ ! -s "$test_dir/stdout" ]] || fail "explicit review command was reported twice"
+
+for command_body in '@larkbot-codex review' '@larkbot-codex please review again' \
+    '/review larkbot-codex' $'Request:\n \t/ReView\tLarkbot-Codex!'; do
+    GH_COMMENT_BODY="$command_body" run_watch command "$test_dir/explicit.state"
+    [[ "$watch_status" -eq 0 && "$(<"$test_dir/stdout")" == "thelarklan/repo#1" ]] ||
+        fail "line-start command did not request a follow-up: $command_body"
+    : >"$test_dir/explicit.state"
+done
 
 run_watch command-untrusted "$test_dir/command-untrusted.state"
 [[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "review command from an outside commenter was reported"
@@ -297,12 +398,72 @@ run_watch fail-search "$test_dir/failure.state"
 [[ ! -s "$test_dir/stdout" ]] || fail "API failure printed actionable work"
 grep -Fq 'GitHub pull-request search failed' "$test_dir/stderr" || fail "API failure was silent"
 
+assert_isolated_failure() {
+    local stage="$1"
+    [[ "$watch_status" -eq 0 && "$(<"$test_dir/stdout")" == "thelarklan/repo#2" ]] ||
+        fail "$stage failure on PR #1 prevented PR #2 from being reported"
+    grep -Eq '^pr-watch: WARN: .+; skipping thelarklan/repo#1$' "$test_dir/stderr" ||
+        fail "$stage failure on PR #1 did not log a warning"
+}
+
+for stage in details reviews timeline threads thread-comments commands; do
+    GH_FAIL_STAGE="$stage" run_watch mixed-failure "$test_dir/mixed-$stage.state"
+    assert_isolated_failure "$stage"
+done
+[[ ! -s "$test_dir/mixed-commands.state" ]] || fail "the watcher recorded a partially checked PR"
+
+GH_FAIL_STAGE=details run_watch quiet "$test_dir/all-failed.state"
+[[ "$watch_status" -eq 1 && ! -s "$test_dir/stdout" ]] || fail "total PR API failure returned success"
+grep -Fq 'pr-watch: WARN:' "$test_dir/stderr" || fail "total PR API failure did not log a warning"
+
+run_watch trusted-authors "$test_dir/trusted-authors.state" PR_WATCH_TRUSTED_AUTHORS=thelarklan,larkbot-claude
+[[ "$watch_status" -eq 0 && "$(<"$test_dir/stdout")" == "thelarklan/repo#2" ]] ||
+    fail "the author filter did not retain only the trusted PR"
+if grep -Fq '/pulls/1 ' "$test_dir/gh-calls"; then
+    fail "an untrusted search author triggered a detail call"
+fi
+grep -Fq '/pulls/3 ' "$test_dir/gh-calls" || fail "a trusted search author did not trigger a detail call"
+run_watch quiet "$test_dir/bad-author.state" 'PR_WATCH_TRUSTED_AUTHORS=thelarklan,,outsider'
+[[ "$watch_status" -eq 2 ]] || fail "the watcher accepted invalid trusted authors"
+
+run_watch quiet "$test_dir/bad-network-timeout.state" PR_REVIEW_NETWORK_TIMEOUT=0s
+[[ "$watch_status" -eq 2 ]] || fail "the watcher accepted an invalid network timeout"
+
+watch_timeout_log="$test_dir/watch-timeouts"
+for timeout in 90s 7s 9s; do
+    : >"$watch_timeout_log"
+    timeout_env=()
+    case "$timeout" in
+        7s) timeout_env=(PR_REVIEW_NETWORK_TIMEOUT=7s) ;;
+        9s) timeout_env=(PR_REVIEW_NETWORK_TIMEOUT=7s PR_WATCH_NETWORK_TIMEOUT=9s) ;;
+    esac
+    run_watch new-head "$test_dir/network-timeout.state" WATCH_TIMEOUT_CAPTURE="$watch_timeout_log" "${timeout_env[@]}"
+    [[ "$watch_status" -eq 0 ]] || fail "watch failed with network timeout $timeout"
+    grep -Fqx -- "--kill-after=15s $timeout gh search prs" "$watch_timeout_log" ||
+        fail "watcher did not apply network timeout $timeout to the search"
+done
+
 run_watch ceiling "$test_dir/ceiling.state"
 [[ "$watch_status" -ne 0 ]] || fail "search ceiling returned success"
 grep -Fq "1000-result ceiling" "$test_dir/stderr" || fail "search truncation was silent"
 
 # Tiered re-review tests.
 cohort="larkbot-codex,larkbot-claude,larkbot-gemini"
+GH_FAIL_STAGE=timeline run_watch mixed-push-dismissed-failure "$test_dir/mixed-push-dismissed.state" PR_WATCH_COHORT="$cohort"
+assert_isolated_failure "push-dismissed timeline"
+GH_FAIL_STAGE=commands run_watch mixed-override-failure "$test_dir/mixed-override.state" PR_WATCH_COHORT="$cohort"
+assert_isolated_failure "override command"
+
+for prose in 'Thanks @larkbot-codex for the review!' "Addressed @larkbot-codex's review note" \
+    '@larkbot-codex reviewer' '/review larkbot-codex-extra'; do
+    GH_COMMENT_BODY="$prose" run_watch command "$test_dir/prose.state"
+    [[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "prose triggered a follow-up: $prose"
+    GH_COMMENT_BODY="$prose" run_watch tiered-override "$test_dir/override-prose.state" PR_WATCH_COHORT="$cohort"
+    [[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "prose woke a deferred bot: $prose"
+    : >"$test_dir/prose.state"
+    : >"$test_dir/override-prose.state"
+done
+
 run_watch tiered-defer "$test_dir/bad-cohort.state" 'PR_WATCH_COHORT=larkbot-codex;other'
 [[ "$watch_status" -eq 2 ]] || fail "invalid cohort list was accepted"
 

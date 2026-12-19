@@ -8,7 +8,9 @@ trap 'rm -rf "$test_dir"' EXIT
 unset PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
     PR_REVIEW_LABEL PR_REVIEW_MAX_FOLLOWUPS PR_REVIEW_MAX_FAILURES \
     PR_REVIEW_MAX_RATE_LIMIT_FAILURES PR_REVIEW_RETRY_BACKOFF_SECONDS \
-    PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS PR_REVIEW_TIMEOUT \
+    PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS PR_REVIEW_TIMEOUT PR_REVIEW_KILL_AFTER \
+    PR_REVIEW_RUN_BUDGET_SECONDS PR_REVIEW_MIN_ITEM_BUDGET_SECONDS PR_REVIEW_ALERT_REDACT \
+    PR_REVIEW_NETWORK_TIMEOUT PR_REVIEW_TRUSTED_AUTHORS PR_WATCH_NETWORK_TIMEOUT PR_WATCH_TRUSTED_AUTHORS \
     PR_REVIEW_WORK_ROOT PR_REVIEW_PATH PR_REVIEW_GEMINI_DRIVER \
     PR_REVIEW_CODEX_MODEL PR_REVIEW_CODEX_EFFORT PR_REVIEW_CLAUDE_MODEL \
     PR_REVIEW_CLAUDE_EFFORT PR_REVIEW_ANTIGRAVITY_MODEL \
@@ -121,12 +123,17 @@ set -euo pipefail
 state_target="${PR_WATCH_STATE:-$DEV_TOOLS_PR_WATCH_STATE}"
 if [[ -n "${WATCH_ENV_CAPTURE:-}" ]]; then
     printf 'COHORT=%s\n' "${PR_WATCH_COHORT:-}" >"$WATCH_ENV_CAPTURE"
+    printf 'TRUSTED_AUTHORS=%s\n' "${PR_WATCH_TRUSTED_AUTHORS:-}" >>"$WATCH_ENV_CAPTURE"
+    printf 'NETWORK_TIMEOUT=%s\n' "${PR_REVIEW_NETWORK_TIMEOUT:-}" >>"$WATCH_ENV_CAPTURE"
 fi
 if [[ "${PR_WATCH_RECORD_STATE:-1}" == "1" ]]; then
     printf '%s conversation head thread 42\n' "$PR_WATCH_ITEM" >>"$state_target"
 fi
 if [[ -n "${PR_WATCH_ITEM:-}" ]]; then
     printf '%s\n' "$PR_WATCH_ITEM"
+fi
+if [[ -n "${PR_WATCH_ESCALATION:-}" ]]; then
+    printf 'pr-watch: ESCALATE: %s\n' "$PR_WATCH_ESCALATION" >&2
 fi
 EOF
 chmod +x "$fake_bin/pr-watch"
@@ -214,6 +221,10 @@ elif [[ "$1" == "pr" && "$2" == "view" ]]; then
         state)
             printf '%s\n' "$pr_state"
             ;;
+        state,headRefOid)
+            [[ "${ESCALATION_QUERY_FAIL:-0}" == 0 ]] || exit 8
+            printf '%s\t%s\n' "$pr_state" "$head"
+            ;;
         *)
             printf 'unexpected pr view fields: %s\n' "$json_fields" >&2
             exit 1
@@ -297,18 +308,42 @@ printf 'submitted test review\n'
 EOF
 chmod +x "$fake_bin/codex"
 
+network_bin="$test_dir/network-bin"
+mkdir -p "$network_bin"
+cat >"$network_bin/timeout" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${NETWORK_TIMEOUT_CAPTURE:-}" && "$1" == --kill-after=15s ]]; then
+    case "$3" in
+        gh) printf '%s %s gh %s %s\n' "$1" "$2" "$4" "$5" >>"$NETWORK_TIMEOUT_CAPTURE" ;;
+        git)
+            for arg in "${@:4}"; do
+                case "$arg" in
+                    clone | fetch) printf '%s %s git %s\n' "$1" "$2" "$arg" >>"$NETWORK_TIMEOUT_CAPTURE"; break ;;
+                esac
+            done
+            ;;
+    esac
+fi
+exec /usr/bin/timeout "$@"
+EOF
+chmod +x "$network_bin/timeout"
+
 # 1. First-pass review on Codex: prepares bare repo cache + detached worktree and inlines pr-code-review skill.
 review_marker="$test_dir/review-submitted"
 provider_args="$test_dir/provider-args"
 provider_cwd="$test_dir/provider-cwd"
 provider_head="$test_dir/provider-head"
 watch_env="$test_dir/watch-env"
+network_timeout_log="$test_dir/network-timeout.log"
+touch "$network_timeout_log"
 
 HOME="$home_dir" \
 PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
 PR_REVIEW_PROVIDER=codex \
 PR_REVIEW_COHORT=larkbot-codex,larkbot-claude,larkbot-gemini \
-PR_REVIEW_PATH="$fake_bin:$toolchain_bin:/usr/local/bin:/usr/bin:/bin" \
+PR_REVIEW_TRUSTED_AUTHORS=thelarklan,larkbot-claude \
+PR_REVIEW_NETWORK_TIMEOUT=7s \
+PR_REVIEW_PATH="$network_bin:$fake_bin:$toolchain_bin:/usr/local/bin:/usr/bin:/bin" \
 PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
 PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
 PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
@@ -318,6 +353,7 @@ PR_WATCH_ITEM=owner/repository#7 \
 PR_META_FILE="$pr_meta_file" \
 ACTIVE_HEAD_SHA="$repo_commit_a" \
 WATCH_ENV_CAPTURE="$watch_env" \
+NETWORK_TIMEOUT_CAPTURE="$network_timeout_log" \
 REVIEW_SUBMITTED="$review_marker" \
 PROVIDER_ARGS="$provider_args" \
 PROVIDER_CWD="$provider_cwd" \
@@ -327,6 +363,20 @@ PROVIDER_HEAD_FILE="$provider_head" \
 [[ -e "$review_marker" ]] || fail "provider was not invoked"
 grep -Fqx 'COHORT=larkbot-codex,larkbot-claude,larkbot-gemini' "$watch_env" ||
     fail "PR_REVIEW_COHORT was not passed to pr-watch"
+grep -Fqx 'TRUSTED_AUTHORS=thelarklan,larkbot-claude' "$watch_env" ||
+    fail "PR_REVIEW_TRUSTED_AUTHORS was not passed to pr-watch"
+grep -Fqx 'NETWORK_TIMEOUT=7s' "$watch_env" ||
+    fail "PR_REVIEW_NETWORK_TIMEOUT was not passed to pr-watch"
+for cmd in 'gh api user' 'gh pr view' 'git clone' 'git fetch'; do
+    grep -Fqx -- "--kill-after=15s 7s $cmd" "$network_timeout_log" ||
+        fail "cron did not apply the network timeout to $cmd"
+done
+network_status=0
+HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_NETWORK_TIMEOUT=0s \
+    "$project_dir/bin/pr-review-cron" 2>"$test_dir/invalid-network-timeout" || network_status=$?
+[[ "$network_status" -eq 2 ]] || fail "cron accepted an invalid network timeout"
+grep -Fq 'PR_REVIEW_NETWORK_TIMEOUT' "$test_dir/invalid-network-timeout" ||
+    fail "cron did not explain the invalid network timeout"
 grep -Fqx 'owner/repository#7 conversation head thread 42' \
     "$home_dir/.local/state/pr-review/pr-watch.seen" || fail "confirmed watcher state was not committed"
 grep -Fq "confirmed review 102 for owner/repository#7 at $repo_commit_a" \
@@ -911,6 +961,8 @@ if grep -Eq 'owner/(confirmation#10|third#12) ' \
     fail "inactive provider failure state was not pruned"
 fi
 
+merged_pr_meta_file="$test_dir/merged-pr-meta.tsv"
+printf 'owner/another#8\t%s\tmain\t%s\tMERGED\n' "$another_head" "$another_base_sha" >"$merged_pr_meta_file"
 HOME="$home_dir" \
 PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
 PR_REVIEW_PROVIDER=codex \
@@ -923,7 +975,7 @@ OPEN_ALERT_ISSUE_FILE="$open_alert_file" \
 PR_REVIEW_TIMEOUT=5s \
 PR_WATCH_ITEM='' \
 PR_WATCH_RECORD_STATE=0 \
-PR_META_FILE="$pr_meta_file" \
+PR_META_FILE="$merged_pr_meta_file" \
 REVIEW_SUBMITTED="$review_marker" \
     "$project_dir/bin/pr-review-cron"
 [[ "$(grep -Fc 'close:' "$alert_log")" == 1 ]] ||
@@ -1604,5 +1656,228 @@ fi
 if HOME="$home_dir" PR_REVIEW_PROVIDER=unknown "$project_dir/bin/pr-review-cron" 2>/dev/null; then
     fail "unknown provider succeeded"
 fi
+
+# Exercise the cron command with isolated state for each health and budget scenario.
+reliability_provider="$test_dir/reliability-provider"
+cat >"$reliability_provider" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "${CODEX_API_KEY:-primary}" >>"$RELIABILITY_DIR/provider-calls"
+if [[ -n "${FAKE_PROVIDER_END_EPOCH:-}" ]]; then
+    printf '%s\n' "$FAKE_PROVIDER_END_EPOCH" >"$RELIABILITY_DIR/clock"
+fi
+case "$RELIABILITY_PROVIDER_MODE" in
+    confirmed | diff-only)
+        printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"+ token expired and invalid_jwt"}}'
+        if [[ "$RELIABILITY_PROVIDER_MODE" == diff-only ]]; then exit 1; fi
+        while [[ "$1" != --add-dir ]]; do shift; done
+        git -C "$2" rev-parse HEAD >"$REVIEW_SUBMITTED"
+        ;;
+    auth)
+        printf '%s\n' '{"type":"turn.failed","error":{"message":"Failed to authenticate: diagnostic-marker"}}'
+        exit 1
+        ;;
+    quota)
+        printf '%s\n' '{"type":"turn.failed","error":{"message":"Usage limit reached"}}'
+        exit 1
+        ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$reliability_provider"
+
+setup_reliability_poll() {
+    reliability_dir="$test_dir/$1"
+    mkdir -p "$reliability_dir"
+    reliability_state="$reliability_dir/state/pr-review"
+    cp -- "$pr_meta_file" "$reliability_dir/pr-meta.tsv"
+}
+
+run_reliability_poll() {
+    local queue="$1" mode="$2"
+    shift 2
+    env HOME="$home_dir" PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+        XDG_STATE_HOME="$reliability_dir/state" XDG_CACHE_HOME="$reliability_dir/cache" \
+        PR_REVIEW_WORK_ROOT="$reliability_dir/work" PR_REVIEW_PROVIDER=codex \
+        PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" PR_REVIEW_CODEX_BIN="$reliability_provider" \
+        PR_REVIEW_GIT_BASE_URL="file://$remotes_root" PR_REVIEW_RETRY_BACKOFF_SECONDS=0 \
+        PR_REVIEW_ALERT_REPO=owner/pr-review PR_REVIEW_TIMEOUT=5s \
+        PR_WATCH_ITEM="$queue" PR_WATCH_RECORD_STATE=0 \
+        PR_META_FILE="$reliability_dir/pr-meta.tsv" REVIEW_SUBMITTED="$reliability_dir/review" \
+        ALERT_LOG="$reliability_dir/alert.log" OPEN_ALERT_ISSUE_FILE="$reliability_dir/open-alert.json" \
+        RELIABILITY_DIR="$reliability_dir" RELIABILITY_PROVIDER_MODE="$mode" \
+        "$@" "$project_dir/bin/pr-review-cron"
+}
+
+watch_escalation_lifecycle() {
+    setup_reliability_poll watch-escalation
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_c" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll owner/repository#7 unused PR_WATCH_RECORD_STATE=1 \
+        PR_WATCH_ESCALATION="owner/repository#7 reached 2 autonomous follow-up round(s) at $repo_commit_c"
+    grep -Fq 'create:' "$reliability_dir/alert.log" || fail "watch escalation did not open a health alert"
+    grep -Fqx "$(printf 'owner/repository#7\t%s\twatch-escalate' "$repo_commit_c")" \
+        "$reliability_state/escalations.state" || fail "watch escalation did not persist the affected head"
+    run_reliability_poll '' unused
+    jq -e 'length == 1' "$reliability_dir/open-alert.json" >/dev/null ||
+        fail "empty poll closed the watch escalation on the same head"
+    run_reliability_poll '' unused ESCALATION_QUERY_FAIL=1
+    jq -e 'length == 1' "$reliability_dir/open-alert.json" >/dev/null ||
+        fail "failed reconciliation closed the watch escalation"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll '' unused
+    [[ ! -s "$reliability_state/escalations.state" ]] || fail "head advance did not clear the watch escalation"
+    grep -Fq 'close:' "$reliability_dir/alert.log" || fail "head advance did not close the health alert"
+}
+
+failure_escalation_lifecycle() {
+    setup_reliability_poll failure-escalation
+    if run_reliability_poll owner/another#8 error PR_WATCH_RECORD_STATE=1 PR_REVIEW_MAX_FAILURES=1; then
+        fail "unconfirmed provider run succeeded"
+    fi
+    grep -Fq 'create:' "$reliability_dir/alert.log" || fail "max failures did not open a health alert"
+    grep -Fq 'owner/another#8 ' "$reliability_state/pr-watch.seen" ||
+        fail "max failures did not commit the watcher state"
+    run_reliability_poll '' unused
+    jq -e 'length == 1' "$reliability_dir/open-alert.json" >/dev/null ||
+        fail "empty poll closed the max-failures escalation on the same head"
+    grep -Fqx "$(printf 'owner/another#8\t%s\tescalate' "$another_head")" \
+        "$reliability_state/escalations.state" || fail "max-failures escalation did not persist the affected head"
+    run_reliability_poll owner/another#8 confirmed
+    [[ ! -s "$reliability_state/escalations.state" ]] ||
+        fail "confirmed review did not clear the max-failures escalation"
+    grep -Fq 'close:' "$reliability_dir/alert.log" || fail "confirmed review did not close the health alert"
+}
+
+scoped_auth_diagnostics() {
+    setup_reliability_poll diff-auth
+    run_reliability_poll owner/another#8 confirmed
+    grep -Fq 'confirmed review' "$reliability_state/cron.log" || fail "diff fixture did not confirm a review"
+    [[ ! -e "$reliability_dir/alert.log" ]] || fail "confirmed diff prose opened a health alert"
+    rm -- "$reliability_dir/review"
+    if run_reliability_poll owner/another#8 diff-only; then fail "unconfirmed diff run succeeded"; fi
+    [[ ! -e "$reliability_dir/alert.log" ]] || fail "unconfirmed diff prose opened a health alert"
+    if run_reliability_poll owner/another#8 auth; then fail "auth failure succeeded"; fi
+    grep -Fq 'Authentication diagnostic for' "$reliability_dir/alert.log" ||
+        fail "structured Codex auth failure did not open a health alert"
+    [[ ! -s "$reliability_state/escalations.state" ]] || fail "auth failure unexpectedly escalated"
+    run_reliability_poll '' unused
+    grep -Fq 'close:' "$reliability_dir/alert.log" || fail "empty poll did not resolve the auth alert"
+}
+
+redacted_health_alert() {
+    setup_reliability_poll redacted-alert
+    if run_reliability_poll owner/another#8 auth PR_REVIEW_ALERT_REDACT=1 PR_REVIEW_MAX_FAILURES=1; then
+        fail "auth failure succeeded"
+    fi
+    grep -Fq 'create:' "$reliability_dir/alert.log" || fail "redacted health alert was not created"
+    if grep -Eq 'owner/another|#8|diagnostic-marker' "$reliability_dir/alert.log"; then
+        fail "redacted health alert exposed a PR identifier or diagnostic"
+    fi
+    grep -Fq 'Authentication failure for' "$reliability_dir/alert.log" ||
+        fail "redacted health alert omitted the auth category"
+    grep -Fq 'Review paused after 1 failure(s)' "$reliability_dir/alert.log" ||
+        fail "redacted health alert omitted the failure count"
+}
+
+budget_bin="$test_dir/budget-bin"
+mkdir -p "$budget_bin"
+cat >"$budget_bin/date" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == +%s ]]; then
+    cat "$RELIABILITY_DIR/clock"
+else
+    exec /usr/bin/date "$@"
+fi
+EOF
+cat >"$budget_bin/timeout" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == --signal=TERM ]]; then
+    printf '%s %s\n' "$2" "$3" >>"$RELIABILITY_DIR/timeout-args"
+fi
+exec /usr/bin/timeout "$@"
+EOF
+chmod +x "$budget_bin/date" "$budget_bin/timeout"
+
+run_budget_poll() {
+    local queue="$1" mode="$2" end_epoch="$3"
+    printf '1000\n' >"$reliability_dir/clock"
+    run_reliability_poll "$queue" "$mode" \
+        PR_REVIEW_PATH="$budget_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_RUN_BUDGET_SECONDS=10 PR_REVIEW_MIN_ITEM_BUDGET_SECONDS=5 \
+        PR_REVIEW_KILL_AFTER=2s PR_REVIEW_TIMEOUT=1m FAKE_PROVIDER_END_EPOCH="$end_epoch" \
+        PR_REVIEW_CODEX_FALLBACK_API_KEY=test-fallback-key
+}
+
+batch_budget_deferral() {
+    local poll_status=0
+    setup_reliability_poll budget-batch
+    run_budget_poll $'owner/first#10\nowner/third#12' confirmed 1006 || poll_status=$?
+    [[ "$(<"$reliability_dir/timeout-args")" == '--kill-after=2s 8s' ]] ||
+        fail "primary timeout was not clamped to the remaining budget"
+    [[ "$(<"$reliability_dir/provider-calls")" == primary ]] ||
+        fail "provider started for a deferred PR"
+    grep -Fq 'deferring owner/third#12: run lock budget exhausted (4s remaining)' "$reliability_state/cron.log" ||
+        fail "cron did not report the budget deferral"
+    grep -Fq '1 confirmed, 0 failed, 0 paused, 1 deferred' "$reliability_state/cron.log" ||
+        fail "budget deferral changed the poll result"
+    [[ "$poll_status" == 0 ]] || fail "budget deferral returned a failed poll"
+    [[ ! -s "$reliability_state/provider-failures" ]] || fail "budget deferral recorded a provider failure"
+}
+
+fallback_budget_deferral() {
+    setup_reliability_poll budget-fallback
+    if run_budget_poll owner/another#8 quota 1008; then fail "quota failure succeeded"; fi
+    [[ "$(<"$reliability_dir/provider-calls")" == primary ]] ||
+        fail "fallback started without enough budget for its kill grace period"
+    grep -Fq 'run lock budget exhausted (2s remaining)' "$reliability_state/cron.log" ||
+        fail "cron did not log why it skipped the fallback"
+}
+
+budget_clamp_and_validation() {
+    setup_reliability_poll budget-clamp
+    if HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_RUN_BUDGET_SECONDS=60 PR_REVIEW_KILL_AFTER=60s \
+        "$project_dir/bin/pr-review-cron" 2>/dev/null; then
+        fail "kill-after >= run budget was accepted"
+    fi
+    printf '1000\n' >"$reliability_dir/clock"
+    run_reliability_poll owner/first#10 confirmed \
+        PR_REVIEW_PATH="$budget_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_RUN_BUDGET_SECONDS=200 PR_REVIEW_KILL_AFTER=120s PR_REVIEW_TIMEOUT=45m \
+        FAKE_PROVIDER_END_EPOCH=1010 || fail "clamped short run budget did not run review"
+    [[ "$(<"$reliability_dir/timeout-args")" == '--kill-after=120s 80s' ]] ||
+        fail "short run budget did not clamp min_item_budget and timeout cleanly"
+}
+
+agy_unprefixed_signin_stderr() {
+    setup_reliability_poll agy-signin-stderr
+    local fake_agy="$reliability_dir/fake-agy"
+    cat >"$fake_agy" <<'EOF'
+#!/usr/bin/env bash
+printf 'Your session sign-in can end soon; please sign in again.\n' >&2
+exit 1
+EOF
+    chmod +x "$fake_agy"
+    if run_reliability_poll owner/another#8 unused \
+        PR_REVIEW_PROVIDER=gemini PR_REVIEW_GEMINI_DRIVER=agy PR_REVIEW_GEMINI_BIN="$fake_agy" \
+        PR_REVIEW_MAX_FAILURES=2; then
+        fail "unprefixed agy sign-in stderr unexpectedly succeeded"
+    fi
+    # shellcheck disable=SC2016 # Backticks are literal Markdown spans in alert output.
+    grep -Fq 'Authentication diagnostic for `gemini`:' "$reliability_dir/alert.log" ||
+        fail "unprefixed agy sign-in stderr did not trigger auth alert"
+}
+
+reliability_failures=0
+set +e
+for reliability_case in watch_escalation_lifecycle failure_escalation_lifecycle scoped_auth_diagnostics \
+    redacted_health_alert batch_budget_deferral fallback_budget_deferral \
+    budget_clamp_and_validation agy_unprefixed_signin_stderr; do
+    (set -e; "$reliability_case")
+    reliability_failures=$((reliability_failures + ($? != 0)))
+done
+set -e
+(( reliability_failures == 0 )) || fail "$reliability_failures reliability scenarios failed"
 
 printf 'pull request review cron tests passed\n'

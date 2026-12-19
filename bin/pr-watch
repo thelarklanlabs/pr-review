@@ -6,12 +6,20 @@ _pr_watch_error() {
     printf 'pr-watch: FATAL: %s\n' "$*" >&2
 }
 
+_pr_watch_warn_skip() {
+    printf 'pr-watch: WARN: %s; skipping %s#%s\n' "$3" "$1" "$2" >&2
+}
+
+_pr_watch_gh() {
+    timeout --kill-after=15s "$network_timeout" gh "$@"
+}
+
 _pr_watch_require_gh() {
     command -v gh >/dev/null 2>&1 || {
         _pr_watch_error "GitHub CLI (gh) is not installed"
         return 1
     }
-    gh auth status >/dev/null 2>&1 || {
+    _pr_watch_gh auth status >/dev/null 2>&1 || {
         _pr_watch_error "GitHub CLI is not authenticated; run: gh auth login"
         return 1
     }
@@ -41,7 +49,7 @@ _pr_watch_was_push_dismissed_approval() {
     local repo="$1" number="$2" review_id="$3"
     local dismissed_rows dismissed_state dismissal_commit
     [[ -n "$review_id" ]] || return 1
-    dismissed_rows=$(gh api --paginate -H 'Accept: application/vnd.github+json' \
+    dismissed_rows=$(_pr_watch_gh api --paginate -H 'Accept: application/vnd.github+json' \
         "/repos/$repo/issues/$number/timeline?per_page=100" \
         --jq ".[] | select(.event == \"review_dismissed\" and ((.dismissed_review.review_id // 0) | tostring) == \"$review_id\") | [((.dismissed_review.state // \"\") | ascii_downcase), (.dismissed_review.dismissal_commit_id // \"\")] | @tsv") || return 2
     while IFS=$'\t' read -r dismissed_state dismissal_commit; do
@@ -52,12 +60,96 @@ _pr_watch_was_push_dismissed_approval() {
     return 1
 }
 
+_pr_watch_thread_replies() {
+    local repo="$1" number="$2" since="$3" reviewer="$4" trusted_jq_list="$5"
+    local thread_query comments_query reply_filter rows kind id time thread_id cursor page
+    local -A seen_cursors=()
+
+    # Alias the inner pageInfo so gh --paginate uses the reviewThreads cursor.
+    # shellcheck disable=SC2016 # GitHub expands these GraphQL variables.
+    thread_query='query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          reviewThreads(first: 100, after: $endCursor) {
+            nodes {
+              id
+              isResolved
+              comments(first: 100) {
+                nodes { databaseId createdAt author { login } authorAssociation }
+                commentsPageInfo: pageInfo { hasNextPage endCursor }
+              }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    }'
+    # shellcheck disable=SC2016 # GitHub expands these GraphQL variables.
+    comments_query='query($threadId: ID!, $cursor: String!) {
+      node(id: $threadId) {
+        ... on PullRequestReviewThread {
+          comments(first: 100, after: $cursor) {
+            nodes { databaseId createdAt author { login } authorAssociation }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    }'
+    reply_filter=".nodes[] | select(.databaseId != null and
+        ((.author.login // \"\") | ascii_downcase) != \"${reviewer,,}\" and
+        .createdAt > \"$since\" and ((.authorAssociation // \"NONE\") | IN($trusted_jq_list))) |
+        [\"reply\", (.databaseId | tostring), .createdAt] | @tsv"
+
+    rows=$(_pr_watch_gh api graphql --paginate -f query="$thread_query" \
+        -F owner="${repo%%/*}" -F name="${repo#*/}" -F number="$number" \
+        --jq ".data.repository.pullRequest.reviewThreads.nodes[] |
+            select(.isResolved == false and
+                ((.comments.nodes[0].author.login // \"\") | ascii_downcase) == \"${reviewer,,}\") |
+            (.comments | $reply_filter),
+            (select(.comments.commentsPageInfo.hasNextPage) |
+                [\"page\", (.id // \"-\"), (.comments.commentsPageInfo.endCursor // \"-\")] | @tsv)") || return 1
+
+    while IFS=$'\t' read -r kind id time; do
+        case "$kind" in
+            reply) printf '%s\t%s\n' "$id" "$time" ;;
+            page)
+                thread_id="$id"
+                cursor="$time"
+                seen_cursors=()
+                while [[ -n "$cursor" ]]; do
+                    if [[ "$thread_id" == "-" || "$cursor" == "-" || -n "${seen_cursors[$cursor]:-}" ]]; then
+                        printf 'pr-watch: missing or repeated review thread cursor\n' >&2
+                        return 1
+                    fi
+                    seen_cursors["$cursor"]=1
+                    page=$(_pr_watch_gh api graphql -f query="$comments_query" \
+                        -f threadId="$thread_id" -f cursor="$cursor" \
+                        --jq ".data.node.comments |
+                            ($reply_filter),
+                            (select(.pageInfo.hasNextPage) | [\"page\", (.pageInfo.endCursor // \"-\")] | @tsv)") || return 1
+                    cursor=""
+                    while IFS=$'\t' read -r kind id time; do
+                        case "$kind" in
+                            reply) printf '%s\t%s\n' "$id" "$time" ;;
+                            page) cursor="$id" ;;
+                        esac
+                    done <<<"$page"
+                done
+                ;;
+        esac
+    done <<<"$rows"
+}
+
 main() {
     if [[ $# -ne 0 ]]; then
         printf 'usage: pr-watch\n' >&2
         return 2
     fi
-    _pr_watch_require_gh || return 1
+    local network_timeout="${PR_WATCH_NETWORK_TIMEOUT:-${PR_REVIEW_NETWORK_TIMEOUT:-90s}}"
+    if [[ ! "$network_timeout" =~ ^[1-9][0-9]*[smhd]?$ ]]; then
+        _pr_watch_error "PR_WATCH_NETWORK_TIMEOUT and PR_REVIEW_NETWORK_TIMEOUT must be positive integer durations with an optional s, m, h, or d suffix"
+        return 2
+    fi
 
     # PR_WATCH_OWNER is one account or a comma-separated list, for example "thelarklan,thelarklanlabs".
     local owners="${PR_WATCH_OWNER:-thelarklan}"
@@ -67,7 +159,7 @@ main() {
     local verbose="${PR_WATCH_VERBOSE:-0}"
     local max_followups="${PR_WATCH_MAX_FOLLOWUPS:-2}"
     local authenticated reviewer state_file lock_file lock_fd owner peer
-    local rows row_count checked=0
+    local rows row_count checked=0 pr_errors=0
     local -a owner_args=() owner_list=() cohort_list=()
 
     if [[ ! "$owners" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
@@ -103,13 +195,19 @@ main() {
         _pr_watch_error "PR_WATCH_TRUSTED_ASSOCIATIONS must be a comma-separated list of GitHub author associations, for example OWNER,MEMBER,COLLABORATOR"
         return 2
     fi
-    local trusted_jq_list="" trusted_association trusted_comment_filter
+    local trusted_jq_list="" trusted_association trusted_comment_filter command_body_filter
     local -a trusted_association_list=()
     IFS=',' read -r -a trusted_association_list <<<"$trusted_associations"
     for trusted_association in "${trusted_association_list[@]}"; do
         trusted_jq_list+="${trusted_jq_list:+,}\"$trusted_association\""
     done
     trusted_comment_filter="((.author_association // \"\") | IN($trusted_jq_list))"
+    local trusted_authors="${PR_WATCH_TRUSTED_AUTHORS:-}"
+    if [[ -n "$trusted_authors" && ! "$trusted_authors" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
+        _pr_watch_error "PR_WATCH_TRUSTED_AUTHORS must be a comma-separated list of GitHub logins"
+        return 2
+    fi
+    trusted_authors="${trusted_authors,,}"
     if [[ "$verbose" != "0" && "$verbose" != "1" ]]; then
         _pr_watch_error "PR_WATCH_VERBOSE must be 0 or 1"
         return 2
@@ -119,7 +217,8 @@ main() {
         return 2
     fi
 
-    authenticated=$(gh api user --jq '.login') || {
+    _pr_watch_require_gh || return 1
+    authenticated=$(_pr_watch_gh api user --jq '.login') || {
         _pr_watch_error "cannot read the authenticated GitHub identity"
         return 1
     }
@@ -132,6 +231,7 @@ main() {
         _pr_watch_error "authenticated as $authenticated, expected $reviewer"
         return 1
     fi
+    command_body_filter="((.body // \"\") | test(\"(^|\\n)[ \\t]*(@${reviewer,,}[ \\t]+(please[ \\t]+)?review|/review[ \\t]+${reviewer,,})($|[^A-Za-z0-9_-])\"; \"i\"))"
     if ! command -v flock >/dev/null 2>&1; then
         _pr_watch_error "flock is not installed"
         return 1
@@ -156,7 +256,7 @@ main() {
         return 1
     fi
 
-    rows=$(gh search prs "${owner_args[@]}" --state open --limit 1000 \
+    rows=$(_pr_watch_gh search prs "${owner_args[@]}" --state open --limit 1000 \
         --json number,repository,author,isDraft \
         --jq '.[] | [(.repository.nameWithOwner // ""), (.number | tostring), (.author.login // ""), (.isDraft | tostring)] | @tsv') || {
         _pr_watch_error "GitHub pull-request search failed"
@@ -175,10 +275,9 @@ main() {
     local my_latest_time="" prior_approved=0 prior_approved_commit="" push_dismissed_status=0
     local peer_lc blocking_list override_rows override_id override_time override_key
     local timeline_rows event_id event_time ready_id="" ready_time=""
-    local repo_owner repo_name thread_rows resolved comments_truncated root_author comment_author
+    local thread_rows
     local conversation_id="" conversation_time="" conversation_kind=""
     local command_rows command_id command_time followup_key followup_count escalation_key
-    local graphql_query
     local -a blocking_peers=()
     local -A cohort_map=() peer_decisive_state=() peer_decisive_commit=() peer_decisive_time=() peer_decisive_id=()
     local -A peer_any_state=() peer_any_commit=() peer_any_time=() peer_any_id=()
@@ -187,51 +286,38 @@ main() {
         cohort_map["${peer,,}"]=1
     done
 
-    # shellcheck disable=SC2016 # GraphQL variables are expanded by GitHub, not Bash.
-    graphql_query='query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
-      repository(owner: $owner, name: $name) {
-        pullRequest(number: $number) {
-          reviewThreads(first: 100, after: $endCursor) {
-            nodes {
-              isResolved
-              comments(first: 100) {
-                nodes { databaseId createdAt author { login } authorAssociation }
-                pageInfo { hasNextPage }
-              }
-            }
-            pageInfo { hasNextPage endCursor }
-          }
-        }
-      }
-    }'
-
     while IFS= read -r row; do
         [[ -n "$row" ]] || continue
         IFS=$'\t' read -r repo number search_author search_draft <<<"$row"
 
-        if [[ "${search_author,,}" == "${reviewer,,}" || "$search_draft" == "true" ]]; then
+        if [[ "${search_author,,}" == "${reviewer,,}" || "$search_draft" == "true" ||
+            ( -n "$trusted_authors" && ",$trusted_authors," != *",${search_author,,},"* ) ]]; then
             continue
         fi
         checked=$((checked + 1))
 
-        details=$(gh api "/repos/$repo/pulls/$number" \
+        details=$(_pr_watch_gh api "/repos/$repo/pulls/$number" \
             --jq '[.head.sha, (.draft | tostring), (.user.login // "")] | @tsv') || {
-            _pr_watch_error "cannot read $repo#$number"
-            return 1
+            _pr_watch_warn_skip "$repo" "$number" "cannot read pull request"
+            pr_errors=$((pr_errors + 1))
+            continue
         }
         IFS=$'\t' read -r head is_draft author <<<"$details"
         if [[ -z "$head" || -z "$author" ]]; then
-            _pr_watch_error "incomplete pull-request data for $repo#$number"
-            return 1
+            _pr_watch_warn_skip "$repo" "$number" "incomplete pull-request data"
+            pr_errors=$((pr_errors + 1))
+            continue
         fi
-        if [[ "${author,,}" == "${reviewer,,}" || "$is_draft" == "true" ]]; then
+        if [[ "${author,,}" == "${reviewer,,}" || "$is_draft" == "true" ||
+            ( -n "$trusted_authors" && ",$trusted_authors," != *",${author,,},"* ) ]]; then
             continue
         fi
 
-        review_rows=$(gh api --paginate "/repos/$repo/pulls/$number/reviews?per_page=100" \
+        review_rows=$(_pr_watch_gh api --paginate "/repos/$repo/pulls/$number/reviews?per_page=100" \
             --jq '.[] | [(.user.login // "-"), (if (.commit_id // "") == "" then "-" else .commit_id end), (if (.submitted_at // "") == "" then "-" else .submitted_at end), (if (.state // "") == "" then "-" else .state end), ((.id // 0) | tostring)] | @tsv') || {
-            _pr_watch_error "cannot read reviews for $repo#$number"
-            return 1
+            _pr_watch_warn_skip "$repo" "$number" "cannot read reviews"
+            pr_errors=$((pr_errors + 1))
+            continue
         }
         reviewed=""
         last_review=""
@@ -322,8 +408,9 @@ main() {
                             prior_approved=1
                             prior_approved_commit="$my_decisive_commit"
                         elif ((push_dismissed_status == 2)); then
-                            _pr_watch_error "cannot read timeline for $repo#$number"
-                            return 1
+                            _pr_watch_warn_skip "$repo" "$number" "cannot read push-dismissed review timeline"
+                            pr_errors=$((pr_errors + 1))
+                            continue
                         fi
                     fi
 
@@ -336,11 +423,12 @@ main() {
                         override_id=""
                         override_time=""
                         if [[ -n "$my_latest_time" ]]; then
-                            override_rows=$(gh api --paginate \
+                            override_rows=$(_pr_watch_gh api --paginate \
                                 "/repos/$repo/issues/$number/comments?per_page=100&since=$my_latest_time" \
-                                --jq ".[] | select(((.user.login // \"\") | ascii_downcase) != (\"$reviewer\" | ascii_downcase) and $trusted_comment_filter and .created_at > \"$my_latest_time\" and (((.body // \"\") | ascii_downcase) | (contains(\"@${reviewer,,}\") or contains(\"/review ${reviewer,,}\")) and contains(\"review\"))) | [(.id | tostring), .created_at] | @tsv") || {
-                                _pr_watch_error "cannot read review commands for $repo#$number"
-                                return 1
+                                --jq ".[] | select(((.user.login // \"\") | ascii_downcase) != \"${reviewer,,}\" and $trusted_comment_filter and .created_at > \"$my_latest_time\" and $command_body_filter) | [(.id | tostring), .created_at] | @tsv") || {
+                                _pr_watch_warn_skip "$repo" "$number" "cannot read override commands"
+                                pr_errors=$((pr_errors + 1))
+                                continue
                             }
                             while IFS=$'\t' read -r command_id command_time; do
                                 [[ -n "$command_id" && -n "$command_time" ]] || continue
@@ -371,11 +459,12 @@ main() {
         fi
         [[ -n "$last_review" ]] || continue
 
-        timeline_rows=$(gh api --paginate -H 'Accept: application/vnd.github+json' \
+        timeline_rows=$(_pr_watch_gh api --paginate -H 'Accept: application/vnd.github+json' \
             "/repos/$repo/issues/$number/timeline?per_page=100" \
             --jq '.[] | select(.event == "ready_for_review") | [(.id | tostring), .created_at] | @tsv') || {
-            _pr_watch_error "cannot read timeline for $repo#$number"
-            return 1
+            _pr_watch_warn_skip "$repo" "$number" "cannot read timeline"
+            pr_errors=$((pr_errors + 1))
+            continue
         }
         ready_id=""
         ready_time=""
@@ -393,39 +482,29 @@ main() {
             fi
         fi
 
-        repo_owner="${repo%%/*}"
-        repo_name="${repo#*/}"
-        # shellcheck disable=SC2016 # The jq program consumes GraphQL fields literally.
-        thread_rows=$(gh api graphql --paginate \
-            -f query="$graphql_query" -F owner="$repo_owner" -F name="$repo_name" -F number="$number" \
-            --jq '.data.repository.pullRequest.reviewThreads.nodes[] as $thread | $thread.comments.nodes[] | [($thread.isResolved | tostring), ($thread.comments.pageInfo.hasNextPage | tostring), ($thread.comments.nodes[0].author.login // ""), (.databaseId | tostring), .createdAt, (.author.login // ""), (.authorAssociation // "")] | @tsv') || {
-            _pr_watch_error "cannot read review threads for $repo#$number"
-            return 1
+        thread_rows=$(_pr_watch_thread_replies "$repo" "$number" "$last_review" "$reviewer" "$trusted_jq_list") || {
+            _pr_watch_warn_skip "$repo" "$number" "cannot read review threads or replies"
+            pr_errors=$((pr_errors + 1))
+            continue
         }
         conversation_id=""
         conversation_time=""
         conversation_kind=""
-        while IFS=$'\t' read -r resolved comments_truncated root_author event_id event_time comment_author comment_association; do
+        while IFS=$'\t' read -r event_id event_time; do
             [[ -n "$event_id" ]] || continue
-            if [[ "$comments_truncated" == "true" ]]; then
-                _pr_watch_error "review thread exceeds 100 comments for $repo#$number"
-                return 1
-            fi
-            if [[ "$resolved" == "false" && "${root_author,,}" == "${reviewer,,}" &&
-                "${comment_author,,}" != "${reviewer,,}" && "$event_time" > "$last_review" &&
-                ",$trusted_associations," == *",${comment_association:-NONE},"* &&
-                ( -z "$conversation_time" || "$event_time" > "$conversation_time" ) ]]; then
+            if [[ -z "$conversation_time" || "$event_time" > "$conversation_time" ]]; then
                 conversation_id="$event_id"
                 conversation_time="$event_time"
                 conversation_kind="thread"
             fi
         done <<<"$thread_rows"
 
-        command_rows=$(gh api --paginate \
+        command_rows=$(_pr_watch_gh api --paginate \
             "/repos/$repo/issues/$number/comments?per_page=100&since=$last_review" \
-            --jq ".[] | select(((.user.login // \"\") | ascii_downcase) != (\"$reviewer\" | ascii_downcase) and $trusted_comment_filter and .created_at > \"$last_review\" and (((.body // \"\") | ascii_downcase) | (contains(\"@${reviewer,,}\") or contains(\"/review ${reviewer,,}\")) and contains(\"review\"))) | [(.id | tostring), .created_at] | @tsv") || {
-            _pr_watch_error "cannot read review commands for $repo#$number"
-            return 1
+            --jq ".[] | select(((.user.login // \"\") | ascii_downcase) != \"${reviewer,,}\" and $trusted_comment_filter and .created_at > \"$last_review\" and $command_body_filter) | [(.id | tostring), .created_at] | @tsv") || {
+            _pr_watch_warn_skip "$repo" "$number" "cannot read review commands"
+            pr_errors=$((pr_errors + 1))
+            continue
         }
         while IFS=$'\t' read -r command_id command_time; do
             [[ -n "$command_id" && -n "$command_time" ]] || continue
@@ -456,6 +535,9 @@ main() {
 
     if [[ "$verbose" == "1" ]]; then
         printf 'pr-watch: checked %s open PR(s)\n' "$checked" >&2
+    fi
+    if ((checked > 0 && pr_errors == checked)); then
+        return 1
     fi
 }
 
