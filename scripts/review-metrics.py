@@ -351,7 +351,6 @@ def main():
 
         os.umask(0o077)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(directory, 0o700)
         if args.format in {"json", "both"}:
             write_private(directory, "metrics.json", json.dumps(report, indent=2) + "\n")
         if args.format in {"markdown", "both"}:

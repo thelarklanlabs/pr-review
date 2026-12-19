@@ -147,14 +147,15 @@ if PR_REVIEW_SSH_BIN="$test_dir/ssh" python3 "$metrics" --ssh-host down-host \
     exit 1
 fi
 
-# Corrupt JSONL lines warn and skip by default, fail under --strict; existing loose dir is tightened to 700.
+# Corrupt JSONL lines warn and skip by default, fail under --strict; existing dir keeps its mode while report files stay 600.
 cp "$test_dir/reviews.jsonl" "$test_dir/corrupt.jsonl"
 printf '{bad json\n' >>"$test_dir/corrupt.jsonl"
 mkdir -p "$test_dir/loose-dir"
 chmod 0755 "$test_dir/loose-dir"
 python3 "$metrics" --input "$test_dir/corrupt.jsonl" --output-dir "$test_dir/loose-dir" --format json 2>"$test_dir/corrupt.err"
 grep -Fq 'skipping corrupt JSON line' "$test_dir/corrupt.err"
-[[ "$(stat -c %a "$test_dir/loose-dir")" == 700 ]]
+[[ "$(stat -c %a "$test_dir/loose-dir")" == 755 ]]
+[[ "$(stat -c %a "$test_dir/loose-dir/metrics.json")" == 600 ]]
 if python3 "$metrics" --strict --input "$test_dir/corrupt.jsonl" --output-dir "$test_dir/loose-dir" --format json >/dev/null 2>&1; then
     printf 'FAIL: --strict must reject corrupt JSONL lines\n' >&2
     exit 1
