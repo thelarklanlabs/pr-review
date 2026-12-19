@@ -203,6 +203,7 @@ data=''
 header_file=''
 write_status=0
 conditional=''
+output_file=''
 authorization=\$(cat)
 [[ "\$authorization" == "Authorization: Bearer "* ]] || {
     printf 'fake curl did not receive authorization on stdin\n' >&2
@@ -217,6 +218,8 @@ for argument in "\$@"; do
         method="\$argument"
     elif [[ "\$previous" == -D ]]; then
         header_file="\$argument"
+    elif [[ "\$previous" == -o ]]; then
+        output_file="\$argument"
     elif [[ "\$previous" == -w ]]; then
         write_status=1
     elif [[ "\$previous" == -H && "\$argument" == 'If-None-Match: '* ]]; then
@@ -230,14 +233,25 @@ url="\${!#}"
 if [[ -n "\${FAKE_REQUEST_LOG:-}" ]]; then
     printf '%s\n' "\$url" >>"\$FAKE_REQUEST_LOG"
 fi
-if [[ "\${FAKE_ETAG:-0}" != 0 && "\$write_status" == 1 ]]; then
-    if [[ "\$conditional" == '"test-etag"' ]]; then
-        printf '%s\n' "\$url" >>"\$FAKE_ETAG_LOG"
-        printf '\n%s' "\${FAKE_ETAG_STATUS:-304}"
-        exit
+if [[ -n "\$output_file" ]]; then
+    exec 3>&1
+    exec >"\$output_file"
+    if [[ "\${FAKE_ETAG:-0}" != 0 ]]; then
+        if [[ "\$conditional" == '"test-etag"' ]]; then
+            printf '%s\n' "\$url" >>"\$FAKE_ETAG_LOG"
+            printf '%s' "\${FAKE_ETAG_STATUS:-304}" >&3
+            exit
+        fi
+        printf 'HTTP/2 200\r\neTaG: "test-etag"\r\n' >"\$header_file"
+        if [[ "\${FAKE_ETAG_CORRUPT_BODY:-0}" == 1 ]]; then
+            printf '<html>bad gateway</html>[]\n'
+            printf '200' >&3
+            exit
+        fi
+    else
+        : >"\$header_file"
     fi
-    printf 'eTaG: "test-etag"\r\n' >"\$header_file"
-    trap 'printf "\n200"' EXIT
+    trap 'if (( \$? == 0 )); then printf "200" >&3; fi' EXIT
 fi
 case "\$method \$url" in
     *'/app/installations/157289427/access_tokens')
@@ -374,7 +388,7 @@ QUORUM_PRIVATE_KEY_FILE=$private_key
 QUORUM_CURL_BIN=$fake_bin/curl
 QUORUM_AUTO_MERGE=\${QUORUM_TEST_AUTO_MERGE:-1}
 QUORUM_STATE_DIR=\${QUORUM_STATE_DIR:-$test_dir/state}
-QUORUM_ETAG_CACHE_DIR=$test_dir/etag
+QUORUM_ETAG_CACHE_DIR=\${QUORUM_ETAG_CACHE_DIR:-$test_dir/etag}
 QUORUM_REPO_POLICY_FILE=$repo_policy_file
 EOF
 chmod 600 "$config_file"
@@ -602,10 +616,11 @@ test_policy_disarm() {
     output=$(run_poll FAKE_REQUEST_LOG="$request_log" FAKE_AUTO_MERGE_STATE=enabled)
     [[ "$(jq -r '.auto_merge_action' <<<"$output")" == disarmed ]] || fail 'policy flip did not disarm'
     [[ "$(grep -c '/pulls/7/reviews?' "$request_log")" == 1 ]] || fail 'published after redundant review reads'
+    [[ "$(grep -c '/issues/7/comments' "$request_log")" == 0 ]] || fail 'fetched comments when 3 approvals were already present'
 }
 
 test_etag() {
-    local etag_log="$test_dir/conditional" output
+    local etag_log="$test_dir/conditional" output poison_dir="$test_dir/etag-poison"
     : >"$etag_log"
     run_poll FAKE_ETAG=1 FAKE_ETAG_LOG="$etag_log" FAKE_AUTO_MERGE_STATE=enabled >/dev/null
     output=$(run_poll FAKE_ETAG=1 FAKE_ETAG_LOG="$etag_log" FAKE_AUTO_MERGE_STATE=enabled)
@@ -617,6 +632,12 @@ test_etag() {
     if run_poll FAKE_ETAG=1 FAKE_ETAG_STATUS=403 FAKE_ETAG_LOG="$etag_log" >/dev/null 2>&1; then
         fail 'conditional GET accepted a 403'
     fi
+    # A non-JSON 200 response must fail closed and must not poison the ETag cache.
+    if run_poll QUORUM_ETAG_CACHE_DIR="$poison_dir" FAKE_ETAG=1 FAKE_ETAG_CORRUPT_BODY=1 FAKE_ETAG_LOG="$etag_log" >/dev/null 2>&1; then
+        fail 'corrupt 200 body was accepted by conditional GET'
+    fi
+    [[ -z "$(find "$poison_dir" -name '*.etag' -print 2>/dev/null)" ]] ||
+        fail 'corrupt 200 body poisoned the ETag cache'
 }
 
 test_audit() (

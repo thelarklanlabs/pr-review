@@ -90,7 +90,7 @@ github_request() {
         -H @-
         -H 'User-Agent: thelarklan-bot-review-quorum')
     if [[ -n "${etag_headers:-}" ]]; then
-        args+=(-D "$etag_headers" -w '\n%{http_code}')
+        args+=(-D "$etag_headers" -o "$etag_body" -w '%{http_code}')
         if [[ -n "$cached_etag" ]]; then
             args+=(-H "If-None-Match: $cached_etag")
         fi
@@ -108,8 +108,8 @@ github_request() {
 }
 
 github_request_cached() (
-    local path="$1" cache_key cache_prefix cached_etag='' etag_headers temporary
-    local response status body etag cache_lock
+    local path="$1" cache_key cache_prefix cached_etag='' etag_headers etag_body temporary
+    local response status etag cache_lock
     if [[ "$etag_cache_enabled" == 0 ]]; then
         github_request GET "$path" "$installation_token"
         return
@@ -125,13 +125,14 @@ github_request_cached() (
     temporary=$(mktemp -d -- "$etag_cache_dir/request.XXXXXX") || return 1
     trap 'rm -rf -- "$temporary"' EXIT
     etag_headers="$temporary/headers"
+    etag_body="$temporary/response-body"
     if [[ -f "$cache_prefix.etag" && -f "$cache_prefix.body" ]]; then
         IFS= read -r cached_etag <"$cache_prefix.etag" || return 1
     fi
     response=$(github_request GET "$path" "$installation_token") || return 1
     status="${response##*$'\n'}"
-    if [[ "$response" != *$'\n'* || ! "$status" =~ ^[0-9]{3}$ ]]; then
-        # Test doubles may return only the response body.
+    if [[ ! -f "$etag_body" && ! "$status" =~ ^[0-9]{3}$ ]]; then
+        # Test doubles overriding github_request may return only the response body on stdout.
         printf '%s\n' "$response"
         return
     fi
@@ -142,7 +143,11 @@ github_request_cached() (
             cat -- "$cache_prefix.body"
             ;;
         200)
-            body="${response%$'\n'*}"
+            [[ -f "$etag_body" ]] || return 1
+            if ! jq -e 'arrays' "$etag_body" >/dev/null 2>&1; then
+                quorum_error "GET $path returned invalid JSON array; refusing to cache"
+                return 1
+            fi
             etag=$(awk '
                 /^HTTP\// { etag = "" }
                 tolower($0) ~ /^etag:/ {
@@ -153,12 +158,12 @@ github_request_cached() (
             # Remove the previous validator before replacing its body.
             rm -f -- "$cache_prefix.etag" || return 1
             if [[ -n "$etag" ]]; then
-                printf '%s\n' "$body" >"$temporary/body" &&
+                cp -- "$etag_body" "$temporary/body" &&
                     printf '%s\n' "$etag" >"$temporary/etag" &&
                     mv -fT -- "$temporary/body" "$cache_prefix.body" &&
                     mv -fT -- "$temporary/etag" "$cache_prefix.etag" || return 1
             fi
-            printf '%s\n' "$body"
+            cat -- "$etag_body"
             ;;
         *)
             quorum_error "GET $path returned HTTP $status"
@@ -341,8 +346,9 @@ append_quorum_event() (
     exec {event_fd}>>"$quorum_events_file" || return 1
     flock -w 60 "$event_fd" || return 1
     chmod 600 -- "$quorum_events_file" || return 1
-    prior=$(jq -c --slurpfile candidate <(printf '%s\n' "$event") '
+    prior=$(jq -Rc --slurpfile candidate <(printf '%s\n' "$event") '
         $candidate[0] as $event
+        | fromjson? | objects
         | select(.event == $event.event and .repo == $event.repo and
             .pr == $event.pr and .head == $event.head and .bot == $event.bot and
             .reason == $event.reason and .merged_at == $event.merged_at) | true
@@ -378,8 +384,9 @@ audit_repository() {
         fi
         merged_at=$(jq -r '.merged_at // empty' <<<"$pull") || return 1
         [[ "$merged_at" > "$saved_cursor" ]] || continue
+        [[ "$(jq -r '.base.ref // ""' <<<"$pull")" == "$default_branch" ]] || continue
         pull_number=$(jq -er '.number | numbers' <<<"$pull") || return 1
-        reviews=$(collect_pages "/repos/$full_name/pulls/$pull_number/reviews" '.') || return 1
+        reviews=$(etag_cache_enabled=0 collect_pages "/repos/$full_name/pulls/$pull_number/reviews" '.') || return 1
         printf '%s\n' "$reviews" >"$reviews_file" || return 1
         jq -ce '.state = "open"' <<<"$pull" >"$pull_file" || return 1
         evaluation=$(evaluate_with_comments "$merged_at") || return 1

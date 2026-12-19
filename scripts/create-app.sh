@@ -113,13 +113,20 @@ cmd_exchange() {
     [[ "$app_id" =~ ^[0-9]+$ && "$slug" =~ ^[A-Za-z0-9-]+$ ]] || fail "response has unsafe App ID or slug"
 
     key_file="$config_dir/$slug.pem"
-    check_overwrite "$key_file" "$force"
     temporary=$(mktemp -- "$key_file.XXXXXX")
     trap 'rm -f -- "$temporary"' EXIT
     jq -er '.pem' <<<"$response" >"$temporary" || fail "response has no private key"
-    publish_private_file "$temporary" "$key_file" "$force"
     # The response also holds a client secret and a webhook secret. This App uses neither, so they are not stored.
     response=""
+    if ((force == 0)) && [[ -e "$key_file" || -L "$key_file" ]]; then
+        local saved_key
+        saved_key=$(mktemp -- "$key_file.new.XXXXXX")
+        mv -f -- "$temporary" "$saved_key"
+        chmod 600 "$saved_key"
+        trap - EXIT
+        fail "refusing to overwrite existing $key_file; pass --force to replace it (saved new private key to $saved_key)"
+    fi
+    publish_private_file "$temporary" "$key_file" "$force"
 
     printf 'App ID: %s\nApp slug: %s\nPrivate key: %s\n' "$app_id" "$slug" "$key_file"
     printf 'Next: install the App at https://github.com/apps/%s/installations/new\n' "$slug"

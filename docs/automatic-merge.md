@@ -2,6 +2,7 @@
 
 GitHub performs an automatic squash merge only after native repository rules and `bot-review-quorum` both pass.
 The GitHub App enables and disables auto-merge through GitHub.
+The GitHub App never calls a direct-merge endpoint and never checks out or executes pull-request code.
 
 ## Cohort quorum
 

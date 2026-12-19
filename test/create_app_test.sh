@@ -76,6 +76,12 @@ if run_app exchange --code good-code >"$test_dir/overwrite.out" 2>&1; then
 fi
 grep -Fq -- '--force' "$test_dir/overwrite.out" || fail 'exchange did not explain how to overwrite'
 grep -Fxq 'existing key marker' "$key_file" || fail 'exchange modified the existing key'
+saved_key=$(find "$config_dir" -maxdepth 1 -name 'thelarklanlabs-bot-review-quorum.pem.new.*' -print -quit)
+[[ -n "$saved_key" && -f "$saved_key" ]] || fail 'exchange discarded the new key on no-clobber refusal'
+[[ "$(stat -c %a "$saved_key")" == 600 ]] || fail 'saved fallback key mode is not 600'
+grep -Fq 'BEGIN RSA PRIVATE KEY' "$saved_key" || fail 'saved fallback key content is wrong'
+grep -Fq "$saved_key" "$test_dir/overwrite.out" || fail 'exchange did not report the saved fallback key path'
+rm -f -- "$saved_key"
 run_app exchange --code good-code --force >/dev/null
 grep -Fq 'BEGIN RSA PRIVATE KEY' "$key_file" || fail 'forced exchange did not replace the key'
 
