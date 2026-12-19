@@ -96,7 +96,7 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 | --- | --- | --- | --- |
 | `codex` | `codex` | `gpt-6.1-terra` / `medium` | `gpt-6.1-terra` / `medium` |
 | `claude` | `claude` | `opus` / `medium` | `sonnet` / `medium` |
-| `gemini` | `agy` | `gemini-4-hydrogen-medium` / model default | `gemini-4-hydrogen-medium` / model default |
+| `gemini` | `agy` | `gemini-4-neon-medium` / model default | `gemini-helium-medium` / model default |
 
 Rebased reviews use the first-pass settings. Same-head follow-ups use the delta settings.
 Set the optional `_DELTA_MODEL` and `_DELTA_EFFORT` overrides in the applicable host config.
