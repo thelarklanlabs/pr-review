@@ -334,6 +334,15 @@ write_escalation_state() {
     mv -f -- "$escalation_next" "$escalation_file"
 }
 
+has_escalation_record() {
+    local item="$1" head="$2" reason="$3"
+    [[ -s "$escalation_file" ]] || return 1
+    awk -F '\t' -v item="$item" -v head="$head" -v reason="$reason" '
+        $1 == item && $2 == head && $3 == reason { found = 1; exit }
+        END { exit !found }
+    ' "$escalation_file"
+}
+
 reconcile_escalations() {
     local item head reason metadata pr_state pr_head
     active_escalations=0
@@ -387,8 +396,11 @@ inspect_reviewer_state() {
     local rows review_id commit submitted state
     local active_id="" active_commit="" active_time="" active_state=""
     local decisive_id="" decisive_commit="" decisive_time="" decisive_state=""
+    local reset_id="" reset_time=""
     local prior_id="" prior_commit="" prior_state="" push_status=0
-    local -A change_request_commits=()
+    local cr_event cr_submitted cr_id cr_commit
+    local -a cr_events=()
+    local -A change_request_commits=() consecutive_cr_commits=()
 
     rows=$(network_call gh api --paginate "/repos/$repo/pulls/$number/reviews?per_page=100" \
         --jq ".[] | select(((.user.login // \"\") | ascii_downcase) == \"${reviewer,,}\") | [((.id // 0) | tostring), (if (.commit_id // \"\") == \"\" then \"-\" else .commit_id end), (if (.submitted_at // \"\") == \"\" then \"-\" else .submitted_at end), (if (.state // \"\") == \"\" then \"-\" else (.state | ascii_upcase) end)] | @tsv") || return 1
@@ -400,6 +412,11 @@ inspect_reviewer_state() {
         [[ -n "$review_id" && "$review_id" != "0" ]] || continue
         if [[ "$state" == "CHANGES_REQUESTED" ]]; then
             change_request_commits["${commit:-review-$review_id}"]=1
+            cr_events+=("$submitted"$'\t'"$review_id"$'\t'"${commit:-review-$review_id}")
+        elif [[ "$state" == "APPROVED" || "$state" == "DISMISSED" ]] &&
+            is_newer_review "$submitted" "$review_id" "$reset_time" "$reset_id"; then
+            reset_id="$review_id"
+            reset_time="$submitted"
         fi
         if [[ "$state" != "DISMISSED" ]] &&
             is_newer_review "$submitted" "$review_id" "$active_time" "$active_id"; then
@@ -416,6 +433,13 @@ inspect_reviewer_state() {
             decisive_state="$state"
         fi
     done <<<"$rows"
+
+    for cr_event in "${cr_events[@]}"; do
+        IFS=$'\t' read -r cr_submitted cr_id cr_commit <<<"$cr_event"
+        if [[ -z "$reset_id" ]] || is_newer_review "$cr_submitted" "$cr_id" "$reset_time" "$reset_id"; then
+            consecutive_cr_commits["$cr_commit"]=1
+        fi
+    done
 
     if (( include_dismissed_context == 1 )); then
         if [[ "$decisive_state" == "DISMISSED" && -n "$decisive_id" ]]; then
@@ -439,10 +463,11 @@ inspect_reviewer_state() {
         fi
     fi
 
-    # Line 7 counts the distinct head commits where this reviewer requested changes.
-    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    # Line 7 counts all distinct head commits with CHANGES_REQUESTED.
+    # Line 8 counts consecutive distinct head commits with CHANGES_REQUESTED since the last APPROVED or DISMISSED review.
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
         "$active_id" "$active_commit" "$prior_id" "$prior_commit" "$prior_state" "$active_state" \
-        "${#change_request_commits[@]}"
+        "${#change_request_commits[@]}" "${#consecutive_cr_commits[@]}"
 }
 
 read_pr_metadata() {
@@ -1065,8 +1090,31 @@ while IFS= read -r item; do
     prior_review_commit="${before_review[3]:-}"
     prior_review_state="${before_review[4]:-}"
     earlier_change_requests="${before_review[6]:-0}"
+    consecutive_change_requests="${before_review[7]:-0}"
 
     prune_other_heads "$item" "$current_head"
+    if [[ "$prior_review_commit" != "$current_head" && "$prior_review_state" == "CHANGES_REQUESTED" ]]; then
+        if has_escalation_record "$item" "$current_head" max-cr-rounds; then
+            paused=$((paused + 1))
+            printf '[%s] %s at %s remains escalated for human adjudication\n' \
+                "$(date --iso-8601=seconds)" "$item" "$current_head"
+            continue
+        fi
+        if (( max_cr_rounds > 0 && consecutive_change_requests >= max_cr_rounds )); then
+            write_escalation_state "$item" "$current_head" max-cr-rounds
+            printf '[%s] ESCALATE: %s reached %s consecutive change-request rounds at %s; escalated for human adjudication\n' \
+                "$(date --iso-8601=seconds)" "$item" "$consecutive_change_requests" "$current_head"
+            alert_reasons+=("max-cr-rounds:$item@$current_head")
+            if (( alert_redact )); then
+                alert_lines+=("- Escalated for human adjudication after $consecutive_change_requests consecutive change-request rounds (item redacted; check host cron.log)")
+            else
+                alert_lines+=("- Escalated for human adjudication after $consecutive_change_requests consecutive change-request rounds: $item at \`$current_head\`")
+            fi
+            commit_item_state "$item"
+            paused=$((paused + 1))
+            continue
+        fi
+    fi
     read -r attempt_count next_retry failure_kind recorded_max < <(failure_state "$item" "$current_head")
     item_max_failures="$max_failures"
     if [[ "$failure_kind" == "rate-limit" ]]; then
@@ -1151,10 +1199,11 @@ while IFS= read -r item; do
                     checked_own_commits=0
                     if own_commit_parents=$(git -C "$pr_worktree" rev-list --parents "$diff_range" \
                         --not "refs/pr-review/bases/$number" 2>/dev/null); then
-                        while read -r own_commit _parent1 parent2 _rest; do
+                        while read -r own_commit _parent1 parent2 extra_parents; do
                             [[ -n "$own_commit" ]] || continue
                             checked_own_commits=$((checked_own_commits + 1))
-                            if [[ -z "$parent2" ]]; then
+                            # git show --remerge-diff skips octopus merges (>2 parents) with empty stdout.
+                            if [[ -z "$parent2" || -n "$extra_parents" ]]; then
                                 all_clean_merges=0
                                 break
                             fi
@@ -1179,21 +1228,6 @@ while IFS= read -r item; do
             branch_body="$skill_first_pass_body"
             diff_range="refs/pr-review/bases/$number...$current_head"
         fi
-    fi
-    if (( max_cr_rounds > 0 && earlier_change_requests >= max_cr_rounds )) &&
-        [[ "$review_mode" != "same-head-followup" && "$prior_review_state" == "CHANGES_REQUESTED" ]]; then
-        write_escalation_state "$item" "$current_head" max-cr-rounds
-        printf '[%s] ESCALATE: %s reached %s consecutive change-request rounds at %s; escalated for human adjudication\n' \
-            "$(date --iso-8601=seconds)" "$item" "$earlier_change_requests" "$current_head"
-        alert_reasons+=("max-cr-rounds:$item@$current_head")
-        if (( alert_redact )); then
-            alert_lines+=("- Escalated for human adjudication after $earlier_change_requests consecutive change-request rounds (item redacted; check host cron.log)")
-        else
-            alert_lines+=("- Escalated for human adjudication after $earlier_change_requests consecutive change-request rounds: $item at \`$current_head\`")
-        fi
-        commit_item_state "$item"
-        paused=$((paused + 1))
-        continue
     fi
     if [[ -z "$delta_summary" ]]; then
         full_stat=$(git -C "$pr_worktree" diff --stat "$diff_range" 2>/dev/null | head -n 40 || true)

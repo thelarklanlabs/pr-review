@@ -2164,6 +2164,41 @@ clean_base_merge_fast_path() {
     fi
     assert_arg_pair "$reliability_dir/cr-merge-args" --config 'model_reasoning_effort="medium"' \
         "clean merge after CHANGES_REQUESTED did not keep normal Codex effort"
+
+    # Case 6: Octopus merge (>2 parents) with manual edit must NOT qualify as clean base merge.
+    git -C "$cm_work" checkout -q -b base-side "$base1"
+    printf 'side base line\n' >"$cm_work/side.txt"
+    git -C "$cm_work" add side.txt
+    git -C "$cm_work" commit -q -m "side base commit"
+    local base_side
+    base_side=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" checkout -q main
+    git -C "$cm_work" merge -q --no-edit "$base_side"
+    local base3
+    base3=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" push -q origin main
+    git -C "$cm_work" checkout -q --detach "$commit_a"
+    git -C "$cm_work" merge -q --no-commit "$base2" "$base_side"
+    printf 'sneaky octopus edit\n' >>"$cm_work/pr.txt"
+    git -C "$cm_work" add pr.txt
+    git -C "$cm_work" commit -q -m "octopus merge with manual edit"
+    local octopus_sha
+    octopus_sha=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" push -q origin HEAD:refs/heads/octopus-merge
+    git -C "$cm_bare" update-ref refs/pull/15/head "$octopus_sha"
+    rm -f -- "$reliability_dir/review"
+    printf '101\tmain\t%s\n' "$base1" >"$baseline"
+    printf 'owner/cleanmerge#15\t%s\tmain\t%s\tOPEN\n' "$octopus_sha" "$base3" >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll owner/cleanmerge#15 confirmed \
+        PR_REVIEW_GIT_BASE_URL="file://$cm_remotes" \
+        PR_REVIEW_CODEX_EFFORT=medium PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low \
+        BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:00:00Z\tAPPROVED' "$commit_a")" \
+        PROVIDER_ARGS="$reliability_dir/octopus-args"
+    if grep -Fq 'Clean base-branch merge detected' "$reliability_dir/octopus-args"; then
+        fail "octopus merge (>2 parents) was misclassified as a clean base merge"
+    fi
+    assert_arg_pair "$reliability_dir/octopus-args" --config 'model_reasoning_effort="medium"' \
+        "octopus merge (>2 parents) did not keep normal Codex effort"
 }
 
 max_cr_rounds_escalation() {
@@ -2201,6 +2236,19 @@ max_cr_rounds_escalation() {
         "$reliability_dir/alert.log" || fail "max-cr-rounds alert message mismatch"
     grep -Fq 'owner/repository#7 ' "$reliability_state/pr-watch.seen" ||
         fail "max-cr-rounds did not commit watcher state"
+
+    # Unchanged-head second poll (emitted again by real pr-watch) stays paused without re-escalating or creating worktrees.
+    rm -rf -- "$reliability_dir/work/prs/owner__repository__pr-7"
+    local alert_count_before
+    alert_count_before=$(wc -l <"$reliability_dir/alert.log")
+    run_reliability_poll owner/repository#7 confirmed BEFORE_REVIEWS_TSV="$three_cr_rows"
+    [[ ! -e "$reliability_dir/provider-calls" ]] || fail "provider ran on unchanged-head second poll after max-cr-rounds"
+    [[ ! -d "$reliability_dir/work/prs/owner__repository__pr-7" ]] ||
+        fail "unchanged-head second poll prepared worktree after max-cr-rounds"
+    [[ "$(wc -l <"$reliability_dir/alert.log")" == "$alert_count_before" ]] ||
+        fail "unchanged-head second poll re-emitted alert after max-cr-rounds"
+    grep -Fq 'remains escalated for human adjudication' "$reliability_state/cron.log" ||
+        fail "unchanged-head second poll did not log remains escalated"
 
     # Empty poll (even after head advances) keeps max-cr-rounds open until PR closes/merges or review confirms.
     printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_c" "$repo_base_sha" \
@@ -2248,6 +2296,23 @@ max_cr_rounds_escalation() {
         "$(printf '101\t%s\t2026-08-26T10:00:00Z\tCHANGES_REQUESTED' "$repo_commit_b")")
     run_reliability_poll owner/repository#7 confirmed BEFORE_REVIEWS_TSV="$three_cr_same_head"
     [[ -s "$reliability_dir/provider-calls" ]] || fail "same-head-followup was wrongly blocked by max-cr-rounds"
+
+    # Intervening APPROVED review resets the consecutive CR counter (CR -> CR -> APPROVED -> CR must NOT escalate).
+    setup_reliability_poll max-cr-reset-after-approve
+    baseline="$reliability_dir/work/prs/owner__repository__pr-7/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    local reset_cr_rows
+    reset_cr_rows=$(printf '%s\n' \
+        "$(printf '97\t%s\t2026-08-26T07:00:00Z\tCHANGES_REQUESTED' "$repo_base_sha")" \
+        "$(printf '98\t%s\t2026-08-26T08:00:00Z\tCHANGES_REQUESTED' "$repo_commit_c")" \
+        "$(printf '99\t%s\t2026-08-26T09:00:00Z\tAPPROVED' "$repo_commit_c")" \
+        "$(printf '101\t%s\t2026-08-26T10:00:00Z\tCHANGES_REQUESTED' "$repo_commit_a")")
+    run_reliability_poll owner/repository#7 confirmed BEFORE_REVIEWS_TSV="$reset_cr_rows"
+    [[ -s "$reliability_dir/provider-calls" ]] ||
+        fail "intervening APPROVED review did not reset consecutive CR escalation count"
 
     # PR_REVIEW_MAX_CR_ROUNDS=0 disables escalation.
     setup_reliability_poll max-cr-disabled
