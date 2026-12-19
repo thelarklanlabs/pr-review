@@ -16,6 +16,7 @@ deployed_file="${PR_REVIEW_UPDATE_DEPLOYED_STATE:-$state_dir/deployed}"
 # The runner holds the shared lock for a full review (up to 45 minutes).
 # Wait for it instead of skipping, so a long review cannot block updates.
 lock_wait="${PR_REVIEW_UPDATE_LOCK_WAIT:-3000}"
+network_timeout="${PR_REVIEW_NETWORK_TIMEOUT:-90s}"
 clone_dir=""
 verify_dir=""
 state_next=""
@@ -44,6 +45,11 @@ cleanup() {
     fi
 }
 trap cleanup EXIT HUP INT TERM
+
+if [[ ! "$network_timeout" =~ ^[1-9][0-9]*[smhd]?$ ]]; then
+    printf 'pr-review-update: PR_REVIEW_NETWORK_TIMEOUT must be a positive integer duration with an optional s, m, h, or d suffix\n' >&2
+    exit 2
+fi
 
 [[ -n "$upstream" ]] || fail "PR_REVIEW_UPDATE_UPSTREAM must not be empty"
 if [[ ! "$remote_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -100,7 +106,7 @@ done
 
 if [[ ! -e "$source_dir" ]]; then
     clone_dir=$(mktemp -d "${source_dir}.clone.XXXXXXXX")
-    if ! git clone --origin "$remote_name" --branch "$branch" --single-branch \
+    if ! timeout --kill-after=15s "$network_timeout" git clone --origin "$remote_name" --branch "$branch" --single-branch \
         --no-tags -- \
         "$upstream" "$clone_dir"; then
         fail "could not clone canonical source"
@@ -128,7 +134,7 @@ if [[ -n "$(git -C "$source_dir" status --porcelain)" ]]; then
     fail "source checkout has local changes"
 fi
 
-git -C "$source_dir" fetch --no-tags --prune "$remote_name" \
+timeout --kill-after=15s "$network_timeout" git -C "$source_dir" fetch --no-tags --prune "$remote_name" \
     "+refs/heads/$branch:refs/remotes/$remote_name/$branch"
 current=$(git -C "$source_dir" rev-parse HEAD)
 candidate=$(git -C "$source_dir" rev-parse "refs/remotes/$remote_name/$branch^{commit}")

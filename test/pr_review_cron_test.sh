@@ -10,6 +10,7 @@ unset PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
     PR_REVIEW_MAX_RATE_LIMIT_FAILURES PR_REVIEW_RETRY_BACKOFF_SECONDS \
     PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS PR_REVIEW_TIMEOUT PR_REVIEW_KILL_AFTER \
     PR_REVIEW_RUN_BUDGET_SECONDS PR_REVIEW_MIN_ITEM_BUDGET_SECONDS PR_REVIEW_ALERT_REDACT \
+    PR_REVIEW_NETWORK_TIMEOUT PR_REVIEW_TRUSTED_AUTHORS PR_WATCH_NETWORK_TIMEOUT PR_WATCH_TRUSTED_AUTHORS \
     PR_REVIEW_WORK_ROOT PR_REVIEW_PATH PR_REVIEW_GEMINI_DRIVER \
     PR_REVIEW_CODEX_MODEL PR_REVIEW_CODEX_EFFORT PR_REVIEW_CLAUDE_MODEL \
     PR_REVIEW_CLAUDE_EFFORT PR_REVIEW_ANTIGRAVITY_MODEL \
@@ -122,6 +123,8 @@ set -euo pipefail
 state_target="${PR_WATCH_STATE:-$DEV_TOOLS_PR_WATCH_STATE}"
 if [[ -n "${WATCH_ENV_CAPTURE:-}" ]]; then
     printf 'COHORT=%s\n' "${PR_WATCH_COHORT:-}" >"$WATCH_ENV_CAPTURE"
+    printf 'TRUSTED_AUTHORS=%s\n' "${PR_WATCH_TRUSTED_AUTHORS:-}" >>"$WATCH_ENV_CAPTURE"
+    printf 'NETWORK_TIMEOUT=%s\n' "${PR_REVIEW_NETWORK_TIMEOUT:-}" >>"$WATCH_ENV_CAPTURE"
 fi
 if [[ "${PR_WATCH_RECORD_STATE:-1}" == "1" ]]; then
     printf '%s conversation head thread 42\n' "$PR_WATCH_ITEM" >>"$state_target"
@@ -305,18 +308,42 @@ printf 'submitted test review\n'
 EOF
 chmod +x "$fake_bin/codex"
 
+network_bin="$test_dir/network-bin"
+mkdir -p "$network_bin"
+cat >"$network_bin/timeout" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${NETWORK_TIMEOUT_CAPTURE:-}" && "$1" == --kill-after=15s ]]; then
+    case "$3" in
+        gh) printf '%s %s gh %s %s\n' "$1" "$2" "$4" "$5" >>"$NETWORK_TIMEOUT_CAPTURE" ;;
+        git)
+            for arg in "${@:4}"; do
+                case "$arg" in
+                    clone | fetch) printf '%s %s git %s\n' "$1" "$2" "$arg" >>"$NETWORK_TIMEOUT_CAPTURE"; break ;;
+                esac
+            done
+            ;;
+    esac
+fi
+exec /usr/bin/timeout "$@"
+EOF
+chmod +x "$network_bin/timeout"
+
 # 1. First-pass review on Codex: prepares bare repo cache + detached worktree and inlines pr-code-review skill.
 review_marker="$test_dir/review-submitted"
 provider_args="$test_dir/provider-args"
 provider_cwd="$test_dir/provider-cwd"
 provider_head="$test_dir/provider-head"
 watch_env="$test_dir/watch-env"
+network_timeout_log="$test_dir/network-timeout.log"
+touch "$network_timeout_log"
 
 HOME="$home_dir" \
 PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
 PR_REVIEW_PROVIDER=codex \
 PR_REVIEW_COHORT=larkbot-codex,larkbot-claude,larkbot-gemini \
-PR_REVIEW_PATH="$fake_bin:$toolchain_bin:/usr/local/bin:/usr/bin:/bin" \
+PR_REVIEW_TRUSTED_AUTHORS=thelarklan,larkbot-claude \
+PR_REVIEW_NETWORK_TIMEOUT=7s \
+PR_REVIEW_PATH="$network_bin:$fake_bin:$toolchain_bin:/usr/local/bin:/usr/bin:/bin" \
 PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
 PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
 PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
@@ -326,6 +353,7 @@ PR_WATCH_ITEM=owner/repository#7 \
 PR_META_FILE="$pr_meta_file" \
 ACTIVE_HEAD_SHA="$repo_commit_a" \
 WATCH_ENV_CAPTURE="$watch_env" \
+NETWORK_TIMEOUT_CAPTURE="$network_timeout_log" \
 REVIEW_SUBMITTED="$review_marker" \
 PROVIDER_ARGS="$provider_args" \
 PROVIDER_CWD="$provider_cwd" \
@@ -335,6 +363,20 @@ PROVIDER_HEAD_FILE="$provider_head" \
 [[ -e "$review_marker" ]] || fail "provider was not invoked"
 grep -Fqx 'COHORT=larkbot-codex,larkbot-claude,larkbot-gemini' "$watch_env" ||
     fail "PR_REVIEW_COHORT was not passed to pr-watch"
+grep -Fqx 'TRUSTED_AUTHORS=thelarklan,larkbot-claude' "$watch_env" ||
+    fail "PR_REVIEW_TRUSTED_AUTHORS was not passed to pr-watch"
+grep -Fqx 'NETWORK_TIMEOUT=7s' "$watch_env" ||
+    fail "PR_REVIEW_NETWORK_TIMEOUT was not passed to pr-watch"
+for cmd in 'gh api user' 'gh pr view' 'git clone' 'git fetch'; do
+    grep -Fqx -- "--kill-after=15s 7s $cmd" "$network_timeout_log" ||
+        fail "cron did not apply the network timeout to $cmd"
+done
+network_status=0
+HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_NETWORK_TIMEOUT=0s \
+    "$project_dir/bin/pr-review-cron" 2>"$test_dir/invalid-network-timeout" || network_status=$?
+[[ "$network_status" -eq 2 ]] || fail "cron accepted an invalid network timeout"
+grep -Fq 'PR_REVIEW_NETWORK_TIMEOUT' "$test_dir/invalid-network-timeout" ||
+    fail "cron did not explain the invalid network timeout"
 grep -Fqx 'owner/repository#7 conversation head thread 42' \
     "$home_dir/.local/state/pr-review/pr-watch.seen" || fail "confirmed watcher state was not committed"
 grep -Fq "confirmed review 102 for owner/repository#7 at $repo_commit_a" \
@@ -1751,7 +1793,9 @@ fi
 EOF
 cat >"$budget_bin/timeout" <<'EOF'
 #!/usr/bin/env bash
-printf '%s %s\n' "$2" "$3" >>"$RELIABILITY_DIR/timeout-args"
+if [[ "$1" == --signal=TERM ]]; then
+    printf '%s %s\n' "$2" "$3" >>"$RELIABILITY_DIR/timeout-args"
+fi
 exec /usr/bin/timeout "$@"
 EOF
 chmod +x "$budget_bin/date" "$budget_bin/timeout"

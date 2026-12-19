@@ -76,6 +76,16 @@ if [[ ! "$cleanup_interval" =~ ^(0|[1-9][0-9]*)$ ]]; then
     exit 2
 fi
 
+network_timeout="${PR_REVIEW_NETWORK_TIMEOUT:-90s}"
+if [[ ! "$network_timeout" =~ ^[1-9][0-9]*[smhd]?$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_NETWORK_TIMEOUT must be a positive integer duration with an optional s, m, h, or d suffix\n' >&2
+    exit 2
+fi
+
+network_call() {
+    timeout --kill-after=15s "$network_timeout" "$@"
+}
+
 alert_redact="${PR_REVIEW_ALERT_REDACT:-0}"
 if [[ "$alert_redact" != 0 && "$alert_redact" != 1 ]]; then
     printf 'pr-review-cron: PR_REVIEW_ALERT_REDACT must be 0 or 1\n' >&2
@@ -182,7 +192,7 @@ for required_skill in "$skill_main_file" "$skill_first_pass_file" "$skill_delta_
     fi
 done
 
-authenticated=$(gh api user --jq '.login') || {
+authenticated=$(network_call gh api user --jq '.login') || {
     printf 'pr-review-cron: cannot read the authenticated GitHub identity\n'
     exit 1
 }
@@ -228,6 +238,8 @@ PR_WATCH_OWNER="$owner" \
 PR_WATCH_COHORT="$cohort" \
 PR_WATCH_LABEL="$review_label" \
 PR_WATCH_REVIEWER="$reviewer" \
+PR_WATCH_TRUSTED_AUTHORS="${PR_REVIEW_TRUSTED_AUTHORS:-}" \
+PR_REVIEW_NETWORK_TIMEOUT="$network_timeout" \
 PR_WATCH_MAX_FOLLOWUPS="${PR_REVIEW_MAX_FOLLOWUPS:-2}" \
 PR_WATCH_VERBOSE=1 \
 "$pr_watch_bin" >"$work_file" 2>"$error_file"
@@ -323,7 +335,7 @@ reconcile_escalations() {
     while IFS=$'\t' read -r item head reason; do
         [[ -n "$item" ]] || continue
         if [[ -z "${new_escalations[$item]:-}" ]] &&
-            metadata=$(gh pr view "${item##*#}" --repo "${item%#*}" --json state,headRefOid \
+            metadata=$(network_call gh pr view "${item##*#}" --repo "${item%#*}" --json state,headRefOid \
                 --jq '[.state, .headRefOid] | @tsv' </dev/null); then
             IFS=$'\t' read -r pr_state pr_head <<<"$metadata"
             if [[ "$pr_state" == MERGED || "$pr_state" == CLOSED ||
@@ -352,7 +364,7 @@ was_push_dismissed_approval() {
     local repo="$1" number="$2" review_id="$3"
     local dismissed_rows dismissed_state dismissal_commit
     [[ -n "$review_id" ]] || return 1
-    dismissed_rows=$(gh api --paginate -H 'Accept: application/vnd.github+json' \
+    dismissed_rows=$(network_call gh api --paginate -H 'Accept: application/vnd.github+json' \
         "/repos/$repo/issues/$number/timeline?per_page=100" \
         --jq ".[] | select(.event == \"review_dismissed\" and ((.dismissed_review.review_id // 0) | tostring) == \"$review_id\") | [((.dismissed_review.state // \"\") | ascii_downcase), (.dismissed_review.dismissal_commit_id // \"\")] | @tsv") || return 2
     while IFS=$'\t' read -r dismissed_state dismissal_commit; do
@@ -371,7 +383,7 @@ inspect_reviewer_state() {
     local prior_id="" prior_commit="" prior_state="" push_status=0
     local -A change_request_commits=()
 
-    rows=$(gh api --paginate "/repos/$repo/pulls/$number/reviews?per_page=100" \
+    rows=$(network_call gh api --paginate "/repos/$repo/pulls/$number/reviews?per_page=100" \
         --jq ".[] | select(((.user.login // \"\") | ascii_downcase) == \"${reviewer,,}\") | [((.id // 0) | tostring), (if (.commit_id // \"\") == \"\" then \"-\" else .commit_id end), (if (.submitted_at // \"\") == \"\" then \"-\" else .submitted_at end), (if (.state // \"\") == \"\" then \"-\" else (.state | ascii_upcase) end)] | @tsv") || return 1
 
     while IFS=$'\t' read -r review_id commit submitted state; do
@@ -429,7 +441,7 @@ inspect_reviewer_state() {
 
 read_pr_metadata() {
     local repo="$1" number="$2"
-    gh api "/repos/$repo/pulls/$number" \
+    network_call gh api "/repos/$repo/pulls/$number" \
         --jq '(.head.sha // ""), (.base.ref // ""), (.base.sha // ""), (.html_url // "")'
 }
 
@@ -476,14 +488,14 @@ prepare_pr_worktree() {
     if [[ ! -d "$bare_repo" || "$(git -C "$bare_repo" rev-parse --is-bare-repository 2>/dev/null || true)" != "true" ]]; then
         rm -rf -- "$bare_repo"
         clone_tmp=$(mktemp -d "${bare_repo}.clone.XXXXXXXX")
-        if ! git "${git_auth_args[@]}" clone --bare --no-tags -- "$remote_url" "$clone_tmp" >&2; then
+        if ! network_call git "${git_auth_args[@]}" clone --bare --no-tags -- "$remote_url" "$clone_tmp" >&2; then
             rm -rf -- "$clone_tmp"
             return 1
         fi
         mv -T -- "$clone_tmp" "$bare_repo"
     fi
 
-    if ! git -C "$bare_repo" "${git_auth_args[@]}" fetch --no-tags "$remote_url" \
+    if ! network_call git -C "$bare_repo" "${git_auth_args[@]}" fetch --no-tags "$remote_url" \
         "+refs/heads/$base_ref:refs/pr-review/bases/$number" \
         "+refs/pull/$number/head:refs/pr-review/heads/$number" >&2; then
         return 1
@@ -552,7 +564,7 @@ cleanup_closed_pr_worktrees() {
             continue
         fi
         meta_bare_repo="$repos_root/$meta_repo.git"
-        pr_state=$(gh pr view "$meta_number" --repo "$meta_repo" --json state --jq '.state' 2>/dev/null || true)
+        pr_state=$(network_call gh pr view "$meta_number" --repo "$meta_repo" --json state --jq '.state' 2>/dev/null || true)
         case "$pr_state" in
             MERGED | CLOSED)
                 if [[ -n "$meta_bare_repo" && -d "$meta_bare_repo" ]]; then
@@ -712,7 +724,7 @@ run_provider() {
 
 find_health_issue() {
     local title="$1" issues_json
-    issues_json=$(gh issue list --repo "$alert_repo" --state open --limit 100 --json number,title) || return 1
+    issues_json=$(network_call gh issue list --repo "$alert_repo" --state open --limit 100 --json number,title) || return 1
     jq -r --arg title "$title" '[.[] | select(.title == $title)] | first | .number // empty' <<<"$issues_json"
 }
 
@@ -739,12 +751,12 @@ emit_health_alert() {
     fi
 
     if [[ -n "$existing_issue" ]]; then
-        if ! gh issue comment "$existing_issue" --repo "$alert_repo" --body "$alert_body" >/dev/null; then
+        if ! network_call gh issue comment "$existing_issue" --repo "$alert_repo" --body "$alert_body" >/dev/null; then
             printf 'pr-review-cron: health alert comment failed for %s#%s\n' "$alert_repo" "$existing_issue"
             return 0
         fi
     else
-        if ! gh issue create --repo "$alert_repo" --title "$alert_title" --body "$alert_body" >/dev/null; then
+        if ! network_call gh issue create --repo "$alert_repo" --title "$alert_title" --body "$alert_body" >/dev/null; then
             printf 'pr-review-cron: health alert creation failed for %s\n' "$alert_repo"
             return 0
         fi
@@ -765,7 +777,7 @@ resolve_health_alert() {
     fi
 
     if [[ -n "$existing_issue" ]]; then
-        if ! gh issue close "$existing_issue" --repo "$alert_repo" \
+        if ! network_call gh issue close "$existing_issue" --repo "$alert_repo" \
             --comment "Resolved: $provider ($reviewer) completed a clean poll with no active failures or authentication warnings." >/dev/null; then
             printf 'pr-review-cron: health alert close failed for %s#%s\n' "$alert_repo" "$existing_issue"
             return 0
@@ -877,7 +889,7 @@ query_after_review() {
     local after_review_raw
     local -a after_review=()
     set +e
-    after_head=$(gh pr view "$target_number" --repo "$target_repo" --json headRefOid --jq '.headRefOid')
+    after_head=$(network_call gh pr view "$target_number" --repo "$target_repo" --json headRefOid --jq '.headRefOid')
     after_head_status=$?
     after_review_raw=$(inspect_reviewer_state "$target_repo" "$target_number" 0)
     after_review_status=$?
