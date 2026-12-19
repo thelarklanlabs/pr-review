@@ -9,11 +9,16 @@ import stat
 import sys
 
 
-REFERENCE = re.compile(r"(?<![\w./\\-])([\w.-]+(?:/[\w.-]+)*):([1-9]\d*)\b")
-NON_BLOCKING = re.compile(r"^(?:#{1,4}\s+Non-blocking notes\b|Non-blocking notes:?$)", re.I)
+REFERENCE = re.compile(
+    r"(?<![\w./\\:-])((?:[\w.-]+/[\w./-]+|[\w.-]+\.[A-Za-z][A-Za-z0-9_.-]*)):([1-9]\d*)\b"
+)
+NON_BLOCKING = re.compile(
+    r"^(?:#{1,4}\s+Non-blocking notes\b|\*{2}Non-blocking notes\*{2}:?$|Non-blocking notes:?$)",
+    re.I,
+)
 ADVISORY = re.compile(r"\b(?:non[- ]blocking|advisory|nits?)\b", re.I)
 CATEGORIES = (
-    ("security", r"secrets?|tokens?|auth\w*|injections?|bypass\w*|permissions?|credentials?"),
+    ("security", r"secrets?|tokens?|auth|authn|authz|authentic\w*|authoriz\w*|oauth|injections?|bypass\w*|permissions?|credentials?"),
     ("data_loss", r"data loss|overwrit\w*|corrupt\w*|clobber\w*|delet\w*"),
     ("tests", r"tests?|testing|lint\w*|shellcheck|verify|ci|fixtures?"),
     ("consistency", r"docs?|documentation|readme|specs?|parity|stale"),
@@ -56,6 +61,9 @@ def extract_findings(review, comments, verdict):
 
 
 def main():
+    if len(sys.argv) != 13:
+        print("pr-review-cron: invalid telemetry argument count", file=sys.stderr)
+        sys.exit(2)
     path, repo, pr, head, mode, round_number, provider, model, effort, verdict, duration, fallback = sys.argv[1:]
     findings = []
     try:

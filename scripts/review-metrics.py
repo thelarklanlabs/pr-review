@@ -27,24 +27,44 @@ def run_command(args, timeout):
     return subprocess.run(args, capture_output=True, text=True, check=True, timeout=timeout).stdout
 
 
-def read_reviews(inputs, hosts):
+def read_reviews(inputs, hosts, strict=False):
     for path in inputs:
-        yield from parse_jsonl(path.read_text(encoding="utf-8"))
+        yield from parse_jsonl(path.read_text(encoding="utf-8"), str(path), strict=strict)
+    succeeded_hosts = 0
     for host in hosts:
         if not SSH_HOST.fullmatch(host):
             raise ValueError("invalid SSH host")
         command = [
             os.environ.get("PR_REVIEW_SSH_BIN", "ssh"),
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host,
-            "cat", "--", "~/.local/state/pr-review/reviews.jsonl",
+            "if [ -f ~/.local/state/pr-review/reviews.jsonl ]; then cat -- ~/.local/state/pr-review/reviews.jsonl; fi",
         ]
-        yield from parse_jsonl(run_command(command, timeout=30))
+        try:
+            output = run_command(command, timeout=30)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            if strict:
+                raise
+            print(f"review-metrics: warning: skipping host {host} ({exc})", file=sys.stderr)
+            continue
+        succeeded_hosts += 1
+        yield from parse_jsonl(output, host, strict=strict)
+    if hosts and not inputs and succeeded_hosts == 0:
+        raise ValueError("all SSH host collections failed")
 
 
-def parse_jsonl(text):
-    for line in text.splitlines():
-        if line.strip():
+def parse_jsonl(text, source="input", strict=False):
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
             yield json.loads(line)
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise ValueError(f"invalid JSON in {source}:{lineno}: {exc.msg}") from exc
+            print(
+                f"review-metrics: warning: skipping corrupt JSON line {source}:{lineno}",
+                file=sys.stderr,
+            )
 
 
 def github_pages(endpoint):
@@ -306,6 +326,7 @@ def main():
     parser.add_argument("--redact-private", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=STATE_DIR / "metrics")
     parser.add_argument("--allow-repo-output", action="store_true")
+    parser.add_argument("--strict", action="store_true")
     parser.add_argument("--format", choices=("json", "markdown", "both"), default="both")
     args = parser.parse_args()
 
@@ -313,7 +334,7 @@ def main():
         directory = args.output_dir.expanduser().resolve()
         check_output_dir(directory, args.allow_repo_output)
         hosts = args.ssh_host or (() if args.input else DEFAULT_HOSTS)
-        reviews = list(read_reviews(args.input, hosts))
+        reviews = list(read_reviews(args.input, hosts, strict=args.strict))
         prs = {}
         private = {repo.casefold() for repo in args.private_repo}
         if args.pr_data:
@@ -330,6 +351,7 @@ def main():
 
         os.umask(0o077)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
         if args.format in {"json", "both"}:
             write_private(directory, "metrics.json", json.dumps(report, indent=2) + "\n")
         if args.format in {"markdown", "both"}:

@@ -113,14 +113,63 @@ python3 "$metrics" --input "$test_dir/reviews.jsonl" --output-dir "$test_dir/rep
 cat >"$test_dir/ssh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == '-o BatchMode=yes -o ConnectTimeout=10 -- fixture-host cat -- ~/.local/state/pr-review/reviews.jsonl' ]]
-cat "$(dirname "$0")/reviews.jsonl"
+expected_cmd='if [ -f ~/.local/state/pr-review/reviews.jsonl ]; then cat -- ~/.local/state/pr-review/reviews.jsonl; fi'
+[[ "$1" == -o && "$2" == BatchMode=yes && "$3" == -o && "$4" == ConnectTimeout=10 && "$5" == -- && "$7" == "$expected_cmd" ]]
+case "$6" in
+    fixture-host)
+        cat "$(dirname "$0")/reviews.jsonl"
+        ;;
+    empty-host)
+        exit 0
+        ;;
+    down-host)
+        exit 255
+        ;;
+    *)
+        exit 1
+        ;;
+esac
 SH
 chmod 0755 "$test_dir/ssh"
-PR_REVIEW_SSH_BIN="$test_dir/ssh" python3 "$metrics" --ssh-host fixture-host \
-    --output-dir "$test_dir/ssh-report" --format markdown
+PR_REVIEW_SSH_BIN="$test_dir/ssh" python3 "$metrics" --ssh-host down-host --ssh-host empty-host --ssh-host fixture-host \
+    --output-dir "$test_dir/ssh-report" --format markdown 2>"$test_dir/ssh.err"
 [[ ! -e "$test_dir/ssh-report/metrics.json" ]]
 grep -Fq 'owner/public-source' "$test_dir/ssh-report/metrics.md"
+grep -Fq 'skipping host down-host' "$test_dir/ssh.err"
+if PR_REVIEW_SSH_BIN="$test_dir/ssh" python3 "$metrics" --strict --ssh-host down-host --ssh-host fixture-host \
+    --output-dir "$test_dir/ssh-strict" --format json >/dev/null 2>&1; then
+    printf 'FAIL: --strict must fail when an SSH host fails\n' >&2
+    exit 1
+fi
+if PR_REVIEW_SSH_BIN="$test_dir/ssh" python3 "$metrics" --ssh-host down-host \
+    --output-dir "$test_dir/ssh-all-down" --format json >/dev/null 2>&1; then
+    printf 'FAIL: must fail when every SSH host fails\n' >&2
+    exit 1
+fi
+
+# Corrupt JSONL lines warn and skip by default, fail under --strict; existing loose dir is tightened to 700.
+cp "$test_dir/reviews.jsonl" "$test_dir/corrupt.jsonl"
+printf '{bad json\n' >>"$test_dir/corrupt.jsonl"
+mkdir -p "$test_dir/loose-dir"
+chmod 0755 "$test_dir/loose-dir"
+python3 "$metrics" --input "$test_dir/corrupt.jsonl" --output-dir "$test_dir/loose-dir" --format json 2>"$test_dir/corrupt.err"
+grep -Fq 'skipping corrupt JSON line' "$test_dir/corrupt.err"
+[[ "$(stat -c %a "$test_dir/loose-dir")" == 700 ]]
+if python3 "$metrics" --strict --input "$test_dir/corrupt.jsonl" --output-dir "$test_dir/loose-dir" --format json >/dev/null 2>&1; then
+    printf 'FAIL: --strict must reject corrupt JSONL lines\n' >&2
+    exit 1
+fi
+
+# Telemetry parser ignores host:port/time tokens, does not tag "author" as security, and handles bold Non-blocking notes.
+telemetry="$project_dir/scripts/review-telemetry.py"
+python3 "$telemetry" "$test_dir/tel.jsonl" owner/repo 7 "$(printf '%040d' 0 | tr 0 a)" first-pass 1 claude opus medium CHANGES_REQUESTED 12 false <<'JSON'
+{"body":"Server at localhost:8080 and 127.0.0.1:8080 at 10:30 fails for author in bin/app:42.\n\n**Non-blocking notes**\n- Consider docs/guide.md:9."}
+[]
+JSON
+jq -e '(.findings | length == 2) and
+    (.findings[0] == {"severity":"blocking","category":"correctness","file":"bin/app","line":42}) and
+    (.findings[1] == {"severity":"advisory","category":"consistency","file":"docs/guide.md","line":9})' \
+    "$test_dir/tel.jsonl" >/dev/null
 
 # Older gh versions concatenate JSON pages without --slurp.
 jq -c 'select(.pr == 12345 or .pr == 54321)' "$test_dir/reviews.jsonl" >"$test_dir/github-input.jsonl"
