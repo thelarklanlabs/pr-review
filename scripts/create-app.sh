@@ -39,6 +39,24 @@ require_value() {
     [[ "$value" =~ $pattern ]] || fail "$name has an unsafe value: $value"
 }
 
+check_overwrite() {
+    local destination="$1" force="$2"
+    if [[ "$force" == 0 && ( -e "$destination" || -L "$destination" ) ]]; then
+        fail "$destination already exists. Pass --force to overwrite."
+    fi
+}
+
+publish_private_file() {
+    local temporary="$1" destination="$2" force="$3"
+    if [[ "$force" == 1 ]]; then
+        mv -fT -- "$temporary" "$destination"
+    else
+        ln -T -- "$temporary" "$destination" || fail "Could not write $destination. Pass --force to overwrite."
+        rm -f -- "$temporary"
+    fi
+    trap - EXIT
+}
+
 cmd_form() {
     local org="" manifest="$repo_dir/github/app-manifest.json" out=""
     while (($# > 0)); do
@@ -73,9 +91,10 @@ EOF
 }
 
 cmd_exchange() {
-    local code="" response app_id slug key_file
+    local code="" response app_id slug key_file force=0 temporary
     while (($# > 0)); do
         case "$1" in
+            --force) force=1; shift ;;
             --code) code="$2"; shift 2 ;;
             *) usage; exit 2 ;;
         esac
@@ -84,7 +103,7 @@ cmd_exchange() {
 
     install -d -m 700 "$config_dir"
     umask 077
-    response=$("$app_curl" -fsS -X POST \
+    response=$("$app_curl" -fsS --connect-timeout 15 --max-time 60 -X POST \
         -H 'Accept: application/vnd.github+json' \
         -H 'X-GitHub-Api-Version: 2022-11-28' \
         "$app_api_url/app-manifests/$code/conversions") || fail "GitHub rejected the manifest code"
@@ -94,9 +113,11 @@ cmd_exchange() {
     [[ "$app_id" =~ ^[0-9]+$ && "$slug" =~ ^[A-Za-z0-9-]+$ ]] || fail "response has unsafe App ID or slug"
 
     key_file="$config_dir/$slug.pem"
-    jq -er '.pem' <<<"$response" >"$key_file.next" || fail "response has no private key"
-    chmod 600 "$key_file.next"
-    mv -f -- "$key_file.next" "$key_file"
+    check_overwrite "$key_file" "$force"
+    temporary=$(mktemp -- "$key_file.XXXXXX")
+    trap 'rm -f -- "$temporary"' EXIT
+    jq -er '.pem' <<<"$response" >"$temporary" || fail "response has no private key"
+    publish_private_file "$temporary" "$key_file" "$force"
     # The response also holds a client secret and a webhook secret. This App uses neither, so they are not stored.
     response=""
 
@@ -122,7 +143,7 @@ cmd_installation() {
     # shellcheck source=bin/pr-review-quorum
     QUORUM_CONFIG_FILE="" source "$repo_dir/bin/pr-review-quorum"
     QUORUM_APP_ID="$app_id" QUORUM_PRIVATE_KEY_FILE="$key" jwt=$(make_app_jwt)
-    installations=$(printf 'Authorization: Bearer %s\n' "$jwt" | "$app_curl" -fsS \
+    installations=$(printf 'Authorization: Bearer %s\n' "$jwt" | "$app_curl" -fsS --connect-timeout 15 --max-time 60 \
         -H 'Accept: application/vnd.github+json' \
         -H 'X-GitHub-Api-Version: 2022-11-28' \
         -H @- \
@@ -134,7 +155,7 @@ cmd_installation() {
 
 cmd_config() {
     local org="" app_id="" installation_id="" key="" owner_id="$default_owner_id"
-    local bot_ids="$default_bot_ids" repository_owner_ids="" policy_file="" out
+    local bot_ids="$default_bot_ids" repository_owner_ids="" policy_file="" out force=0 temporary
     while (($# > 0)); do
         case "$1" in
             --org) org="$2"; shift 2 ;;
@@ -144,6 +165,7 @@ cmd_config() {
             --owner-id) owner_id="$2"; shift 2 ;;
             --bot-ids) bot_ids="$2"; shift 2 ;;
             --repository-owner-ids) repository_owner_ids="$2"; shift 2 ;;
+            --force) force=1; shift ;;
             --policy) policy_file="$2"; shift 2 ;;
             *) usage; exit 2 ;;
         esac
@@ -165,7 +187,10 @@ cmd_config() {
     install -d -m 700 "$config_dir"
     umask 077
     out="$config_dir/$org.env"
-    cat >"$out.next" <<EOF
+    check_overwrite "$out" "$force"
+    temporary=$(mktemp -- "$out.XXXXXX")
+    trap 'rm -f -- "$temporary"' EXIT
+    cat >"$temporary" <<EOF
 # bot-review-quorum App on $org. Written by scripts/create-app.sh.
 QUORUM_APP_ID=$app_id
 QUORUM_INSTALLATION_ID=$installation_id
@@ -176,8 +201,7 @@ QUORUM_PRIVATE_KEY_FILE="$key"
 QUORUM_REPO_POLICY_FILE="$policy_file"
 QUORUM_AUTO_MERGE=0
 EOF
-    chmod 600 "$out.next"
-    mv -f -- "$out.next" "$out"
+    publish_private_file "$temporary" "$out" "$force"
     printf 'Wrote %s\n' "$out"
 }
 

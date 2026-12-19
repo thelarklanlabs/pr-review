@@ -22,6 +22,7 @@ large_review_count=$(
         jq -cn --argjson count "$count" --arg body "$(printf 'x%.0s' {1..3000})" \
             '[range($count) | {id: ., body: $body}]'
     }
+    etag_cache_dir="$test_dir/unit-etag"
     installation_token=test-token
     collect_pages '/repos/owner/repo/pulls/1/reviews' '.' | jq 'length'
 )
@@ -144,6 +145,47 @@ missing_head_evaluation=$(evaluate_quorum "$pull_file" "$reviews_file" main "$bo
 [[ "$(jq -r '[.observed[].exact_head] | any' <<<"$missing_head_evaluation")" == false ]] || \
     fail 'empty review commit ID was marked as an exact-head approval'
 
+(
+    head_sha=abcdef0123456789abcdef0123456789abcdef01
+    write_pull "$owner"
+    codex=$(review "$bot_codex" larkbot-codex APPROVED "$head_sha" 1)
+    claude=$(review "$bot_claude" larkbot-claude APPROVED "$head_sha" 2)
+    gemini=$(review "$bot_gemini" larkbot-gemini APPROVED "$head_sha" 3)
+    human=$(review "$owner" thelarklan APPROVED "$head_sha" 4)
+    late_change=$(review "$bot_gemini" larkbot-gemini CHANGES_REQUESTED "$head_sha" 5)
+    comments="$test_dir/comments.json"
+    waiver() {
+        jq -cn --argjson commenter "$1" --arg body "$2" \
+            '[{user:{id:$commenter},body:$body}]' >"$comments"
+    }
+    assert_waiver() {
+        local expected="$1" message="$2" evaluation
+        evaluation=$(evaluate_quorum "$pull_file" "$reviews_file" main "$bots" "$owner" "$comments")
+        [[ "$(jq -r '.conclusion' <<<"$evaluation")" == "$expected" ]] || fail "$message"
+        if [[ "$expected" == success ]]; then
+            jq -e '.waived == true and .waiver_bot == "larkbot-gemini" and .waiver_reason == "service outage"' \
+                >/dev/null <<<"$evaluation" || fail 'waiver details were missing'
+        fi
+    }
+    waiver "$owner" $'Outage report\n/quorum waive larkbot-gemini ABCDEF0 service outage  '
+    write_reviews "[$codex,$claude]"
+    assert_waiver success 'owner PR could not waive a bot that never reviewed'
+    write_reviews "[$codex,$claude,$late_change]"
+    assert_waiver failure 'late change request was waived'
+    write_pull "$bot_codex"
+    write_reviews "[$claude,$human]"
+    assert_waiver success 'bot PR could not waive a non-author bot'
+    write_reviews "[$claude,$gemini]"
+    assert_waiver failure 'bot PR passed without owner approval'
+    write_reviews "[$claude,$human]"
+    waiver "$bot_codex" '/quorum waive larkbot-gemini abcdef0 service outage'
+    assert_waiver failure 'non-owner waiver counted'
+    waiver "$owner" '/quorum waive larkbot-gemini 1234567 service outage'
+    assert_waiver failure 'waiver counted for a different head'
+    waiver "$owner" '/quorum waive larkbot-gemini abcdef0     '
+    assert_waiver failure 'waiver with a blank reason counted'
+)
+
 repo_policy='{"thelarklan/example":{"auto_merge":true}}'
 [[ "$(repository_auto_merge_enabled thelarklan/example "$repo_policy")" == true ]] || \
     fail 'repository auto-merge policy was not read'
@@ -158,6 +200,9 @@ set -euo pipefail
 method=''
 previous=''
 data=''
+header_file=''
+write_status=0
+conditional=''
 authorization=\$(cat)
 [[ "\$authorization" == "Authorization: Bearer "* ]] || {
     printf 'fake curl did not receive authorization on stdin\n' >&2
@@ -170,25 +215,72 @@ for argument in "\$@"; do
     fi
     if [[ "\$previous" == -X ]]; then
         method="\$argument"
+    elif [[ "\$previous" == -D ]]; then
+        header_file="\$argument"
+    elif [[ "\$previous" == -w ]]; then
+        write_status=1
+    elif [[ "\$previous" == -H && "\$argument" == 'If-None-Match: '* ]]; then
+        conditional="\${argument#If-None-Match: }"
     elif [[ "\$previous" == --data-binary ]]; then
         data="\$argument"
     fi
     previous="\$argument"
 done
 url="\${!#}"
+if [[ -n "\${FAKE_REQUEST_LOG:-}" ]]; then
+    printf '%s\n' "\$url" >>"\$FAKE_REQUEST_LOG"
+fi
+if [[ "\${FAKE_ETAG:-0}" != 0 && "\$write_status" == 1 ]]; then
+    if [[ "\$conditional" == '"test-etag"' ]]; then
+        printf '%s\n' "\$url" >>"\$FAKE_ETAG_LOG"
+        printf '\n%s' "\${FAKE_ETAG_STATUS:-304}"
+        exit
+    fi
+    printf 'eTaG: "test-etag"\r\n' >"\$header_file"
+    trap 'printf "\n200"' EXIT
+fi
 case "\$method \$url" in
     *'/app/installations/157289427/access_tokens')
         printf '%s\n' '{"token":"installation-token"}'
         ;;
     *'/installation/repositories?per_page=100&page=1')
-        printf '{"repositories":[{"full_name":"thelarklan/example","owner":{"id":%s},"default_branch":"main"}]}\n' "\${FAKE_REPO_OWNER_ID:-166922787}"
+        printf '{"repositories":[{"full_name":"thelarklan/example","owner":{"id":%s},"default_branch":"main","private":true,"archived":%s}]}\n' "\${FAKE_REPO_OWNER_ID:-166922787}" "\${FAKE_ARCHIVED:-false}"
         ;;
     *'/repos/thelarklan/example/pulls?state=open&per_page=100&page=1')
-        printf '%s\n' '[{"number":7}]'
+        if [[ "\${FAKE_NO_OPEN_PULLS:-0}" == 1 ]]; then
+            printf '%s\n' '[]'
+        elif [[ -n "\${FAKE_OPEN_PULLS:-}" ]]; then
+            printf '%s\n' "\$FAKE_OPEN_PULLS"
+        else
+            printf '%s\n' '[{"number":7}]'
+        fi
         ;;
-    *'/repos/thelarklan/example/pulls/7/reviews?per_page=100&page=1')
+    *'/repos/thelarklan/example/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1')
+        if [[ "\${FAKE_CLOSED_ERROR:-0}" == 1 ]]; then
+            exit 22
+        fi
+        printf '%s\n' "\${FAKE_CLOSED_PULLS:-[]}"
+        ;;
+    *'/repos/thelarklan/example/issues/'*'/comments?per_page=100&page=1')
+        if [[ "\$url" == */issues/14/* ]]; then
+            printf '%s\n' "\$FAKE_LATE_COMMENTS"
+        else
+            printf '%s\n' "\${FAKE_COMMENTS:-[]}"
+        fi
+        ;;
+    *'/repos/thelarklan/example/pulls/'*'/reviews?per_page=100&page=1')
+        if [[ -n "\${FAKE_REVIEW_FIXTURES:-}" ]]; then
+            number="\${url%/reviews*}"
+            cat "\$FAKE_REVIEW_FIXTURES/\${number##*/}.json"
+            exit
+        fi
         if [[ "\${FAKE_REVIEWS_ERROR:-0}" == 1 ]]; then
             exit 22
+        fi
+        if [[ -n "\${FAKE_LATE_REVIEW:-}" ]] &&
+            [[ "\$(grep -c '/pulls/7/reviews?' "\$FAKE_REQUEST_LOG")" == 2 ]]; then
+            printf '%s\n' "\$FAKE_LATE_REVIEW"
+            exit
         fi
         review_head=exact-head
         if [[ "\${FAKE_HEAD_CHANGE:-0}" == 1 ]]; then
@@ -208,18 +300,18 @@ case "\$method \$url" in
             printf '[{"id":1,"user":{"id":104110997,"login":"larkbot-claude"},"state":"APPROVED","commit_id":"%s","submitted_at":"2026-08-28T10:00:01Z"}]\n' "\$review_head"
         fi
         ;;
-    *'/repos/thelarklan/example/pulls/7')
+    *'/repos/thelarklan/example/pulls/7' | *'/repos/thelarklan/example/pulls/8')
+        if [[ -n "\${FAKE_PULL_FIXTURE:-}" ]]; then
+            cat "\$FAKE_PULL_FIXTURE"
+            exit
+        fi
         pull_head=exact-head
         if [[ "\${FAKE_HEAD_CHANGE:-0}" == 1 ]]; then
             pull_calls=0
             [[ ! -f "\$FAKE_PULL_COUNTER" ]] || read -r pull_calls <"\$FAKE_PULL_COUNTER"
             pull_calls=\$((pull_calls + 1))
             printf '%s\n' "\$pull_calls" >"\$FAKE_PULL_COUNTER"
-            if ((pull_calls == 1)); then
-                pull_head=head-A
-            else
-                pull_head=head-B
-            fi
+            pull_head=head-B
         fi
         author_id=270192887
         if [[ "\${FAKE_AUTHOR:-bot}" == owner ]]; then
@@ -280,10 +372,13 @@ QUORUM_OWNER_ID=166922787
 QUORUM_BOT_IDS=270192887,104110997,320627233
 QUORUM_PRIVATE_KEY_FILE=$private_key
 QUORUM_CURL_BIN=$fake_bin/curl
-QUORUM_AUTO_MERGE=1
+QUORUM_AUTO_MERGE=\${QUORUM_TEST_AUTO_MERGE:-1}
+QUORUM_STATE_DIR=\${QUORUM_STATE_DIR:-$test_dir/state}
+QUORUM_ETAG_CACHE_DIR=$test_dir/etag
 QUORUM_REPO_POLICY_FILE=$repo_policy_file
 EOF
 chmod 600 "$config_file"
+export QUORUM_AUDIT_INTERVAL_SECONDS=0
 
 graphql_log="$test_dir/graphql.log"
 integration_output=$(GRAPHQL_LOG="$graphql_log" QUORUM_CONFIG_FILE="$config_file" \
@@ -469,5 +564,131 @@ example_policy_json=$(jq -ce '.' "$project_dir/repo-policy.example.json") || \
     fail 'example-repo auto_merge policy was not false'
 [[ "$(repository_auto_merge_enabled thelarklan/unlisted "$example_policy_json")" == false ]] || \
     fail 'unlisted repository policy did not default to false'
+
+# The polling entry point uses fake GitHub endpoints and isolated state.
+run_poll() {
+    env GRAPHQL_LOG="$graphql_log" QUORUM_CONFIG_FILE="$config_file" "$@" "$project_dir/bin/pr-review-quorum"
+}
+
+test_archived() {
+    local output
+    output=$(run_poll FAKE_ARCHIVED=true)
+    [[ -z "$output" ]] || fail 'archived repository was evaluated'
+}
+
+test_collision() {
+    local output
+    output=$(run_poll 'FAKE_OPEN_PULLS=[{"number":7,"head":{"sha":"exact-head"}},{"number":8,"head":{"sha":"exact-head"}}]')
+    jq -es 'length == 2 and all(.[]; .conclusion == "failure")' <<<"$output" >/dev/null ||
+        fail 'pull requests sharing a head passed'
+}
+
+test_prearm() {
+    local request_log="$test_dir/requests" before output
+    : >"$request_log"
+    before=$(wc -l <"$graphql_log")
+    output=$(run_poll FAKE_REQUEST_LOG="$request_log" FAKE_AUTO_MERGE_STATE=disabled \
+        "FAKE_LATE_REVIEW=[$claude_review,$gemini_review,$owner_review,$gemini_change]")
+    [[ "$(grep -c '/pulls/7$' "$request_log")" == 2 ]] || fail 'expected two pull reads including pre-arm'
+    [[ "$(grep -c '/pulls/7/reviews?' "$request_log")" == 2 ]] || fail 'expected two review reads including pre-arm'
+    [[ "$(wc -l <"$graphql_log")" == "$before" ]] || fail 'late change request failed to stop arming'
+    jq -es 'last | .conclusion == "failure"' <<<"$output" >/dev/null || fail 'late change request left success published'
+}
+
+test_policy_disarm() {
+    local request_log="$test_dir/requests" output
+    : >"$request_log"
+    printf '%s\n' '{"thelarklan/example":{"auto_merge":false}}' >"$repo_policy_file"
+    output=$(run_poll FAKE_REQUEST_LOG="$request_log" FAKE_AUTO_MERGE_STATE=enabled)
+    [[ "$(jq -r '.auto_merge_action' <<<"$output")" == disarmed ]] || fail 'policy flip did not disarm'
+    [[ "$(grep -c '/pulls/7/reviews?' "$request_log")" == 1 ]] || fail 'published after redundant review reads'
+}
+
+test_etag() {
+    local etag_log="$test_dir/conditional" output
+    : >"$etag_log"
+    run_poll FAKE_ETAG=1 FAKE_ETAG_LOG="$etag_log" FAKE_AUTO_MERGE_STATE=enabled >/dev/null
+    output=$(run_poll FAKE_ETAG=1 FAKE_ETAG_LOG="$etag_log" FAKE_AUTO_MERGE_STATE=enabled)
+    [[ "$(jq -r '.conclusion' <<<"$output")" == success ]] || fail '304 did not reuse cached data'
+    grep -Fq 'pulls?state=open' "$etag_log" || fail 'open pulls did not use a conditional GET'
+    grep -Fq 'pulls/7/reviews?' "$etag_log" || fail 'reviews did not use a conditional GET'
+    [[ "$(stat -c %a "$test_dir/etag")" == 700 ]] || fail 'cache directory mode is not 700'
+    [[ -z "$(find "$test_dir/etag" -type f ! -perm 600 -print)" ]] || fail 'cache files are not private'
+    if run_poll FAKE_ETAG=1 FAKE_ETAG_STATUS=403 FAKE_ETAG_LOG="$etag_log" >/dev/null 2>&1; then
+        fail 'conditional GET accepted a 403'
+    fi
+}
+
+test_audit() (
+    local closed timestamp='2026-08-28T10:01:00Z' cursor='2026-08-28T09:00:00Z'
+    local audit_dir="$test_dir/audit" fixtures="$test_dir/audit-reviews" comments late
+    mkdir -p "$audit_dir" "$fixtures"
+    jq -cn --arg cursor "$cursor" '{last_audit_epoch:1,repositories:{"thelarklan/example":{cursor:$cursor}}}' \
+        >"$audit_dir/audit-cursor.json"
+    chmod 600 "$audit_dir/audit-cursor.json"
+    head_sha=abcdef0123456789abcdef0123456789abcdef01
+    write_pull "$owner" false main closed
+    closed=$(jq -c --arg timestamp "$timestamp" '
+        . + {merged_at:$timestamp,updated_at:$timestamp}
+        | [. + {number:11}, . + {number:12}, . + {number:13}, . + {number:14}, . + {number:15}]
+    ' "$pull_file")
+    local codex claude gemini change after_merge
+    codex=$(review "$bot_codex" larkbot-codex APPROVED "$head_sha" 1)
+    claude=$(review "$bot_claude" larkbot-claude APPROVED "$head_sha" 2)
+    gemini=$(review "$bot_gemini" larkbot-gemini APPROVED "$head_sha" 3)
+    change=$(review "$bot_gemini" larkbot-gemini CHANGES_REQUESTED "$head_sha" 4)
+    after_merge=$(jq '.submitted_at = "2026-08-28T10:02:00Z"' <<<"$gemini")
+    printf '[%s,%s,%s,%s]\n' "$codex" "$claude" "$change" "$after_merge" >"$fixtures/11.json"
+    printf '[%s,%s,%s]\n' "$codex" "$claude" "$gemini" >"$fixtures/12.json"
+    printf '[%s,%s]\n' "$codex" "$claude" >"$fixtures/13.json"
+    cp "$fixtures/13.json" "$fixtures/14.json"
+    printf '[%s]\n' "$codex" >"$fixtures/15.json"
+    comments=$(jq -cn --argjson owner "$owner"         '[{user:{id:$owner},created_at:"2026-08-28T10:00:00Z",body:"/quorum waive larkbot-gemini abcdef0 outage"}]')
+    late=$(jq '.[0].updated_at = "2026-08-28T10:02:00Z"' <<<"$comments")
+    export FAKE_NO_OPEN_PULLS=1 QUORUM_AUDIT_INTERVAL_SECONDS=1
+    export FAKE_REVIEW_FIXTURES="$fixtures" FAKE_CLOSED_PULLS="$closed"
+    export FAKE_COMMENTS="$comments" FAKE_LATE_COMMENTS="$late"
+    if run_poll QUORUM_STATE_DIR="$audit_dir" FAKE_CLOSED_ERROR=1 >/dev/null 2>&1; then
+        fail 'audit did not report a failed closed PR fetch'
+    fi
+    jq -e --arg cursor "$cursor" '.repositories["thelarklan/example"].cursor == $cursor' \
+        "$audit_dir/audit-cursor.json" >/dev/null || fail 'failed audit advanced cursor'
+    run_poll QUORUM_STATE_DIR="$audit_dir" >/dev/null
+    jq -es 'map(.pr) == [11,14,15] and all(.[]; .event == "non_quorum_merge" and .private == true)' \
+        "$audit_dir/quorum-events.jsonl" >/dev/null || fail 'audit classified merges incorrectly'
+    [[ "$(stat -c %a "$audit_dir/quorum-events.jsonl" "$audit_dir/audit-cursor.json")" == $'600\n600' ]] ||
+        fail 'audit files are not private'
+    jq -e --arg timestamp "$timestamp" '.last_audit_epoch > 1 and .repositories["thelarklan/example"].cursor >= $timestamp' \
+        "$audit_dir/audit-cursor.json" >/dev/null || fail 'successful audit did not save cursor'
+    run_poll QUORUM_STATE_DIR="$audit_dir" >/dev/null
+    [[ "$(wc -l <"$audit_dir/quorum-events.jsonl")" == 3 ]] || fail 'audit duplicated a merge event'
+)
+
+test_waiver_event() (
+    local fixtures="$test_dir/waiver-reviews" output comments
+    mkdir -p "$fixtures"
+    local waiver_state="$test_dir/waiver-state"
+    head_sha=abcdef0123456789abcdef0123456789abcdef01
+    write_pull "$owner"
+    printf '[%s,%s]\n' "$(review "$bot_codex" larkbot-codex APPROVED "$head_sha" 1)" \
+        "$(review "$bot_claude" larkbot-claude APPROVED "$head_sha" 2)" >"$fixtures/7.json"
+    comments=$(jq -cn --argjson owner "$owner"         '[{user:{id:$owner},body:"/quorum waive larkbot-gemini ABCDEF0 service outage"}]')
+    output=$(run_poll QUORUM_STATE_DIR="$waiver_state" FAKE_PULL_FIXTURE="$pull_file" FAKE_REVIEW_FIXTURES="$fixtures" \
+        FAKE_COMMENTS="$comments" QUORUM_TEST_AUTO_MERGE=0)
+    [[ "$(jq -r '.conclusion' <<<"$output")" == success ]] || fail 'waiver did not pass in poll'
+    jq -es 'length == 1 and (.[0] | .event == "waived" and .bot == "larkbot-gemini" and .reason == "service outage")' \
+        "$waiver_state/quorum-events.jsonl" >/dev/null || fail 'waiver was not logged'
+)
+
+case "${1:-all}" in
+    archived) test_archived ;;
+    collision) test_collision ;;
+    prearm) test_prearm ;;
+    policy) test_policy_disarm ;;
+    etag) test_etag ;;
+    audit) test_audit ;;
+    waiver) test_waiver_event ;;
+    all) test_etag; test_archived; test_collision; test_prearm; test_policy_disarm; test_audit; test_waiver_event ;;
+esac
 
 printf 'pull request quorum tests passed\n'
