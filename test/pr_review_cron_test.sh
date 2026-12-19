@@ -171,7 +171,9 @@ elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+/comments\?per_page=100$ ]]; the
 elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+$ ]]; then
     printf '%s\n' '{"body":"- Fix token handling at app.txt:42-45\n- Duplicate app.txt:42\n\n### Non-blocking notes\n- Update tests at tests/check.sh:9"}'
 elif [[ "$1" == "api" && "$*" == */reviews* ]]; then
-    if [[ -n "${BEFORE_REVIEWS_TSV:-}" && ! -e "${REVIEW_SUBMITTED:-/nonexistent}" ]]; then
+    if [[ -n "${AFTER_REVIEWS_TSV:-}" && -e "${RELIABILITY_DIR:-/nonexistent}/provider-calls" ]]; then
+        printf '%s\n' "$AFTER_REVIEWS_TSV"
+    elif [[ -n "${BEFORE_REVIEWS_TSV:-}" && ! -e "${REVIEW_SUBMITTED:-/nonexistent}" ]]; then
         printf '%s\n' "$BEFORE_REVIEWS_TSV"
     elif [[ -e "${REVIEW_SUBMITTED:-/nonexistent}" ]]; then
         if [[ -n "${BEFORE_REVIEWS_TSV:-}" ]]; then
@@ -2362,11 +2364,14 @@ max_cr_rounds_escalation() {
 
 owner_waiver_handling() {
     local bad_status=0 prefix other_prefix
-    HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_WAIVER_OWNER='thelarklan;bad' \
-        "$project_dir/bin/pr-review-cron" 2>"$test_dir/bad-waiver-owner.err" || bad_status=$?
-    [[ "$bad_status" -eq 2 ]] || fail "invalid PR_REVIEW_WAIVER_OWNER exited $bad_status instead of 2"
-    grep -Fq 'PR_REVIEW_WAIVER_OWNER' "$test_dir/bad-waiver-owner.err" ||
-        fail "invalid PR_REVIEW_WAIVER_OWNER did not explain error"
+    for bad_owner in 'thelarklan;bad' ''; do
+        bad_status=0
+        HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_WAIVER_OWNER="$bad_owner" \
+            "$project_dir/bin/pr-review-cron" 2>"$test_dir/bad-waiver-owner.err" || bad_status=$?
+        [[ "$bad_status" -eq 2 ]] || fail "invalid PR_REVIEW_WAIVER_OWNER='$bad_owner' exited $bad_status instead of 2"
+        grep -Fq 'PR_REVIEW_WAIVER_OWNER' "$test_dir/bad-waiver-owner.err" ||
+            fail "invalid PR_REVIEW_WAIVER_OWNER='$bad_owner' did not explain error"
+    done
 
     prefix="${another_head:0:7}"
     other_prefix="${first_head:0:7}"
@@ -2454,6 +2459,24 @@ owner_waiver_handling() {
         fail "active CR waiver guard run failed"
     [[ "$(<"$reliability_dir/provider-calls")" == primary ]] ||
         fail "waiver skipped provider despite active CHANGES_REQUESTED"
+
+    # Post-run in-flight CR shadowed by a later COMMENTED review must NOT be cleared as waived.
+    setup_reliability_poll waiver-inflight-cr-commented
+    comments_file="$reliability_dir/waiver-comments.json"
+    printf '[]\n' >"$comments_file"
+    local after_cr_then_comment
+    after_cr_then_comment=$(printf '%s\n' \
+        "$(printf '201\t%s\t2026-08-26T10:01:00Z\tCHANGES_REQUESTED' "$another_head")" \
+        "$(printf '202\t%s\t2026-08-26T10:02:00Z\tCOMMENTED' "$another_head")")
+    if run_reliability_poll owner/another#8 error \
+        PR_WATCH_RECORD_STATE=1 \
+        WAIVER_COMMENTS_FILE="$comments_file" \
+        FAKE_PROVIDER_WRITE_WAIVER_JSON="$valid_waiver_json" \
+        AFTER_REVIEWS_TSV="$after_cr_then_comment"; then
+        fail "in-flight CR shadowed by COMMENTED was wrongly cleared as waived"
+    fi
+    [[ -s "$reliability_state/provider-failures" ]] ||
+        fail "in-flight CR shadowed by COMMENTED did not record failure state"
 
     # Transient comment API failure fails open and still launches provider.
     setup_reliability_poll waiver-api-fail

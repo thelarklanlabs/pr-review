@@ -158,8 +158,16 @@ if [[ ! "$owner" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
     printf 'pr-review-cron: PR_REVIEW_OWNER must be a GitHub account name or a comma-separated list of names\n' >&2
     exit 2
 fi
-waiver_owner="${PR_REVIEW_WAIVER_OWNER:-${PR_WATCH_WAIVER_OWNER:-}}"
-if [[ -n "$waiver_owner" && ! "$waiver_owner" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
+waiver_owner=""
+waiver_owner_set=0
+if [[ -n "${PR_REVIEW_WAIVER_OWNER+x}" ]]; then
+    waiver_owner="$PR_REVIEW_WAIVER_OWNER"
+    waiver_owner_set=1
+elif [[ -n "${PR_WATCH_WAIVER_OWNER+x}" ]]; then
+    waiver_owner="$PR_WATCH_WAIVER_OWNER"
+    waiver_owner_set=1
+fi
+if (( waiver_owner_set == 1 )) && [[ ! "$waiver_owner" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
     printf 'pr-review-cron: PR_REVIEW_WAIVER_OWNER must be a GitHub login or a comma-separated list of logins\n' >&2
     exit 2
 fi
@@ -483,9 +491,10 @@ inspect_reviewer_state() {
 
     # Line 7 counts all distinct head commits with CHANGES_REQUESTED.
     # Line 8 counts consecutive distinct head commits with CHANGES_REQUESTED since the last APPROVED or DISMISSED review.
-    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    # Line 9 is the latest decisive review state (APPROVED, CHANGES_REQUESTED, or DISMISSED), unaffected by later COMMENTED reviews.
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
         "$active_id" "$active_commit" "$prior_id" "$prior_commit" "$prior_state" "$active_state" \
-        "${#change_request_commits[@]}" "${#consecutive_cr_commits[@]}"
+        "${#change_request_commits[@]}" "${#consecutive_cr_commits[@]}" "$decisive_state"
 }
 
 read_pr_metadata() {
@@ -1017,6 +1026,7 @@ query_after_review() {
     after_review_id="${after_review[0]:-}"
     after_review_commit="${after_review[1]:-}"
     after_review_state="${after_review[5]:-}"
+    after_decisive_state="${after_review[8]:-}"
 }
 
 is_review_confirmed() {
@@ -1373,7 +1383,8 @@ while IFS= read -r item; do
     waived_in_flight=0
     fallback_kind=""
     if ! is_review_confirmed; then
-        if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" && "$after_review_state" != "CHANGES_REQUESTED" ]] &&
+        if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" &&
+            "$after_review_state" != "CHANGES_REQUESTED" && "$after_decisive_state" != "CHANGES_REQUESTED" ]] &&
             has_active_owner_waiver "$repo" "$number" "$current_head"; then
             waived_in_flight=1
         else

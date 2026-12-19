@@ -623,9 +623,11 @@ GH_PR1_HEAD="$waiver_head" GH_WAIVER_COMMENTS_JSON="$other_bot_waiver_json" \
 [[ "$watch_status" -eq 0 && "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] ||
     fail "waiver targeting larkbot-gemini wrongly skipped larkbot-codex"
 
-# (f) Invalid PR_WATCH_WAIVER_OWNER exits 2.
+# (f) Invalid or explicitly empty PR_WATCH_WAIVER_OWNER exits 2.
 run_watch new-head "$test_dir/bad-waiver-owner.state" 'PR_WATCH_WAIVER_OWNER=thelarklan;bad'
 [[ "$watch_status" -eq 2 ]] || fail "invalid PR_WATCH_WAIVER_OWNER was accepted"
+run_watch new-head "$test_dir/empty-waiver-owner.state" 'PR_WATCH_WAIVER_OWNER='
+[[ "$watch_status" -eq 2 ]] || fail "explicitly empty PR_WATCH_WAIVER_OWNER was accepted"
 
 # Waiver comment API failure isolates per-PR.
 GH_FAIL_STAGE=waivers run_watch mixed-waiver-failure "$test_dir/mixed-waiver.state"

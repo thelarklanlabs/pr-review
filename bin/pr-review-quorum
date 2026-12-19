@@ -262,7 +262,9 @@ evaluate_quorum() {
                 (.created_at != null and .created_at <= $cutoff and
                  (.updated_at // .created_at) <= $cutoff)))
             | (.body // "" | split("\n")[])
-            | capture("^/quorum[[:space:]]+waive[[:space:]]+(?<bot>larkbot-codex|larkbot-claude|larkbot-gemini)[[:space:]]+(?<sha>[0-9a-fA-F]{7,40})[[:space:]]+(?<reason>.+)$")
+            | sub("\r$"; "")
+            | capture("^[ \t]*/quorum[ \t]+waive[ \t]+(?<bot>larkbot-codex|larkbot-claude|larkbot-gemini)[ \t]+(?<sha>[0-9a-fA-F]{7,40})[ \t]+(?<reason>.+)$"; "i")
+            | .bot |= ascii_downcase
             | .reason |= gsub("^[[:space:]]+|[[:space:]]+$"; "")
             | (.sha | ascii_downcase) as $prefix
             | select(.reason != "" and .bot == ($logins[$missing_bot] | ascii_downcase)

@@ -693,7 +693,7 @@ test_waiver_event() (
     write_pull "$owner"
     printf '[%s,%s]\n' "$(review "$bot_codex" larkbot-codex APPROVED "$head_sha" 1)" \
         "$(review "$bot_claude" larkbot-claude APPROVED "$head_sha" 2)" >"$fixtures/7.json"
-    comments=$(jq -cn --argjson owner "$owner"         '[{user:{id:$owner},body:"/quorum waive larkbot-gemini ABCDEF0 service outage"}]')
+    comments=$(jq -cn --argjson owner "$owner" '[{user:{id:$owner},body:"Note:\r\n  /Quorum WAIVE Larkbot-Gemini ABCDEF0 service outage  \r\n"}]')
     output=$(run_poll QUORUM_STATE_DIR="$waiver_state" FAKE_PULL_FIXTURE="$pull_file" FAKE_REVIEW_FIXTURES="$fixtures" \
         FAKE_COMMENTS="$comments" QUORUM_TEST_AUTO_MERGE=0)
     [[ "$(jq -r '.conclusion' <<<"$output")" == success ]] || fail 'waiver did not pass in poll'

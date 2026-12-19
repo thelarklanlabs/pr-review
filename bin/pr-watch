@@ -178,7 +178,11 @@ main() {
 
     # PR_WATCH_OWNER is one account or a comma-separated list, for example "thelarklan,thelarklanlabs".
     local owners="${PR_WATCH_OWNER:-thelarklan}"
-    local waiver_owners="${PR_WATCH_WAIVER_OWNER:-}"
+    local waiver_owners="" waiver_owner_set=0
+    if [[ -n "${PR_WATCH_WAIVER_OWNER+x}" ]]; then
+        waiver_owner_set=1
+        waiver_owners="$PR_WATCH_WAIVER_OWNER"
+    fi
     local configured_reviewer="${PR_WATCH_REVIEWER:-}"
     # PR_WATCH_COHORT enables tiered re-reviews when set to the automated bot logins.
     local cohort="${PR_WATCH_COHORT:-}"
@@ -192,7 +196,7 @@ main() {
         _pr_watch_error "PR_WATCH_OWNER must be a GitHub account name or a comma-separated list of names"
         return 2
     fi
-    if [[ -n "$waiver_owners" && ! "$waiver_owners" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
+    if (( waiver_owner_set == 1 )) && [[ ! "$waiver_owners" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
         _pr_watch_error "PR_WATCH_WAIVER_OWNER must be a GitHub login or a comma-separated list of logins"
         return 2
     fi
