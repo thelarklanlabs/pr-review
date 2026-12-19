@@ -162,6 +162,11 @@ elif [[ "$1" == "api" && "$2" =~ ^/repos/([^/]+/[^/]+)/pulls/([0-9]+)$ ]]; then
     [[ -n "$row" ]] || exit 1
     IFS=$'\t' read -r _key head base_ref base_sha pr_state <<<"$row"
     printf '%s\n%s\n%s\nhttps://github.com/%s/pull/%s\n' "$head" "$base_ref" "$base_sha" "$repo" "$number"
+elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+/comments\?per_page=100$ ]]; then
+    [[ "${TELEMETRY_FETCH_FAIL:-0}" == 0 ]] || exit 8
+    printf '%s\n' '[{"path":"app.txt","original_line":50,"body":"Nit: update the README"}]'
+elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+$ ]]; then
+    printf '%s\n' '{"body":"- Fix token handling at app.txt:42-45\n- Duplicate app.txt:42\n\n### Non-blocking notes\n- Update tests at tests/check.sh:9"}'
 elif [[ "$1" == "api" && "$*" == */reviews* ]]; then
     if [[ -n "${BEFORE_REVIEWS_TSV:-}" && ! -e "${REVIEW_SUBMITTED:-/nonexistent}" ]]; then
         printf '%s\n' "$BEFORE_REVIEWS_TSV"
@@ -173,7 +178,7 @@ elif [[ "$1" == "api" && "$*" == */reviews* ]]; then
         if [[ -s "${REVIEW_SUBMITTED:-}" ]]; then
             confirm_sha=$(<"$REVIEW_SUBMITTED")
         fi
-        printf '102\t%s\t2026-08-26T12:00:00Z\tAPPROVED\n' "$confirm_sha"
+        printf '102\t%s\t2026-08-26T12:00:00Z\t%s\n' "$confirm_sha" "${CONFIRM_VERDICT:-APPROVED}"
     fi
 elif [[ "$1" == "api" && "$*" == */timeline* ]]; then
     if [[ -n "${TIMELINE_DISMISSED_TSV:-}" ]]; then
@@ -328,6 +333,65 @@ exec /usr/bin/timeout "$@"
 EOF
 chmod +x "$network_bin/timeout"
 
+# Exercise routing through cron and its provider CLI arguments.
+check_routing() {
+    local provider="$1" mode="$2" previous="$3" model="$4" effort="$5"
+    local routing_home="$test_dir/routing-$provider-$mode"
+    local baseline="$routing_home/.local/share/pr-review/work/prs/owner__repository__pr-7/review-baseline"
+    local before=""
+    if [[ -n "$previous" ]]; then
+        mkdir -p "$(dirname "$baseline")"
+        printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+        before=$(printf '101\t%s\t2026-08-26T10:00:00Z\tAPPROVED' "$previous")
+    fi
+    HOME="$routing_home" PATH="$fake_bin:$toolchain_bin:/usr/bin:/bin" \
+        PR_REVIEW_PATH="$fake_bin:$toolchain_bin:/usr/bin:/bin" PR_REVIEW_PROVIDER="$provider" \
+        PR_REVIEW_CODEX_BIN="$fake_bin/codex" PR_REVIEW_CLAUDE_BIN="$fake_bin/codex" \
+        PR_REVIEW_GEMINI_BIN="$fake_bin/codex" PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_CLAUDE_MODEL=opus PR_REVIEW_CLAUDE_EFFORT=medium \
+        PR_REVIEW_CLAUDE_DELTA_MODEL=sonnet PR_REVIEW_CLAUDE_DELTA_EFFORT=medium \
+        PR_REVIEW_CODEX_DELTA_MODEL=delta-codex PR_REVIEW_CODEX_DELTA_EFFORT=low \
+        PR_REVIEW_ANTIGRAVITY_DELTA_MODEL=delta-agy PR_REVIEW_ANTIGRAVITY_DELTA_EFFORT='' \
+        PR_REVIEW_ANTIGRAVITY_EFFORT=high PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_WATCH_ITEM=owner/repository#7 PR_META_FILE="$pr_meta_file" BEFORE_REVIEWS_TSV="$before" \
+        ACTIVE_HEAD_SHA="$routing_head" REVIEW_SUBMITTED="$test_dir/routing-marker-$provider-$mode" \
+        PROVIDER_ARGS="$test_dir/routing-args" "$project_dir/bin/pr-review-cron"
+    grep -Fq "Review mode: $mode" "$test_dir/routing-args" || fail "$provider did not enter $mode"
+    assert_arg_pair "$test_dir/routing-args" --model "$model" "$provider used the wrong model in $mode"
+    case "$provider" in
+        codex) assert_arg_pair "$test_dir/routing-args" --config "model_reasoning_effort=\"$effort\"" "wrong delta effort" ;;
+        claude) assert_arg_pair "$test_dir/routing-args" --effort "$effort" "wrong Claude effort" ;;
+        gemini) assert_no_arg "$test_dir/routing-args" --effort "empty delta effort did not clear primary effort" ;;
+    esac
+}
+
+routing_head="$repo_commit_a"
+CONFIRM_VERDICT=CHANGES_REQUESTED check_routing claude first-pass "" opus medium
+telemetry="$test_dir/routing-claude-first-pass/.local/state/pr-review/reviews.jsonl"
+[[ -f "$telemetry" && "$(stat -c %a "$telemetry")" == 600 ]] || fail "private telemetry log missing or unsafe"
+jq -se --arg head "$routing_head" '
+    length == 1 and (.[0] |
+    (keys == ["duration_s","effort","fallback","findings","head","mode","model","pr","provider","repo","round","ts","verdict"]) and
+    (.ts | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T")) and
+    .repo == "owner/repository" and .pr == 7 and .head == $head and
+    .mode == "first-pass" and .round == 1 and .provider == "claude" and
+    .model == "opus" and .effort == "medium" and .verdict == "CHANGES_REQUESTED" and
+    .duration_s >= 0 and (.duration_s | floor) == .duration_s and .fallback == false and
+    (.findings | sort_by(.line)) == [
+        {"severity":"advisory","category":"tests","file":"tests/check.sh","line":9},
+        {"severity":"blocking","category":"security","file":"app.txt","line":42},
+        {"severity":"advisory","category":"consistency","file":"app.txt","line":50}
+    ])
+' "$telemetry" >/dev/null || fail "incorrect telemetry schema or findings"
+TELEMETRY_FETCH_FAIL=1 check_routing claude same-head-followup "$repo_commit_a" sonnet medium
+failed_fetch_state="$test_dir/routing-claude-same-head-followup/.local/state/pr-review"
+jq -se 'length == 1 and .[0].findings == []' "$failed_fetch_state/reviews.jsonl" >/dev/null ||
+    fail "failed telemetry fetch did not record an empty findings list"
+grep -Fq 'confirmed review 102' "$failed_fetch_state/cron.log" || fail "telemetry fetch changed review confirmation"
+
+check_routing gemini same-head-followup "$repo_commit_a" delta-agy ""
+check_routing codex same-head-followup "$repo_commit_a" delta-codex low
+
 # 1. First-pass review on Codex: prepares bare repo cache + detached worktree and inlines pr-code-review skill.
 review_marker="$test_dir/review-submitted"
 provider_args="$test_dir/provider-args"
@@ -425,6 +489,10 @@ sed -i 's/^102/101/' "$(dirname "$expected_worktree")/review-baseline"
 # 2. Delta re-review after push-dismissed APPROVED: cleans dirty worktree, advances to commit_b, passes delta range.
 git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_b"
 sed -i "s|$repo_commit_a|$repo_commit_b|" "$pr_meta_file"
+routing_head="$repo_commit_b"
+check_routing claude delta-re-review "$repo_commit_a" sonnet medium
+check_routing gemini delta-re-review "$repo_commit_a" delta-agy ""
+check_routing codex delta-re-review "$repo_commit_a" delta-codex low
 printf 'stale untracked file\n' >"$expected_worktree/leftover.tmp"
 rm -- "$review_marker"
 
@@ -593,6 +661,8 @@ printf '101\tmain\t%s\n' "$repo_base_sha" >"$(dirname "$expected_worktree")/revi
 # 3. Rebased (force-pushed) PR falls back to rebased-re-review + FIRST-PASS.md.
 git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_c"
 sed -i "s|$repo_commit_b|$repo_commit_c|" "$pr_meta_file"
+routing_head="$repo_commit_c"
+check_routing claude rebased-re-review "$repo_commit_b" opus medium
 rm -- "$review_marker"
 
 HOME="$home_dir" \
@@ -1596,6 +1666,9 @@ for agy_mode in quota auth; do
         fail "agy $agy_mode fallback review was not confirmed"
     grep -Fq 'fallback=api-key' "$home_dir/.local/state/pr-review/cron.log" ||
         fail "agy $agy_mode did not log the fallback review marker"
+    jq -se 'last | .provider == "gemini" and .fallback and
+        .model == "gemini-test-pro" and .effort == ""' \
+        "$home_dir/.local/state/pr-review/reviews.jsonl" >/dev/null || fail "incorrect Gemini fallback telemetry"
     if grep -Fq 'gemini-fallback-test-key' "$home_dir/.local/state/pr-review/cron.log"; then
         fail "agy $agy_mode printed the fallback key in cron.log"
     fi

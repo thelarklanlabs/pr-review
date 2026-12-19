@@ -161,6 +161,7 @@ work_root="${PR_REVIEW_WORK_ROOT:-$HOME/.local/share/pr-review/work}"
 repos_root="$work_root/repos"
 prs_root="$work_root/prs"
 log_file="$state_dir/cron.log"
+reviews_log_file="$state_dir/reviews.jsonl"
 state_file="$state_dir/pr-watch.seen"
 failure_file="$state_dir/provider-failures"
 escalation_file="$state_dir/escalations.state"
@@ -621,10 +622,40 @@ write_gemini_cli_home() {
     ' >"$cli_home/.gemini/settings.json"
 }
 
+select_provider_settings() {
+    local delta_prefix=""
+    case "$provider" in
+        codex)
+            selected_model="${PR_REVIEW_CODEX_MODEL:-gpt-6.1-terra}"
+            selected_effort="${PR_REVIEW_CODEX_EFFORT:-high}"
+            delta_prefix=PR_REVIEW_CODEX
+            ;;
+        claude)
+            selected_model="${PR_REVIEW_CLAUDE_MODEL:-sonnet}"
+            selected_effort="${PR_REVIEW_CLAUDE_EFFORT:-high}"
+            delta_prefix=PR_REVIEW_CLAUDE
+            ;;
+        gemini)
+            selected_model="${PR_REVIEW_GEMINI_MODEL:-}"
+            selected_effort=""
+            if [[ "${PR_REVIEW_GEMINI_DRIVER:-agy}" == agy ]]; then
+                selected_model="${PR_REVIEW_ANTIGRAVITY_MODEL:-gemini-4-hydrogen-medium}"
+                selected_effort="${PR_REVIEW_ANTIGRAVITY_EFFORT:-}"
+                delta_prefix=PR_REVIEW_ANTIGRAVITY
+            fi
+            ;;
+    esac
+    if [[ -n "$delta_prefix" && ( "$review_mode" == delta-re-review || "$review_mode" == same-head-followup ) ]]; then
+        local delta_model="${delta_prefix}_DELTA_MODEL" delta_effort="${delta_prefix}_DELTA_EFFORT"
+        selected_model="${!delta_model:-$selected_model}"
+        selected_effort="${!delta_effort-$selected_effort}"
+    fi
+}
+
 run_provider() {
     local prompt="$1" pr_worktree="$2" effective_timeout="$3" executable driver
+    local model="$4" effort="$5"
     local -a timeout_args=(--signal=TERM "--kill-after=${kill_after_s}s" "$effective_timeout")
-    local codex_model codex_effort claude_model claude_effort agy_model agy_effort
     local -a codex_args claude_args agy_args gemini_args gemini_env
 
     case "$provider" in
@@ -633,15 +664,13 @@ run_provider() {
                 printf 'pr-review-cron: Codex CLI is not installed\n' >&2
                 return 127
             }
-            codex_model="${PR_REVIEW_CODEX_MODEL:-gpt-6.1-terra}"
-            codex_effort="${PR_REVIEW_CODEX_EFFORT:-high}"
             codex_args=(
                 exec --ephemeral --approve-for-me --skip-git-repo-check --json
-                --model "$codex_model"
+                --model "$model"
                 --config 'shell_environment_policy.filters.CODEX_API_KEY="exclude"'
             )
-            if [[ -n "$codex_effort" ]]; then
-                codex_args+=(--config "model_reasoning_effort=\"$codex_effort\"")
+            if [[ -n "$effort" ]]; then
+                codex_args+=(--config "model_reasoning_effort=\"$effort\"")
             fi
             codex_args+=(--add-dir "$pr_worktree" -- "$prompt")
             timeout "${timeout_args[@]}" \
@@ -652,15 +681,13 @@ run_provider() {
                 printf 'pr-review-cron: Claude CLI is not installed\n' >&2
                 return 127
             }
-            claude_model="${PR_REVIEW_CLAUDE_MODEL:-sonnet}"
-            claude_effort="${PR_REVIEW_CLAUDE_EFFORT:-high}"
             claude_args=(
                 --print --permission-mode bypassPermissions
                 --no-session-persistence --output-format text
-                --model "$claude_model"
+                --model "$model"
             )
-            if [[ -n "$claude_effort" ]]; then
-                claude_args+=(--effort "$claude_effort")
+            if [[ -n "$effort" ]]; then
+                claude_args+=(--effort "$effort")
             fi
             claude_args+=(--add-dir "$pr_worktree" -- "$prompt")
             timeout "${timeout_args[@]}" \
@@ -680,8 +707,8 @@ run_provider() {
                         --prompt "$prompt" --approval-mode yolo --output-format text
                         --include-directories "$pr_worktree"
                     )
-                    if [[ -n "${PR_REVIEW_GEMINI_MODEL:-}" ]]; then
-                        gemini_args+=(--model "$PR_REVIEW_GEMINI_MODEL")
+                    if [[ -n "$model" ]]; then
+                        gemini_args+=(--model "$model")
                     fi
                     # Headless runs need a trusted folder, or the CLI drops yolo mode and stops.
                     gemini_env=(GEMINI_CLI_TRUST_WORKSPACE=true)
@@ -698,16 +725,14 @@ run_provider() {
                         printf 'pr-review-cron: Antigravity CLI (agy) is not installed\n' >&2
                         return 127
                     }
-                    agy_model="${PR_REVIEW_ANTIGRAVITY_MODEL:-gemini-4-hydrogen-medium}"
-                    agy_effort="${PR_REVIEW_ANTIGRAVITY_EFFORT:-}"
                     agy_args=(
                         --dangerously-skip-permissions
                         --output-format text
                         --print-timeout "$effective_timeout"
-                        --model "$agy_model"
+                        --model "$model"
                     )
-                    if [[ -n "$agy_effort" ]]; then
-                        agy_args+=(--effort "$agy_effort")
+                    if [[ -n "$effort" ]]; then
+                        agy_args+=(--effort "$effort")
                     fi
                     agy_args+=("--print=$prompt")
                     timeout "${timeout_args[@]}" \
@@ -907,6 +932,21 @@ is_review_confirmed() {
         [[ "$after_review_commit" == "$current_head" && "$after_head" == "$current_head" ]]
 }
 
+log_review_telemetry() {
+    local endpoint="/repos/$repo/pulls/$number/reviews/$after_review_id"
+    local review_json comments_json
+    if ! review_json=$(network_call gh api "$endpoint" 2>/dev/null) ||
+        ! comments_json=$(network_call gh api "$endpoint/comments?per_page=100" --paginate 2>/dev/null | jq -cs 'add // []' 2>/dev/null); then
+        printf 'pr-review-cron: could not fetch findings for confirmed review %s\n' "$after_review_id"
+        review_json='{}'
+        comments_json='[]'
+    fi
+    printf '%s\n%s\n' "$review_json" "$comments_json" |
+        python3 "$script_dir/../scripts/review-telemetry.py" "$reviews_log_file" \
+            "$repo" "$number" "$current_head" "$review_mode" "$((earlier_change_requests + 1))" \
+            "$provider" "$selected_model" "$selected_effort" "$after_review_state" "$duration_s" "$used_fallback"
+}
+
 can_retry_codex_fallback() {
     [[ "$provider" == "codex" && -n "$codex_fallback_api_key" && -z "${CODEX_API_KEY:-}" ]] &&
         (( item_auth_alert == 0 )) &&
@@ -931,7 +971,6 @@ can_retry_gemini_fallback() {
 run_gemini_fallback_provider() {
     PR_REVIEW_GEMINI_DRIVER=gemini \
         PR_REVIEW_GEMINI_BIN="${PR_REVIEW_GEMINI_FALLBACK_BIN:-}" \
-        PR_REVIEW_GEMINI_MODEL="${PR_REVIEW_GEMINI_FALLBACK_MODEL:-${PR_REVIEW_GEMINI_MODEL:-}}" \
         GEMINI_API_KEY="$gemini_fallback_api_key" \
         run_provider "$@"
 }
@@ -1141,13 +1180,17 @@ while IFS= read -r item; do
         defer_item_for_budget
         continue
     fi
-    printf '[%s] reviewing %s at %s (mode=%s, worktree=%s)\n' \
-        "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
+    select_provider_settings
+    printf '[%s] reviewing %s at %s (mode=%s, model=%s, effort=%s, worktree=%s)\n' \
+        "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$selected_model" "$selected_effort" "$pr_worktree"
     : >"$provider_out"
     : >"$provider_err"
+    used_fallback=false
+    provider_started=$SECONDS
     set +e
-    (cd -- "$pr_scratch" && run_provider "$prompt" "$pr_worktree" "$effective_timeout") </dev/null >"$provider_out" 2>"$provider_err"
+    (cd -- "$pr_scratch" && run_provider "$prompt" "$pr_worktree" "$effective_timeout" "$selected_model" "$selected_effort") </dev/null >"$provider_out" 2>"$provider_err"
     provider_status=$?
+    duration_s=$((SECONDS - provider_started))
     set -e
     cat -- "$provider_out"
     cat -- "$provider_err"
@@ -1177,22 +1220,27 @@ while IFS= read -r item; do
         else
             printf '[%s] %s hit an agy quota or sign-in failure; retrying with Gemini CLI and fallback API key\n' \
                 "$(date --iso-8601=seconds)" "$item"
+            selected_model="${PR_REVIEW_GEMINI_FALLBACK_MODEL:-${PR_REVIEW_GEMINI_MODEL:-}}"
+            selected_effort=""
         fi
-        printf '[%s] reviewing %s at %s (mode=%s, fallback=api-key, worktree=%s)\n' \
-            "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
+        printf '[%s] reviewing %s at %s (mode=%s, fallback=api-key, model=%s, effort=%s, worktree=%s)\n' \
+            "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$selected_model" "$selected_effort" "$pr_worktree"
         : >"$provider_out"
         : >"$provider_err"
         # An agy sign-in failure starts the Gemini fallback.
         # Classify the fallback run on its own output, so a fallback rate limit gets the rate-limit backoff.
         # auth_alert and the alert reasons stay set, so the health alert still reports the agy sign-in failure.
         item_auth_alert=0
+        used_fallback=true
+        provider_started=$SECONDS
         set +e
         if [[ "$fallback_kind" == "codex" ]]; then
-            (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$effective_timeout") </dev/null >"$provider_out" 2>"$provider_err"
+            (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$effective_timeout" "$selected_model" "$selected_effort") </dev/null >"$provider_out" 2>"$provider_err"
         else
-            (cd -- "$pr_scratch" && run_gemini_fallback_provider "$prompt" "$pr_worktree" "$effective_timeout") </dev/null >"$provider_out" 2>"$provider_err"
+            (cd -- "$pr_scratch" && run_gemini_fallback_provider "$prompt" "$pr_worktree" "$effective_timeout" "$selected_model" "$selected_effort") </dev/null >"$provider_out" 2>"$provider_err"
         fi
         provider_status=$?
+        duration_s=$((duration_s + SECONDS - provider_started))
         set -e
         cat -- "$provider_out"
         cat -- "$provider_err"
@@ -1215,6 +1263,9 @@ while IFS= read -r item; do
         processed=$((processed + 1))
         printf '[%s] confirmed review %s for %s at %s\n' \
             "$(date --iso-8601=seconds)" "$after_review_id" "$item" "$after_head"
+        if ! log_review_telemetry; then
+            printf 'pr-review-cron: could not write telemetry for confirmed review %s\n' "$after_review_id"
+        fi
     else
         failed=$((failed + 1))
         next_attempt=$((attempt_count + 1))

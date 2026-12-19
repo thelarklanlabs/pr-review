@@ -77,12 +77,25 @@ QUORUM_CONFIG_FILE=""
 QUORUM_CONFIG_FILES=""
 PR_REVIEW_UPDATE_LOCK=""
 
+for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_DELTA_{MODEL,EFFORT}; do
+    printf -v "$setting" '%s' ""
+done
+
 # shellcheck source=/dev/null
 source "$host_env"
 
+for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_{MODEL,EFFORT,DELTA_MODEL,DELTA_EFFORT} \
+    PR_REVIEW_GEMINI_FALLBACK_MODEL; do
+    value="${!setting}"
+    if [[ -n "$value" && ! "$value" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+        printf 'install.sh: unsafe value for %s\n' "$setting" >&2
+        exit 1
+    fi
+done
+
 render_cron_block() {
     local update_lock="${PR_REVIEW_UPDATE_LOCK:-\$HOME/.cache/pr-review/cron.lock}"
-    local runner_cmd=""
+    local runner_cmd="" delta_prefix="" setting
 
     if [[ "$role" == "services" ]]; then
         # One quorum pass per GitHub App installation, each with its own lock, log, and status file.
@@ -138,12 +151,14 @@ render_cron_block() {
                     "PR_REVIEW_CODEX_MODEL=$PR_REVIEW_CODEX_MODEL"
                     "PR_REVIEW_CODEX_EFFORT=$PR_REVIEW_CODEX_EFFORT"
                 )
+                delta_prefix=PR_REVIEW_CODEX
                 ;;
             claude)
                 env_parts+=(
                     "PR_REVIEW_CLAUDE_MODEL=$PR_REVIEW_CLAUDE_MODEL"
                     "PR_REVIEW_CLAUDE_EFFORT=$PR_REVIEW_CLAUDE_EFFORT"
                 )
+                delta_prefix=PR_REVIEW_CLAUDE
                 ;;
             gemini)
                 env_parts+=(
@@ -152,8 +167,18 @@ render_cron_block() {
                     "PR_REVIEW_ANTIGRAVITY_EFFORT=\"${PR_REVIEW_ANTIGRAVITY_EFFORT:-}\""
                     "PR_REVIEW_GEMINI_FALLBACK_MODEL=\"${PR_REVIEW_GEMINI_FALLBACK_MODEL:-}\""
                 )
+                delta_prefix=PR_REVIEW_ANTIGRAVITY
                 ;;
         esac
+        if [[ -n "$delta_prefix" ]]; then
+            for setting in "${delta_prefix}_DELTA_MODEL" "${delta_prefix}_DELTA_EFFORT"; do
+                if [[ -n "${!setting}" ]]; then
+                    env_parts+=("$setting=${!setting}")
+                elif [[ "$setting" == PR_REVIEW_ANTIGRAVITY_DELTA_EFFORT && -n "$PR_REVIEW_ANTIGRAVITY_DELTA_MODEL" ]]; then
+                    env_parts+=("$setting=\"\"")
+                fi
+            done
+        fi
         env_parts+=(
             "PR_REVIEW_PATH=\"$PR_REVIEW_PATH\""
             "PR_REVIEW_ALERT_REPO=$PR_REVIEW_ALERT_REPO"

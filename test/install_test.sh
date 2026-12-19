@@ -37,9 +37,21 @@ assert_contains "$codex_cron" 'PR_REVIEW_OWNER=thelarklan,thelarklanlabs' "codex
 
 claude_cron=$("$install_dir/install.sh" --role claude --print-crontab)
 assert_contains "$claude_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "claude must run each minute"
-assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_MODEL=sonnet' "claude model mismatch"
+assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_MODEL=opus' "claude model mismatch"
 assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_EFFORT=medium' "claude effort mismatch"
 assert_contains "$claude_cron" 'PR_REVIEW_PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"' "claude PATH missing"
+
+assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_MODEL=sonnet' "claude delta model mismatch"
+assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_EFFORT=medium' "claude delta effort mismatch"
+
+for invalid in 'two words' 'opus;false'; do
+    printf '\nPR_REVIEW_CLAUDE_DELTA_MODEL=%q\n' "$invalid" >>"$install_dir/hosts/claude.env"
+    if "$install_dir/install.sh" --role claude --print-crontab >"$test_dir/invalid.out" 2>"$test_dir/invalid.err"; then
+        fail "installer accepted an unsafe delta model"
+    fi
+    grep -Fq PR_REVIEW_CLAUDE_DELTA_MODEL "$test_dir/invalid.err" || fail "missing delta model diagnostic"
+    [[ ! -s "$test_dir/invalid.out" ]] || fail "installer rendered an unsafe crontab"
+done
 
 gemini_cron=$("$install_dir/install.sh" --role gemini --print-crontab)
 assert_contains "$gemini_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "gemini must run each minute"
@@ -47,6 +59,11 @@ assert_contains "$gemini_cron" 'PR_REVIEW_GEMINI_DRIVER=agy' "gemini driver mism
 assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_MODEL=gemini-4-hydrogen-medium' "gemini model mismatch"
 assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_EFFORT=""' "gemini effort should be empty"
 assert_contains "$gemini_cron" 'PR_REVIEW_GEMINI_FALLBACK_MODEL="gemini-4-hydrogen"' "gemini fallback model mismatch"
+[[ "$codex_cron" != *"_DELTA_"* && "$gemini_cron" != *"_DELTA_"* ]] || fail "unset delta options appeared in crontab"
+printf '\nPR_REVIEW_ANTIGRAVITY_DELTA_MODEL=delta-agy\n' >>"$install_dir/hosts/gemini.env"
+gemini_delta_cron=$("$install_dir/install.sh" --role gemini --print-crontab)
+assert_contains "$gemini_delta_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_MODEL=delta-agy' "gemini delta model missing"
+assert_contains "$gemini_delta_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_EFFORT=""' "gemini delta effort must clear"
 for cron in "$codex_cron" "$claude_cron" "$gemini_cron"; do
     assert_contains "$cron" 'PR_REVIEW_LABEL=bot-review' "bot cron line is missing the opt-in label"
     assert_contains "$cron" 'PR_REVIEW_COHORT=larkbot-codex,larkbot-claude,larkbot-gemini' "bot cron line is missing the review cohort"
