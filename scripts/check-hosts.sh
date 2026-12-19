@@ -1,26 +1,62 @@
 #!/usr/bin/env bash
-# Run bin/pr-review-health on each WSL host role, then list open [bot-health] issues.
-# Run it from Windows (Git Bash) or from a WSL distribution with Windows interop.
+# Run bin/pr-review-health on each host role (Proxmox SSH by default, or WSL), then list open [bot-health] issues.
 # Each host runs the copy of bin/pr-review-health from this clone, so a host with an old clone still gets the current checks.
 set -uo pipefail
 
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 health_script="$repo_dir/bin/pr-review-health"
+ssh_bin="${PR_REVIEW_SSH_BIN:-ssh}"
 wsl_bin="${PR_REVIEW_WSL_BIN:-wsl.exe}"
 alert_repo="${PR_REVIEW_ALERT_REPO:-thelarklanlabs/pr-review}"
 
+transport="${PR_REVIEW_HOST_TRANSPORT:-}"
+if [[ -z "$transport" ]]; then
+    # Keep existing callers that set PR_REVIEW_WSL_BIN working without explicit --transport wsl.
+    if [[ -n "${PR_REVIEW_WSL_BIN:-}" ]]; then
+        transport=wsl
+    else
+        transport=ssh
+    fi
+fi
+
 usage() {
-    printf 'usage: %s [--no-latest] [ROLE[=DISTRO] ...]\n' "$0" >&2
-    printf 'The default targets are services, codex, claude, and gemini. Each distribution has the name of its role.\n' >&2
+    printf 'usage: %s [--transport ssh|wsl] [--no-latest] [--check-ruleset OWNER/REPO[:APP_ID]]... [ROLE[=HOST] ...]\n' "$0" >&2
+    printf 'The default targets are services, codex, claude, and gemini.\n' >&2
+    printf 'SSH targets default to garage-pr-<role>. WSL targets default to <role>.\n' >&2
+}
+
+shell_quote() {
+    local value="$1"
+    if [[ "$value" =~ ^[A-Za-z0-9._/:=-]+$ ]]; then
+        printf '%s' "$value"
+    else
+        printf "'%s'" "${value//\'/\'\\\'\'}"
+    fi
 }
 
 health_args=()
 targets=()
 while (($# > 0)); do
     case "$1" in
+        --transport)
+            (($# >= 2)) || {
+                usage
+                exit 2
+            }
+            transport="$2"
+            shift 2
+            ;;
         --no-latest)
             health_args+=(--no-latest)
             shift
+            ;;
+        --check-ruleset)
+            (($# >= 2)) || {
+                usage
+                exit 2
+            }
+            health_args+=(--check-ruleset "$2")
+            shift 2
             ;;
         -h | --help)
             usage
@@ -36,14 +72,34 @@ while (($# > 0)); do
             ;;
     esac
 done
+case "$transport" in
+    ssh | wsl) ;;
+    *)
+        printf 'check-hosts.sh: unknown transport: %s (expected ssh or wsl)\n' "$transport" >&2
+        exit 2
+        ;;
+esac
 if ((${#targets[@]} == 0)); then
     targets=(services codex claude gemini)
 fi
 
 problems=0
 for target in "${targets[@]}"; do
-    role="${target%%=*}"
-    distro="${target#*=}"
+    if [[ "$target" == *=* ]]; then
+        role="${target%%=*}"
+        host="${target#*=}"
+        if [[ -z "$host" ]]; then
+            printf 'check-hosts.sh: missing host for role: %s\n' "$role" >&2
+            exit 2
+        fi
+    else
+        role="$target"
+        if [[ "$transport" == ssh ]]; then
+            host="garage-pr-$role"
+        else
+            host="$role"
+        fi
+    fi
     case "$role" in
         codex | claude | gemini | services) ;;
         *)
@@ -52,10 +108,21 @@ for target in "${targets[@]}"; do
             ;;
     esac
 
-    printf '\n== %s (WSL distribution %s)\n' "$role" "$distro"
-    # "--cd /" stops a warning when the current folder has no path in the target distribution.
-    if ! "$wsl_bin" -d "$distro" --cd / -- bash -s -- --role "$role" "${health_args[@]}" <"$health_script"; then
-        problems=$((problems + 1))
+    if [[ "$transport" == ssh ]]; then
+        printf '\n== %s (SSH host %s)\n' "$role" "$host"
+        remote_cmd="bash -s -- --role $(shell_quote "$role")"
+        for arg in "${health_args[@]}"; do
+            remote_cmd+=" $(shell_quote "$arg")"
+        done
+        if ! "$ssh_bin" -o BatchMode=yes -o ConnectTimeout=15 -- "$host" "$remote_cmd" <"$health_script"; then
+            problems=$((problems + 1))
+        fi
+    else
+        printf '\n== %s (WSL distribution %s)\n' "$role" "$host"
+        # "--cd /" stops a warning when the current folder has no path in the target distribution.
+        if ! "$wsl_bin" -d "$host" --cd / -- bash -s -- --role "$role" "${health_args[@]}" <"$health_script"; then
+            problems=$((problems + 1))
+        fi
     fi
 done
 

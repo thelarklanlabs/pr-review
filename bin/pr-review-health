@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Report the health of one pr-review host role.
-# Run it on the host, or let scripts/check-hosts.sh pipe it to "bash -s" on each WSL distribution.
+# Run it on the host, or let scripts/check-hosts.sh pipe it to "bash -s" on each host.
 # It only reads state. It does not start a review, publish a check, or read keys and tokens.
 set -uo pipefail
 
 usage() {
-    printf 'usage: pr-review-health [--role codex|claude|gemini|services] [--repo DIR] [--no-latest]\n' >&2
+    printf 'usage: pr-review-health [--role codex|claude|gemini|services] [--repo DIR] [--no-latest] [--check-ruleset OWNER/REPO[:APP_ID]]...\n' >&2
 }
 
 repo_dir="${PR_REVIEW_HEALTH_REPO:-$HOME/projects/repos/pr-review}"
@@ -98,8 +98,9 @@ check_crontab() {
         return
     fi
 
-    expected=$(bash "$repo_dir/install.sh" --role "$role" --print-crontab 2>/dev/null || true)
-    if [[ "$block" == "$expected" ]]; then
+    if ! expected=$(bash "$repo_dir/install.sh" --role "$role" --print-crontab 2>/dev/null); then
+        report FAIL crontab "install.sh --print-crontab failed"
+    elif [[ "$block" == "$expected" ]]; then
         report OK crontab "pr-review block matches install.sh --role $role"
     else
         report WARN crontab "pr-review block differs from install.sh output; run install.sh --role $role"
@@ -113,6 +114,16 @@ check_crontab() {
     if [[ -n "$outside" ]]; then
         report WARN crontab "old review entry outside the pr-review block: ${outside:0:120}"
     fi
+}
+
+updater_active() {
+    if [[ "${PR_REVIEW_HEALTH_UPDATER_ACTIVE:-}" == 1 ]]; then
+        return 0
+    fi
+    if [[ "${PR_REVIEW_HEALTH_UPDATER_ACTIVE:-}" == 0 ]]; then
+        return 1
+    fi
+    pgrep -u "$(id -u)" -f "$repo_dir/bin/pr-review-update" >/dev/null 2>&1
 }
 
 check_updater() {
@@ -130,7 +141,11 @@ check_updater() {
     elif [[ "$last" == *"already at verified commit"* || "$last" == *"verified and installed"* ]]; then
         report OK updater "${last:0:120}"
     elif [[ "$last" == *"updater started"* ]]; then
-        report OK updater "run in progress"
+        if updater_active; then
+            report OK updater "run in progress"
+        else
+            report FAIL updater "updater exited before finishing"
+        fi
     elif [[ "$last" == *"update skipped"* ]]; then
         report WARN updater "${last:0:120}"
     else
@@ -344,6 +359,42 @@ check_cli() {
     fi
 }
 
+check_tools() {
+    local review_path="${PR_REVIEW_PATH//\$HOME/$HOME}"
+    review_path="$HOME/.local/bin:${review_path:-$PATH}"
+
+    local required_spec="${PR_REVIEW_HEALTH_REQUIRED_TOOLS-git jq curl openssl flock shellcheck python3}"
+    local repro_spec="${PR_REVIEW_HEALTH_REPRO_TOOLS-pytest node npm pwsh}"
+    local -a required_tools=()
+    local -a repro_tools=()
+    local -a missing_required=()
+    local -a missing_repro=()
+    read -r -a required_tools <<<"$required_spec"
+    read -r -a repro_tools <<<"$repro_spec"
+
+    local tool
+    for tool in "${required_tools[@]}"; do
+        if ! PATH="$review_path" command -v "$tool" >/dev/null 2>&1; then
+            missing_required+=("$tool")
+        fi
+    done
+    for tool in "${repro_tools[@]}"; do
+        if ! PATH="$review_path" command -v "$tool" >/dev/null 2>&1; then
+            missing_repro+=("$tool")
+        fi
+    done
+
+    if ((${#missing_required[@]} > 0)); then
+        report FAIL tools "missing required tools: ${missing_required[*]}"
+    fi
+    if ((${#missing_repro[@]} > 0)); then
+        report WARN tools "missing reproduction tools: ${missing_repro[*]}"
+    fi
+    if ((${#missing_required[@]} == 0 && ${#missing_repro[@]} == 0)); then
+        report OK tools "all required and reproduction tools present"
+    fi
+}
+
 check_quorum() {
     local config_file config_name mode
     local existing=0
@@ -360,10 +411,10 @@ check_quorum() {
         existing=$((existing + 1))
         # Check only the mode. Do not read the file.
         mode=$(stat -c %a -- "$config_file")
-        if [[ "$mode" != 600 ]]; then
+        if [[ "$mode" != 600 && "$mode" != 400 ]]; then
             report FAIL config "$config_file has mode $mode; run chmod 600 on it"
         else
-            report OK config "$config_name.env exists with mode 600"
+            report OK config "$config_name.env exists with mode $mode"
         fi
         check_quorum_poll "$config_name" "$config_entry"
     done
@@ -431,7 +482,97 @@ check_quorum_poll() {
     fi
 }
 
+check_ruleset() {
+    local spec="$1"
+    local repo="${spec%%:*}"
+    local expected_app_id=""
+    if [[ "$spec" == *:* ]]; then
+        expected_app_id="${spec#*:}"
+    fi
+    if [[ ! "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] ||
+        { [[ "$spec" == *:* ]] && [[ ! "$expected_app_id" =~ ^[0-9]+$ ]]; }; then
+        report FAIL ruleset "invalid ruleset target: $spec"
+        return
+    fi
+
+    local template="$repo_dir/github/rulesets/main.json"
+    if [[ ! -f "$template" ]]; then
+        report FAIL ruleset "$repo: ruleset template not found at $template"
+        return
+    fi
+
+    local list_json ruleset_id live_json drift
+    if ! list_json=$(timeout 30 gh api "repos/$repo/rulesets?includes_parents=false" 2>/dev/null); then
+        report FAIL ruleset "$repo: cannot list rulesets"
+        return
+    fi
+    if ! ruleset_id=$(jq -r '[.[] | select((.source_type // "Repository") == "Repository" and .name == "main protection") | .id] | first // empty' <<<"$list_json" 2>/dev/null); then
+        report FAIL ruleset "$repo: invalid rulesets list response"
+        return
+    fi
+    if [[ -z "$ruleset_id" ]]; then
+        report FAIL ruleset "$repo: ruleset \"main protection\" not found"
+        return
+    fi
+    if ! live_json=$(timeout 30 gh api "repos/$repo/rulesets/$ruleset_id" 2>/dev/null); then
+        report FAIL ruleset "$repo: cannot read ruleset $ruleset_id"
+        return
+    fi
+
+    if ! drift=$(jq -r --slurpfile tpl "$template" --arg expected_app_id "$expected_app_id" '
+        ($tpl[0]) as $template
+        | [
+            (if (.enforcement // "") != ($template.enforcement // "active") then
+                "enforcement is \(.enforcement // "missing"), expected \($template.enforcement // "active")"
+             else empty end),
+            (if (.bypass_actors // []) != ($template.bypass_actors // []) then
+                "bypass_actors is \((.bypass_actors // []) | tojson), expected \(( $template.bypass_actors // []) | tojson)"
+             else empty end),
+            (
+                ([$template.rules[] | select(.type == "pull_request") | .parameters] | first // {}) as $want_pr
+                | ([.rules[]? | select(.type == "pull_request")] | first) as $live_pr
+                | if $live_pr == null then
+                    "missing pull_request rule"
+                  else
+                    ($want_pr | keys_unsorted[] as $k |
+                        if (($live_pr.parameters // {})[$k]) != $want_pr[$k] then
+                            "pull_request.\($k) is \((($live_pr.parameters // {})[$k]) | tojson), expected \($want_pr[$k] | tojson)"
+                        else empty end)
+                  end
+            ),
+            (
+                ([.rules[]? | select(.type == "required_status_checks")] | first) as $live_rsc
+                | if $live_rsc == null then
+                    "missing required_status_checks rule"
+                  else
+                    ([$live_rsc.parameters.required_status_checks[]? | select(.context == "bot-review-quorum")] | first) as $quorum
+                    | if $quorum == null then
+                        "missing required check bot-review-quorum"
+                      elif ($expected_app_id != "" and (($quorum.integration_id // "" | tostring) != $expected_app_id)) then
+                        "bot-review-quorum integration_id is \($quorum.integration_id // "none"), expected \($expected_app_id)"
+                      else empty end
+                  end
+            )
+          ]
+        | join("; ")
+    ' <<<"$live_json" 2>/dev/null); then
+        report FAIL ruleset "$repo: invalid ruleset response"
+        return
+    fi
+
+    if [[ -n "$drift" ]]; then
+        report FAIL ruleset "$repo: $drift"
+    else
+        report OK ruleset "$repo: main protection matches template${expected_app_id:+ (app $expected_app_id)}"
+    fi
+}
+
 main() {
+    local -a ruleset_specs=()
+    if [[ -n "${PR_REVIEW_HEALTH_RULESET_REPOS:-}" ]]; then
+        read -r -a ruleset_specs <<<"$PR_REVIEW_HEALTH_RULESET_REPOS"
+    fi
+
     while (($# > 0)); do
         case "$1" in
             --role)
@@ -453,6 +594,14 @@ main() {
             --no-latest)
                 check_latest=0
                 shift
+                ;;
+            --check-ruleset)
+                (($# >= 2)) || {
+                    usage
+                    return 2
+                }
+                ruleset_specs+=("$2")
+                shift 2
                 ;;
             -h | --help)
                 usage
@@ -499,7 +648,13 @@ main() {
         check_failures
         check_github
         check_cli
+        check_tools
     fi
+
+    local spec
+    for spec in "${ruleset_specs[@]}"; do
+        check_ruleset "$spec"
+    done
 
     printf 'pr-review-health: %s: %s failure(s), %s warning(s)\n' "$role" "$failures" "$warnings"
     ((failures == 0))

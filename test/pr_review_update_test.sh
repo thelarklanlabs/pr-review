@@ -8,7 +8,8 @@ trap 'rm -rf "$test_dir"' EXIT
 unset PR_REVIEW_UPDATE_UPSTREAM PR_REVIEW_UPDATE_REMOTE PR_REVIEW_UPDATE_BRANCH \
     PR_REVIEW_UPDATE_SOURCE PR_REVIEW_ROLE PR_REVIEW_UPDATE_LOCK \
     PR_REVIEW_UPDATE_LOG PR_REVIEW_UPDATE_DEPLOYED_STATE PR_REVIEW_UPDATE_LOCK_WAIT \
-    XDG_STATE_HOME XDG_CACHE_HOME UPDATE_TRACE UPDATE_VERIFY_FAIL
+    PR_REVIEW_NETWORK_TIMEOUT XDG_STATE_HOME XDG_CACHE_HOME \
+    UPDATE_TRACE UPDATE_VERIFY_FAIL UPDATE_PRECHECK_FAIL UPDATE_INSTALL_FAIL
 
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
@@ -23,6 +24,8 @@ upstream_work="$test_dir/upstream-work"
 upstream_repo="$test_dir/upstream.git"
 trace_file="$test_dir/trace"
 verify_fail="$test_dir/verify-fail"
+precheck_fail="$test_dir/precheck-fail"
+install_fail="$test_dir/install-fail"
 mkdir -p "$home_dir" "$upstream_work/scripts" "$upstream_work/bin"
 
 cp "$project_dir/bin/pr-review-update" "$upstream_work/bin/pr-review-update"
@@ -40,6 +43,12 @@ EOF
 cat >"$upstream_work/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$*" == *"--print-crontab"* ]]; then
+    [[ ! -e "${UPDATE_PRECHECK_FAIL:-}" ]] || exit 44
+    printf 'precheck:%s\n' "$*" >>"$UPDATE_TRACE"
+    exit 0
+fi
+[[ ! -e "${UPDATE_INSTALL_FAIL:-}" ]] || exit 45
 printf 'install:%s\n' "$*" >>"$UPDATE_TRACE"
 EOF
 chmod 0755 "$upstream_work/scripts/verify.sh" "$upstream_work/install.sh" \
@@ -69,8 +78,14 @@ run_update() {
     PR_REVIEW_UPDATE_BRANCH=main \
     UPDATE_TRACE="$trace_file" \
     UPDATE_VERIFY_FAIL="$verify_fail" \
+    UPDATE_PRECHECK_FAIL="$precheck_fail" \
+    UPDATE_INSTALL_FAIL="$install_fail" \
         "$project_dir/bin/pr-review-update"
 }
+
+timeout_status=0
+PR_REVIEW_NETWORK_TIMEOUT=0s run_update 2>/dev/null || timeout_status=$?
+((timeout_status == 2)) || fail "invalid PR_REVIEW_NETWORK_TIMEOUT=0s must exit 2, got $timeout_status"
 
 run_update
 [[ "$(git -C "$source_dir" rev-parse HEAD)" == "$initial_commit" ]] || \
@@ -78,6 +93,7 @@ run_update
 [[ "$(cat "$state_dir/pr-review-update/deployed")" == "$initial_commit" ]] || \
     fail "deployed state did not record the verified commit"
 [[ "$(grep -Fc verify "$trace_file")" == 1 ]] || fail "verification did not run"
+[[ "$(grep -Fc 'precheck:--role codex --print-crontab' "$trace_file")" == 1 ]] || fail "crontab pre-check did not run"
 [[ "$(grep -Fc 'install:--role codex' "$trace_file")" == 1 ]] || fail "role installer did not run"
 
 run_update
@@ -161,6 +177,28 @@ rm -- "$verify_fail"
     fail "installation ran after failed verification"
 [[ "$(cat "$state_dir/pr-review-update/deployed")" == "$initial_commit" ]] || \
     fail "failed verification changed deployed state"
+
+touch "$precheck_fail"
+if run_update; then
+    fail "failed crontab pre-check was accepted"
+fi
+rm -- "$precheck_fail"
+[[ "$(git -C "$source_dir" rev-parse HEAD)" == "$initial_commit" ]] || \
+    fail "failed crontab pre-check moved the live source checkout"
+[[ "$(grep -Fc 'install:--role codex' "$trace_file")" == 1 ]] || \
+    fail "installation ran after failed crontab pre-check"
+[[ "$(cat "$state_dir/pr-review-update/deployed")" == "$initial_commit" ]] || \
+    fail "failed crontab pre-check changed deployed state"
+
+touch "$install_fail"
+if run_update; then
+    fail "failed role installation was accepted"
+fi
+rm -- "$install_fail"
+[[ "$(git -C "$source_dir" rev-parse HEAD)" == "$initial_commit" ]] || \
+    fail "failed role installation did not roll back the live source checkout"
+[[ "$(cat "$state_dir/pr-review-update/deployed")" == "$initial_commit" ]] || \
+    fail "failed role installation changed deployed state"
 
 run_update
 [[ "$(git -C "$source_dir" rev-parse HEAD)" == "$next_commit" ]] || \

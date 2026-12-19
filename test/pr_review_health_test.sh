@@ -6,6 +6,9 @@ set -euo pipefail
 unset PR_REVIEW_ROLE PR_REVIEW_HEALTH_REPO PR_REVIEW_HEALTH_UPSTREAM \
     PR_REVIEW_HEALTH_MAX_IDLE PR_REVIEW_HEALTH_UPDATER_MAX_AGE \
     PR_REVIEW_HEALTH_REVIEW_MAX PR_REVIEW_HEALTH_REGISTRY \
+    PR_REVIEW_HEALTH_REQUIRED_TOOLS PR_REVIEW_HEALTH_REPRO_TOOLS \
+    PR_REVIEW_HEALTH_UPDATER_ACTIVE PR_REVIEW_HEALTH_RULESET_REPOS \
+    PR_REVIEW_HOST_TRANSPORT PR_REVIEW_SSH_BIN PR_REVIEW_WSL_BIN \
     PR_REVIEW_MAX_FAILURES PR_REVIEW_MAX_RATE_LIMIT_FAILURES \
     PR_REVIEW_PROVIDER PR_REVIEW_REVIEWER PR_REVIEW_GEMINI_DRIVER \
     PR_REVIEW_PATH QUORUM_CONFIG_FILE QUORUM_CONFIG_FILES XDG_STATE_HOME
@@ -70,7 +73,7 @@ upstream="$test_dir/upstream.git"
 clone="$test_dir/clone"
 git init -q --bare "$upstream"
 git init -q -b main "$clone"
-cp -R "$project_dir/install.sh" "$project_dir/hosts" "$project_dir/bin" "$clone/"
+cp -R "$project_dir/install.sh" "$project_dir/hosts" "$project_dir/bin" "$project_dir/github" "$clone/"
 sed -i "s|^PR_REVIEW_PATH=.*|PR_REVIEW_PATH='$fake_bin:/usr/bin:/bin'|" "$clone/hosts/codex.env"
 git -C "$clone" add -A
 git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -m fixture
@@ -95,6 +98,15 @@ case "$1 $2" in
         [[ -z "${FAKE_GH_ISSUE_FAIL:-}" ]] || exit 1
         printf '%s' "${FAKE_GH_ISSUES:-}"
         ;;
+    "api repos/"*"/rulesets?includes_parents=false")
+        [[ -z "${FAKE_GH_RULESET_LIST_FAIL:-}" ]] || exit 1
+        default_list='[{"id":55,"name":"main protection","source_type":"Repository"}]'
+        printf '%s\n' "${FAKE_GH_RULESET_LIST:-$default_list}"
+        ;;
+    "api repos/"*"/rulesets/55")
+        [[ -z "${FAKE_GH_RULESET_GET_FAIL:-}" ]] || exit 1
+        printf '%s\n' "${FAKE_GH_RULESET_LIVE:?}"
+        ;;
     *) exit 1 ;;
 esac
 EOF
@@ -106,6 +118,12 @@ cat >"$fake_bin/codex" <<'EOF'
 #!/usr/bin/env bash
 printf 'codex-cli 0.171.0\n'
 EOF
+for repro_tool in pytest node pwsh; do
+    cat >"$fake_bin/$repro_tool" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+done
 chmod +x "$fake_bin"/*
 
 export HOME="$home_dir"
@@ -149,6 +167,7 @@ assert_contains "$output" 'OK   runner    codex watcher finished: 0 confirmed' "
 assert_contains "$output" 'OK   failures  no failed review attempts' "failures must pass"
 assert_contains "$output" 'OK   github    signed in as larkbot-codex' "github login must pass"
 assert_contains "$output" 'OK   cli       codex 0.171.0 (latest)' "cli version must pass"
+assert_contains "$output" 'OK   tools     ' "required and reproduction tools must pass"
 assert_not_contains "$output" 'WARN' "healthy host has a warning"
 
 # 2. The script works when it arrives on stdin, as scripts/check-hosts.sh sends it.
@@ -308,6 +327,23 @@ fi
 assert_contains "$output" 'cannot find the role; pass --role' "missing role was not reported"
 cp "$test_dir/crontab.good" "$FAKE_CRONTAB"
 
+# A failing install.sh --print-crontab must report FAIL crontab, not drift WARN.
+git -C "$clone" remote set-url origin ssh://git@github.com/thelarklanlabs/pr-review.git
+if run_health --role codex; then
+    fail "a failing install.sh --print-crontab must fail"
+fi
+assert_contains "$output" 'FAIL crontab   install.sh --print-crontab failed' "print-crontab failure was masked"
+assert_not_contains "$output" 'differs from install.sh output' "print-crontab failure was misreported as drift"
+git -C "$clone" remote set-url origin https://github.com/thelarklanlabs/pr-review.git
+
+# Tool parity checks: missing repro tools warn, missing required tools fail.
+PR_REVIEW_HEALTH_REPRO_TOOLS="pytest missing-repro-tool" run_health || fail "missing reproduction tools must only warn: $output"
+assert_contains "$output" 'WARN tools     missing reproduction tools: missing-repro-tool' "missing reproduction tool was not reported"
+if PR_REVIEW_HEALTH_REQUIRED_TOOLS="git missing-core-tool" run_health; then
+    fail "missing required tools must fail"
+fi
+assert_contains "$output" 'FAIL tools     missing required tools: missing-core-tool' "missing required tool was not reported"
+
 # 10. A clone behind main and a stopped updater.
 git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m newer
 git -C "$clone" push -q "$upstream" main
@@ -331,6 +367,14 @@ if run_health; then
     fail "an old updater log must fail"
 fi
 assert_contains "$output" 'FAIL updater   no run for 180 minutes' "stopped updater was not reported"
+# A stale "updater started" line with no running updater process must fail.
+printf '\n[%s] updater started\n' "$(stamp '1 minute ago')" >"$updater_log"
+if run_health; then
+    fail "an exited updater with only updater started must fail"
+fi
+assert_contains "$output" 'FAIL updater   updater exited before finishing' "zombie updater was not reported"
+PR_REVIEW_HEALTH_UPDATER_ACTIVE=1 run_health || fail "an active updater run in progress must pass: $output"
+assert_contains "$output" 'OK   updater   run in progress' "active updater was not reported as in progress"
 printf '\n[2026-11-23T20:19:01-07:00] updater started\n[2026-11-23T20:19:03-07:00] already at verified commit abc\n' >"$updater_log"
 
 # 11. The services role checks the config mode and the last poll of each App installation.
@@ -366,6 +410,10 @@ assert_contains "$output" 'thelarklanlabs.env has mode 644; run chmod 600 on it'
 assert_contains "$output" 'OK   quorum    thelarklanlabs: the last poll at' "a successful poll must pass"
 assert_contains "$output" 'OK   quorum    pr-review-quorum: the last poll at' "the user-account poll was not checked"
 assert_no_row "$output" runner "services must not check a review runner"
+assert_no_row "$output" tools "services must not check bot review tools"
+chmod 400 "$config_dir/thelarklanlabs.env"
+run_health --role services || fail "mode 400 quorum config must pass: $output"
+assert_contains "$output" 'OK   config    thelarklanlabs.env exists with mode 400' "mode 400 config was not accepted"
 chmod 600 "$config_dir/thelarklanlabs.env"
 run_health --role services || fail "successful polls must pass: $output"
 
@@ -513,5 +561,104 @@ assert_not_contains "$output" 'all hosts are healthy' "a failed issue lookup rep
 if bash "$project_dir/scripts/check-hosts.sh" nobody >/dev/null 2>&1; then
     fail "an unknown role must fail"
 fi
+
+# 13. scripts/check-hosts.sh defaults to SSH with Proxmox hostnames and bounded options.
+cat >"$fake_bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+# Expect: -o BatchMode=yes -o ConnectTimeout=15 -- HOST REMOTE_CMD
+[[ "$1" == "-o" && "$2" == "BatchMode=yes" && "$3" == "-o" && "$4" == "ConnectTimeout=15" && "$5" == "--" ]] || {
+    printf 'unexpected ssh args: %s\n' "$*" >&2
+    exit 9
+}
+host="$6"
+remote_cmd="$7"
+printf 'ssh_host=%s\n' "$host"
+printf 'ssh_cmd=%s\n' "$remote_cmd"
+exec bash -c "$remote_cmd"
+EOF
+chmod +x "$fake_bin/ssh"
+status=0
+output=$(PR_REVIEW_SSH_BIN="$fake_bin/ssh" bash "$project_dir/scripts/check-hosts.sh" codex 2>&1 </dev/null) || status=$?
+((status == 0)) || fail "check-hosts.sh over SSH must pass for a healthy host: $output"
+assert_contains "$output" '== codex (SSH host garage-pr-codex)' "default Proxmox SSH heading mismatch"
+assert_contains "$output" 'ssh_host=garage-pr-codex' "default Proxmox SSH host was not used"
+assert_contains "$output" 'ssh_cmd=bash -s -- --role codex' "SSH remote command mismatch"
+assert_contains "$output" 'OK   github    signed in as larkbot-codex' "SSH host health check did not run"
+assert_contains "$output" 'check-hosts.sh: all hosts are healthy' "SSH healthy summary missing"
+
+status=0
+output=$(PR_REVIEW_SSH_BIN="$fake_bin/ssh" bash "$project_dir/scripts/check-hosts.sh" --transport ssh --no-latest codex=custom-host 2>&1 </dev/null) || status=$?
+((status == 0)) || fail "check-hosts.sh with explicit SSH host override must pass: $output"
+assert_contains "$output" '== codex (SSH host custom-host)' "explicit SSH host heading mismatch"
+assert_contains "$output" 'ssh_host=custom-host' "explicit SSH host was not passed"
+assert_contains "$output" 'ssh_cmd=bash -s -- --role codex --no-latest' "SSH remote command did not forward --no-latest"
+
+status=0
+output=$(PR_REVIEW_HOST_TRANSPORT=wsl PR_REVIEW_WSL_BIN="$fake_bin/wsl.exe" bash "$project_dir/scripts/check-hosts.sh" codex 2>&1 </dev/null) || status=$?
+((status == 0)) || fail "PR_REVIEW_HOST_TRANSPORT=wsl must pass: $output"
+assert_contains "$output" '== codex (WSL distribution codex)' "WSL default distro heading mismatch"
+assert_contains "$output" 'distro=codex' "WSL default distro was not passed"
+
+if bash "$project_dir/scripts/check-hosts.sh" --transport bogus codex >/dev/null 2>&1; then
+    fail "an invalid --transport value must fail"
+fi
+
+# 14. Optional live ruleset drift check (--check-ruleset / PR_REVIEW_HEALTH_RULESET_REPOS).
+valid_ruleset_live='{"id":55,"name":"main protection","target":"branch","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"],"exclude":[]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"pull_request","parameters":{"allowed_merge_methods":["squash"],"dismiss_stale_reviews_on_push":true,"require_code_owner_review":false,"require_last_push_approval":true,"required_approving_review_count":3,"required_review_thread_resolution":true,"automatic_copilot_code_review_enabled":false}},{"type":"required_status_checks","parameters":{"do_not_enforce_on_create":false,"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"bot-review-quorum","integration_id":5877283},{"context":"verify","integration_id":15368}]}}]}'
+
+FAKE_GH_RULESET_LIVE="$valid_ruleset_live" run_health --check-ruleset thelarklanlabs/pr-review:5877283 ||
+    fail "matching ruleset must pass: $output"
+assert_contains "$output" 'OK   ruleset   thelarklanlabs/pr-review: main protection matches template (app 5877283)' \
+    "matching ruleset was not reported OK"
+
+FAKE_GH_RULESET_LIVE="$valid_ruleset_live" PR_REVIEW_HEALTH_RULESET_REPOS="thelarklanlabs/pr-review" run_health ||
+    fail "PR_REVIEW_HEALTH_RULESET_REPOS must pass when ruleset matches: $output"
+assert_contains "$output" 'OK   ruleset   thelarklanlabs/pr-review: main protection matches template' \
+    "env ruleset check was not reported OK"
+
+drift_enforcement=$(jq -c '.enforcement = "disabled"' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_enforcement" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "disabled ruleset must fail"
+fi
+assert_contains "$output" 'FAIL ruleset   thelarklanlabs/pr-review:' "disabled ruleset did not fail"
+assert_contains "$output" 'enforcement is disabled' "disabled enforcement reason missing"
+
+drift_bypass=$(jq -c '.bypass_actors = [{"actor_id":1,"actor_type":"RepositoryRole"}]' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_bypass" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "non-empty bypass_actors must fail"
+fi
+assert_contains "$output" 'bypass_actors' "bypass_actors drift reason missing"
+
+drift_pr=$(jq -c '.rules |= map(if .type == "pull_request" then .parameters.required_approving_review_count = 1 else . end)' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_pr" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "drifted pull_request parameter must fail"
+fi
+assert_contains "$output" 'pull_request.required_approving_review_count' "pull_request drift reason missing"
+
+drift_app=$(jq -c '.rules |= map(if .type == "required_status_checks" then .parameters.required_status_checks[0].integration_id = 4752010 else . end)' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_app" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "wrong bot-review-quorum App ID must fail"
+fi
+assert_contains "$output" 'bot-review-quorum integration_id is 4752010, expected 5877283' "wrong App ID reason missing"
+
+drift_missing_check=$(jq -c '.rules |= map(if .type == "required_status_checks" then .parameters.required_status_checks = [{"context":"verify","integration_id":15368}] else . end)' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_missing_check" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "missing bot-review-quorum required check must fail"
+fi
+assert_contains "$output" 'missing required check bot-review-quorum' "missing quorum check reason missing"
+
+if FAKE_GH_RULESET_LIST='[]' FAKE_GH_RULESET_LIVE="$valid_ruleset_live" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "missing main protection ruleset must fail"
+fi
+assert_contains "$output" 'ruleset "main protection" not found' "missing ruleset reason missing"
+
+status=0
+output=$(FAKE_GH_RULESET_LIVE="$valid_ruleset_live" PR_REVIEW_SSH_BIN="$fake_bin/ssh" \
+    bash "$project_dir/scripts/check-hosts.sh" --check-ruleset thelarklanlabs/pr-review:5877283 codex 2>&1 </dev/null) || status=$?
+((status == 0)) || fail "check-hosts.sh --check-ruleset must pass: $output"
+assert_contains "$output" 'ssh_cmd=bash -s -- --role codex --check-ruleset thelarklanlabs/pr-review:5877283' \
+    "check-hosts.sh did not forward --check-ruleset"
+assert_contains "$output" 'OK   ruleset   thelarklanlabs/pr-review: main protection matches template (app 5877283)' \
+    "check-hosts.sh did not run ruleset check"
 
 printf 'pr_review_health_test.sh: all tests passed\n'

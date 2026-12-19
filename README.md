@@ -21,7 +21,7 @@ The cohort contains four accounts: `thelarklan`, `larkbot-codex`, `larkbot-claud
 - `github/`: The GitHub App manifest and the repository ruleset template.
 - `scripts/create-app.sh`: Creates the GitHub App from the manifest and writes its private config.
 - `scripts/enroll-repo.sh`: Applies merge settings, bot access, and the ruleset to one repository.
-- `scripts/check-hosts.sh`: Runs `bin/pr-review-health` on each WSL host and lists open `[bot-health]` issues.
+- `scripts/check-hosts.sh`: Runs `bin/pr-review-health` on each host (Proxmox SSH by default, or WSL) and lists open `[bot-health]` issues.
 - `docs/recreate.md`: Rebuilds the whole system from this repository.
 
 ## Install a host role
@@ -62,11 +62,13 @@ A failed verification leaves the live clone and crontab unchanged.
 
 ## Check host health
 
-Run this command from Windows (Git Bash) or from a WSL distribution with Windows interop:
+`scripts/check-hosts.sh` defaults to SSH (`--transport ssh`) targeting Proxmox hosts `garage-pr-services`, `garage-pr-codex`, `garage-pr-claude`, and `garage-pr-gemini`.
+Pass `--transport wsl` (or set `PR_REVIEW_HOST_TRANSPORT=wsl`) to check WSL distributions instead.
 
 ```bash
-bash scripts/check-hosts.sh            # services, codex, claude, gemini
-bash scripts/check-hosts.sh codex=other-distro --no-latest
+bash scripts/check-hosts.sh                                             # SSH: garage-pr-{services,codex,claude,gemini}
+bash scripts/check-hosts.sh --transport wsl codex=other-distro --no-latest
+bash scripts/check-hosts.sh --check-ruleset thelarklanlabs/pr-review:5877283 codex
 ```
 
 Each host runs the `bin/pr-review-health` copy from your clone, so a host with an old clone still gets the current checks.
@@ -78,13 +80,15 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 | --- | --- | --- |
 | `clone` | all | The clone commit compared with `main`, the branch, and local changes. |
 | `crontab` | all | The `pr-review` block compared with `install.sh --print-crontab`, and old review entries. |
-| `updater` | all | The last result of `bin/pr-review-update`, and a run in the last 2 hours. |
+| `updater` | all | The last result of `bin/pr-review-update`, active process liveness, and a run in the last 2 hours. |
 | `runner` | bots | The age of the current review, a log write in the last 10 minutes outside a review, and the counts of the last run. |
 | `failures` | bots | Paused and retrying pull requests in `provider-failures`. |
 | `github` | bots | The `gh` login compared with the bot account. |
 | `cli` | bots | The AI CLI version compared with the latest npm release. `agy` has no release feed. |
-| `config` | `services` | Each quorum config exists with mode `600`, and at least one exists. It does not read the file. |
+| `tools` | bots | Required core tools and optional reproduction tools (`pytest`, `node`, `npm`, `pwsh`) on the review `PATH`. |
+| `config` | `services` | Each quorum config exists with mode `600` or `400`, and at least one exists. It does not read the file. |
 | `quorum` | `services` | The exit status and age of the last poll of each App installation, from its `.status` file. |
+| `ruleset` | optional | Live `main protection` ruleset drift against `github/rulesets/main.json` when `--check-ruleset` or `PR_REVIEW_HEALTH_RULESET_REPOS` is set. |
 
 ## Default reviewer models
 

@@ -167,6 +167,11 @@ if ! (
 ); then
     fail "verification failed for $candidate; source stays at $current"
 fi
+if [[ -n "$role" ]]; then
+    if ! bash "$verify_dir/install.sh" --role "$role" --print-crontab >/dev/null; then
+        fail "crontab pre-check failed for $candidate; source stays at $current"
+    fi
+fi
 rm -rf -- "$verify_dir"
 verify_dir=""
 
@@ -178,7 +183,14 @@ if [[ -n "$(git -C "$source_dir" status --porcelain)" ]]; then
 fi
 
 if [[ -n "$role" ]]; then
-    bash "$source_dir/install.sh" --role "$role"
+    if ! bash "$source_dir/install.sh" --role "$role"; then
+        if [[ "$current" != "$candidate" ]]; then
+            git -C "$source_dir" reset --hard "$current" ||
+                fail "install failed for $candidate and rollback to $current failed"
+            fail "install failed for $candidate; rolled back source to $current"
+        fi
+        fail "install failed for $candidate; source stays at $current"
+    fi
 fi
 
 state_next=$(mktemp "${deployed_file}.XXXXXXXX")
