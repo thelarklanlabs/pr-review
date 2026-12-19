@@ -66,14 +66,17 @@ mv -f -- "$install_dir/hosts/codex.env.bak" "$install_dir/hosts/codex.env"
 gemini_cron=$("$install_dir/install.sh" --role gemini --print-crontab)
 assert_contains "$gemini_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "gemini must run each minute"
 assert_contains "$gemini_cron" 'PR_REVIEW_GEMINI_DRIVER=agy' "gemini driver mismatch"
-assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_MODEL=gemini-4-hydrogen-medium' "gemini model mismatch"
+assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_MODEL=gemini-4-neon-medium' "gemini model mismatch"
 assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_EFFORT=""' "gemini effort should be empty"
+assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_MODEL=gemini-helium-medium' "gemini delta model mismatch"
+assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_EFFORT=""' "gemini delta effort should be empty"
 assert_contains "$gemini_cron" 'PR_REVIEW_GEMINI_FALLBACK_MODEL="gemini-4-hydrogen"' "gemini fallback model mismatch"
-[[ "$codex_cron" != *"_DELTA_"* && "$gemini_cron" != *"_DELTA_"* ]] || fail "unset delta options appeared in crontab"
-printf '\nPR_REVIEW_ANTIGRAVITY_DELTA_MODEL=delta-agy\n' >>"$install_dir/hosts/gemini.env"
-gemini_delta_cron=$("$install_dir/install.sh" --role gemini --print-crontab)
-assert_contains "$gemini_delta_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_MODEL=delta-agy' "gemini delta model missing"
-assert_contains "$gemini_delta_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_EFFORT=""' "gemini delta effort must clear"
+[[ "$codex_cron" != *"_DELTA_"* ]] || fail "unset delta options appeared in codex crontab"
+cp -- "$project_dir/hosts/gemini.env" "$install_dir/hosts/gemini.env.bak"
+grep -v '^PR_REVIEW_ANTIGRAVITY_DELTA_' "$install_dir/hosts/gemini.env.bak" >"$install_dir/hosts/gemini.env"
+gemini_no_delta_cron=$("$install_dir/install.sh" --role gemini --print-crontab)
+[[ "$gemini_no_delta_cron" != *"_DELTA_"* ]] || fail "unset delta options appeared in gemini crontab"
+mv -f -- "$install_dir/hosts/gemini.env.bak" "$install_dir/hosts/gemini.env"
 for cron in "$codex_cron" "$claude_cron" "$gemini_cron"; do
     assert_contains "$cron" 'PR_REVIEW_LABEL=bot-review' "bot cron line is missing the opt-in label"
     assert_contains "$cron" 'PR_REVIEW_COHORT=larkbot-codex,larkbot-claude,larkbot-gemini' "bot cron line is missing the review cohort"
