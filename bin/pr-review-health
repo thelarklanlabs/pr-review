@@ -144,7 +144,16 @@ check_updater() {
         if updater_active; then
             report OK updater "run in progress"
         else
-            report FAIL updater "updater exited before finishing"
+            last=$(grep -v '^[[:space:]]*$' "$log" | tail -n 1)
+            if [[ "$last" == *"already at verified commit"* || "$last" == *"verified and installed"* ]]; then
+                report OK updater "${last:0:120}"
+            elif [[ "$last" == *"update skipped"* ]]; then
+                report WARN updater "${last:0:120}"
+            elif [[ "$last" == *"updater started"* ]]; then
+                report FAIL updater "updater exited before finishing"
+            else
+                report FAIL updater "${last:0:160}"
+            fi
         fi
     elif [[ "$last" == *"update skipped"* ]]; then
         report WARN updater "${last:0:120}"
@@ -525,7 +534,9 @@ check_ruleset() {
             (if (.enforcement // "") != ($template.enforcement // "active") then
                 "enforcement is \(.enforcement // "missing"), expected \($template.enforcement // "active")"
              else empty end),
-            (if (.bypass_actors // []) != ($template.bypass_actors // []) then
+            (if (has("bypass_actors") | not) then
+                "bypass_actors not visible to this gh account (needs admin)"
+             elif (.bypass_actors // []) != ($template.bypass_actors // []) then
                 "bypass_actors is \((.bypass_actors // []) | tojson), expected \(( $template.bypass_actors // []) | tojson)"
              else empty end),
             (

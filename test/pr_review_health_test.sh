@@ -629,6 +629,12 @@ if FAKE_GH_RULESET_LIVE="$drift_bypass" run_health --check-ruleset thelarklanlab
 fi
 assert_contains "$output" 'bypass_actors' "bypass_actors drift reason missing"
 
+hidden_bypass=$(jq -c 'del(.bypass_actors)' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$hidden_bypass" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "missing bypass_actors field must fail closed instead of passing"
+fi
+assert_contains "$output" 'bypass_actors not visible to this gh account (needs admin)' "hidden bypass_actors reason missing"
+
 drift_pr=$(jq -c '.rules |= map(if .type == "pull_request" then .parameters.required_approving_review_count = 1 else . end)' <<<"$valid_ruleset_live")
 if FAKE_GH_RULESET_LIVE="$drift_pr" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
     fail "drifted pull_request parameter must fail"

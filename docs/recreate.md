@@ -32,8 +32,8 @@ It cannot confirm this for a user account. For a user account, confirm it yourse
 1. An organization (for example `thelarklanlabs`) where `thelarklan` is an owner.
 2. The bot accounts `larkbot-codex`, `larkbot-claude`, and `larkbot-gemini` as organization members.
 3. Four hosts (Proxmox CTs 103–106 or WSL distributions): `services` (account `thelarklan`) and one for each bot (`codex`, `claude`, `gemini`).
-4. On each distribution: `git`, `jq`, `curl`, `openssl`, `flock`, `shellcheck`, and `python3`.
-5. On each bot distribution: `gh` signed in as the bot, and the AI CLI signed in.
+4. On each host: `git`, `jq`, `curl`, `openssl`, `flock`, `shellcheck`, and `python3`.
+5. On each bot host: `gh` signed in as the bot, the AI CLI signed in, and the reproduction tools (`pytest`, `node`, `npm`, `pwsh`).
 
 ## 1. Create the GitHub App
 
