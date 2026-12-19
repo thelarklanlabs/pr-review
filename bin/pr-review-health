@@ -529,10 +529,23 @@ check_ruleset() {
     fi
 
     if ! drift=$(jq -r --slurpfile tpl "$template" --arg expected_app_id "$expected_app_id" '
+        def ref_scope:
+            {
+                include: ((.ref_name.include // []) | sort),
+                exclude: ((.ref_name.exclude // []) | sort)
+            };
         ($tpl[0]) as $template
+        | ($template.conditions // {} | ref_scope) as $want_scope
+        | (.conditions // {} | ref_scope) as $live_scope
         | [
+            (if (.target // "") != ($template.target // "branch") then
+                "target is \(.target // "missing"), expected \($template.target // "branch")"
+             else empty end),
             (if (.enforcement // "") != ($template.enforcement // "active") then
                 "enforcement is \(.enforcement // "missing"), expected \($template.enforcement // "active")"
+             else empty end),
+            (if $live_scope != $want_scope then
+                "conditions.ref_name is \($live_scope | tojson), expected \($want_scope | tojson)"
              else empty end),
             (if (has("bypass_actors") | not) then
                 "bypass_actors not visible to this gh account (needs admin)"
@@ -540,28 +553,28 @@ check_ruleset() {
                 "bypass_actors is \((.bypass_actors // []) | tojson), expected \(( $template.bypass_actors // []) | tojson)"
              else empty end),
             (
-                ([$template.rules[] | select(.type == "pull_request") | .parameters] | first // {}) as $want_pr
-                | ([.rules[]? | select(.type == "pull_request")] | first) as $live_pr
-                | if $live_pr == null then
-                    "missing pull_request rule"
+                . as $live_doc
+                | $template.rules[] as $want
+                | ([$live_doc.rules[]? | select(.type == $want.type)] | first) as $live_rule
+                | if $live_rule == null then
+                    "missing \($want.type) rule"
                   else
-                    ($want_pr | keys_unsorted[] as $k |
-                        if (($live_pr.parameters // {})[$k]) != $want_pr[$k] then
-                            "pull_request.\($k) is \((($live_pr.parameters // {})[$k]) | tojson), expected \($want_pr[$k] | tojson)"
-                        else empty end)
-                  end
-            ),
-            (
-                ([.rules[]? | select(.type == "required_status_checks")] | first) as $live_rsc
-                | if $live_rsc == null then
-                    "missing required_status_checks rule"
-                  else
-                    ([$live_rsc.parameters.required_status_checks[]? | select(.context == "bot-review-quorum")] | first) as $quorum
-                    | if $quorum == null then
-                        "missing required check bot-review-quorum"
-                      elif ($expected_app_id != "" and (($quorum.integration_id // "" | tostring) != $expected_app_id)) then
-                        "bot-review-quorum integration_id is \($quorum.integration_id // "none"), expected \($expected_app_id)"
-                      else empty end
+                    (
+                        (($want.parameters // {}) | keys_unsorted[] as $k |
+                            if ($want.type == "required_status_checks" and $k == "required_status_checks") then
+                                empty
+                            elif (($live_rule.parameters // {})[$k]) != $want.parameters[$k] then
+                                "\($want.type).\($k) is \((($live_rule.parameters // {})[$k]) | tojson), expected \($want.parameters[$k] | tojson)"
+                            else empty end),
+                        (if $want.type == "required_status_checks" then
+                            ([$live_rule.parameters.required_status_checks[]? | select(.context == "bot-review-quorum")] | first) as $quorum
+                            | if $quorum == null then
+                                "missing required check bot-review-quorum"
+                              elif ($expected_app_id != "" and (($quorum.integration_id // "" | tostring) != $expected_app_id)) then
+                                "bot-review-quorum integration_id is \($quorum.integration_id // "none"), expected \($expected_app_id)"
+                              else empty end
+                         else empty end)
+                    )
                   end
             )
           ]

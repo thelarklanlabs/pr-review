@@ -653,6 +653,48 @@ if FAKE_GH_RULESET_LIVE="$drift_missing_check" run_health --check-ruleset thelar
 fi
 assert_contains "$output" 'missing required check bot-review-quorum' "missing quorum check reason missing"
 
+drift_target=$(jq -c '.target = "tag"' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_target" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "wrong ruleset target must fail"
+fi
+assert_contains "$output" 'target is tag, expected branch' "wrong ruleset target reason missing"
+
+drift_include=$(jq -c '.conditions.ref_name.include = ["refs/heads/develop"]' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_include" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "retargeted branch include condition must fail"
+fi
+assert_contains "$output" 'conditions.ref_name' "branch include drift reason missing"
+
+drift_exclude=$(jq -c '.conditions.ref_name.exclude = ["~DEFAULT_BRANCH"]' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_exclude" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "drifted branch exclude condition must fail"
+fi
+assert_contains "$output" 'conditions.ref_name' "branch exclude drift reason missing"
+
+drift_no_deletion=$(jq -c '.rules |= map(select(.type != "deletion"))' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_no_deletion" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "missing deletion rule must fail"
+fi
+assert_contains "$output" 'missing deletion rule' "missing deletion rule reason missing"
+
+drift_no_nff=$(jq -c '.rules |= map(select(.type != "non_fast_forward"))' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_no_nff" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "missing non_fast_forward rule must fail"
+fi
+assert_contains "$output" 'missing non_fast_forward rule' "missing non_fast_forward rule reason missing"
+
+drift_strict=$(jq -c '.rules |= map(if .type == "required_status_checks" then .parameters.strict_required_status_checks_policy = false else . end)' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_strict" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "relaxed strict_required_status_checks_policy must fail"
+fi
+assert_contains "$output" 'required_status_checks.strict_required_status_checks_policy' "strict status-check drift reason missing"
+
+drift_create=$(jq -c '.rules |= map(if .type == "required_status_checks" then .parameters.do_not_enforce_on_create = true else . end)' <<<"$valid_ruleset_live")
+if FAKE_GH_RULESET_LIVE="$drift_create" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
+    fail "drifted do_not_enforce_on_create must fail"
+fi
+assert_contains "$output" 'required_status_checks.do_not_enforce_on_create' "do_not_enforce_on_create drift reason missing"
+
 if FAKE_GH_RULESET_LIST='[]' FAKE_GH_RULESET_LIVE="$valid_ruleset_live" run_health --check-ruleset thelarklanlabs/pr-review:5877283; then
     fail "missing main protection ruleset must fail"
 fi
