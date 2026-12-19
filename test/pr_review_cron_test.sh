@@ -7,6 +7,7 @@ trap 'rm -rf "$test_dir"' EXIT
 
 unset PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
     PR_REVIEW_LABEL PR_REVIEW_MAX_FOLLOWUPS PR_REVIEW_MAX_FAILURES \
+    PR_REVIEW_MAX_CR_ROUNDS PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT \
     PR_REVIEW_MAX_RATE_LIMIT_FAILURES PR_REVIEW_RETRY_BACKOFF_SECONDS \
     PR_REVIEW_RATE_LIMIT_BACKOFF_SECONDS PR_REVIEW_TIMEOUT PR_REVIEW_KILL_AFTER \
     PR_REVIEW_RUN_BUDGET_SECONDS PR_REVIEW_MIN_ITEM_BUDGET_SECONDS PR_REVIEW_ALERT_REDACT \
@@ -162,6 +163,11 @@ elif [[ "$1" == "api" && "$2" =~ ^/repos/([^/]+/[^/]+)/pulls/([0-9]+)$ ]]; then
     [[ -n "$row" ]] || exit 1
     IFS=$'\t' read -r _key head base_ref base_sha pr_state <<<"$row"
     printf '%s\n%s\n%s\nhttps://github.com/%s/pull/%s\n' "$head" "$base_ref" "$base_sha" "$repo" "$number"
+elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+/comments\?per_page=100$ ]]; then
+    [[ "${TELEMETRY_FETCH_FAIL:-0}" == 0 ]] || exit 8
+    printf '%s\n' '[{"path":"app.txt","original_line":50,"body":"Nit: update the README"}]'
+elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+$ ]]; then
+    printf '%s\n' '{"body":"- Fix token handling at app.txt:42-45\n- Duplicate app.txt:42\n\n### Non-blocking notes\n- Update tests at tests/check.sh:9"}'
 elif [[ "$1" == "api" && "$*" == */reviews* ]]; then
     if [[ -n "${BEFORE_REVIEWS_TSV:-}" && ! -e "${REVIEW_SUBMITTED:-/nonexistent}" ]]; then
         printf '%s\n' "$BEFORE_REVIEWS_TSV"
@@ -173,7 +179,7 @@ elif [[ "$1" == "api" && "$*" == */reviews* ]]; then
         if [[ -s "${REVIEW_SUBMITTED:-}" ]]; then
             confirm_sha=$(<"$REVIEW_SUBMITTED")
         fi
-        printf '102\t%s\t2026-08-26T12:00:00Z\tAPPROVED\n' "$confirm_sha"
+        printf '102\t%s\t2026-08-26T12:00:00Z\t%s\n' "$confirm_sha" "${CONFIRM_VERDICT:-APPROVED}"
     fi
 elif [[ "$1" == "api" && "$*" == */timeline* ]]; then
     if [[ -n "${TIMELINE_DISMISSED_TSV:-}" ]]; then
@@ -328,6 +334,65 @@ exec /usr/bin/timeout "$@"
 EOF
 chmod +x "$network_bin/timeout"
 
+# Exercise routing through cron and its provider CLI arguments.
+check_routing() {
+    local provider="$1" mode="$2" previous="$3" model="$4" effort="$5"
+    local routing_home="$test_dir/routing-$provider-$mode"
+    local baseline="$routing_home/.local/share/pr-review/work/prs/owner__repository__pr-7/review-baseline"
+    local before=""
+    if [[ -n "$previous" ]]; then
+        mkdir -p "$(dirname "$baseline")"
+        printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+        before=$(printf '101\t%s\t2026-08-26T10:00:00Z\tAPPROVED' "$previous")
+    fi
+    HOME="$routing_home" PATH="$fake_bin:$toolchain_bin:/usr/bin:/bin" \
+        PR_REVIEW_PATH="$fake_bin:$toolchain_bin:/usr/bin:/bin" PR_REVIEW_PROVIDER="$provider" \
+        PR_REVIEW_CODEX_BIN="$fake_bin/codex" PR_REVIEW_CLAUDE_BIN="$fake_bin/codex" \
+        PR_REVIEW_GEMINI_BIN="$fake_bin/codex" PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+        PR_REVIEW_CLAUDE_MODEL=opus PR_REVIEW_CLAUDE_EFFORT=medium \
+        PR_REVIEW_CLAUDE_DELTA_MODEL=sonnet PR_REVIEW_CLAUDE_DELTA_EFFORT=medium \
+        PR_REVIEW_CODEX_DELTA_MODEL=delta-codex PR_REVIEW_CODEX_DELTA_EFFORT=low \
+        PR_REVIEW_ANTIGRAVITY_DELTA_MODEL=delta-agy PR_REVIEW_ANTIGRAVITY_DELTA_EFFORT='' \
+        PR_REVIEW_ANTIGRAVITY_EFFORT=high PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+        PR_WATCH_ITEM=owner/repository#7 PR_META_FILE="$pr_meta_file" BEFORE_REVIEWS_TSV="$before" \
+        ACTIVE_HEAD_SHA="$routing_head" REVIEW_SUBMITTED="$test_dir/routing-marker-$provider-$mode" \
+        PROVIDER_ARGS="$test_dir/routing-args" "$project_dir/bin/pr-review-cron"
+    grep -Fq "Review mode: $mode" "$test_dir/routing-args" || fail "$provider did not enter $mode"
+    assert_arg_pair "$test_dir/routing-args" --model "$model" "$provider used the wrong model in $mode"
+    case "$provider" in
+        codex) assert_arg_pair "$test_dir/routing-args" --config "model_reasoning_effort=\"$effort\"" "wrong delta effort" ;;
+        claude) assert_arg_pair "$test_dir/routing-args" --effort "$effort" "wrong Claude effort" ;;
+        gemini) assert_no_arg "$test_dir/routing-args" --effort "empty delta effort did not clear primary effort" ;;
+    esac
+}
+
+routing_head="$repo_commit_a"
+CONFIRM_VERDICT=CHANGES_REQUESTED check_routing claude first-pass "" opus medium
+telemetry="$test_dir/routing-claude-first-pass/.local/state/pr-review/reviews.jsonl"
+[[ -f "$telemetry" && "$(stat -c %a "$telemetry")" == 600 ]] || fail "private telemetry log missing or unsafe"
+jq -se --arg head "$routing_head" '
+    length == 1 and (.[0] |
+    (keys == ["duration_s","effort","fallback","findings","head","mode","model","pr","provider","repo","round","ts","verdict"]) and
+    (.ts | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T")) and
+    .repo == "owner/repository" and .pr == 7 and .head == $head and
+    .mode == "first-pass" and .round == 1 and .provider == "claude" and
+    .model == "opus" and .effort == "medium" and .verdict == "CHANGES_REQUESTED" and
+    .duration_s >= 0 and (.duration_s | floor) == .duration_s and .fallback == false and
+    (.findings | sort_by(.line)) == [
+        {"severity":"advisory","category":"tests","file":"tests/check.sh","line":9},
+        {"severity":"blocking","category":"security","file":"app.txt","line":42},
+        {"severity":"advisory","category":"consistency","file":"app.txt","line":50}
+    ])
+' "$telemetry" >/dev/null || fail "incorrect telemetry schema or findings"
+TELEMETRY_FETCH_FAIL=1 check_routing claude same-head-followup "$repo_commit_a" sonnet medium
+failed_fetch_state="$test_dir/routing-claude-same-head-followup/.local/state/pr-review"
+jq -se 'length == 1 and .[0].findings == []' "$failed_fetch_state/reviews.jsonl" >/dev/null ||
+    fail "failed telemetry fetch did not record an empty findings list"
+grep -Fq 'confirmed review 102' "$failed_fetch_state/cron.log" || fail "telemetry fetch changed review confirmation"
+
+check_routing gemini same-head-followup "$repo_commit_a" delta-agy ""
+check_routing codex same-head-followup "$repo_commit_a" delta-codex low
+
 # 1. First-pass review on Codex: prepares bare repo cache + detached worktree and inlines pr-code-review skill.
 review_marker="$test_dir/review-submitted"
 provider_args="$test_dir/provider-args"
@@ -413,9 +478,8 @@ grep -Fq 'Non-blocking notes' "$provider_args" ||
     fail "review prompt does not put non-blocking findings in the approval"
 grep -Fq 'however rare the trigger' "$provider_args" ||
     fail "review prompt lets rarity override security, data-loss, or required-check impact"
-if grep -Fq '## Review rounds' "$provider_args"; then
-    fail "first-pass prompt includes the delta-only review-round scope limit"
-fi
+grep -Fq '## Review rounds' "$provider_args" ||
+    fail "SKILL.md review prompt does not include ## Review rounds"
 if grep -Fqx 'name: pr-code-review' "$provider_args"; then
     fail "YAML frontmatter leaked into inlined review prompt"
 fi
@@ -425,6 +489,10 @@ sed -i 's/^102/101/' "$(dirname "$expected_worktree")/review-baseline"
 # 2. Delta re-review after push-dismissed APPROVED: cleans dirty worktree, advances to commit_b, passes delta range.
 git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_b"
 sed -i "s|$repo_commit_a|$repo_commit_b|" "$pr_meta_file"
+routing_head="$repo_commit_b"
+check_routing claude delta-re-review "$repo_commit_a" sonnet medium
+check_routing gemini delta-re-review "$repo_commit_a" delta-agy ""
+check_routing codex delta-re-review "$repo_commit_a" delta-codex low
 printf 'stale untracked file\n' >"$expected_worktree/leftover.tmp"
 rm -- "$review_marker"
 
@@ -593,6 +661,8 @@ printf '101\tmain\t%s\n' "$repo_base_sha" >"$(dirname "$expected_worktree")/revi
 # 3. Rebased (force-pushed) PR falls back to rebased-re-review + FIRST-PASS.md.
 git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_c"
 sed -i "s|$repo_commit_b|$repo_commit_c|" "$pr_meta_file"
+routing_head="$repo_commit_c"
+check_routing claude rebased-re-review "$repo_commit_b" opus medium
 rm -- "$review_marker"
 
 HOME="$home_dir" \
@@ -614,6 +684,9 @@ PROVIDER_ARGS="$provider_args" \
 
 grep -Fq 'Review mode: rebased-re-review' "$provider_args" || fail "force-pushed PR did not fall back to rebased-re-review"
 grep -Fq '# First-pass review' "$provider_args" || fail "rebased-re-review did not inline FIRST-PASS.md"
+grep -Fq '## Review rounds' "$provider_args" || fail "rebased-re-review did not include ## Review rounds"
+grep -Fq 'Range-diff since prior review' "$provider_args" || fail "rebased-re-review did not include git range-diff"
+grep -Fq 'rebased pr commit' "$provider_args" || fail "rebased-re-review range-diff missed rebased commit"
 
 # 3b. A base branch renamed to a nested name still prepares the worktree.
 # Simulate a stale ref from an older cache that blocks refs/remotes/origin/main/v2.
@@ -1596,6 +1669,9 @@ for agy_mode in quota auth; do
         fail "agy $agy_mode fallback review was not confirmed"
     grep -Fq 'fallback=api-key' "$home_dir/.local/state/pr-review/cron.log" ||
         fail "agy $agy_mode did not log the fallback review marker"
+    jq -se 'last | .provider == "gemini" and .fallback and
+        .model == "gemini-test-pro" and .effort == ""' \
+        "$home_dir/.local/state/pr-review/reviews.jsonl" >/dev/null || fail "incorrect Gemini fallback telemetry"
     if grep -Fq 'gemini-fallback-test-key' "$home_dir/.local/state/pr-review/cron.log"; then
         fail "agy $agy_mode printed the fallback key in cron.log"
     fi
@@ -1663,6 +1739,9 @@ cat >"$reliability_provider" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "${CODEX_API_KEY:-primary}" >>"$RELIABILITY_DIR/provider-calls"
+if [[ -n "${PROVIDER_ARGS:-}" ]]; then
+    printf '%s\n' "$@" >"$PROVIDER_ARGS"
+fi
 if [[ -n "${FAKE_PROVIDER_END_EPOCH:-}" ]]; then
     printf '%s\n' "$FAKE_PROVIDER_END_EPOCH" >"$RELIABILITY_DIR/clock"
 fi
@@ -1869,11 +1948,393 @@ EOF
         fail "unprefixed agy sign-in stderr did not trigger auth alert"
 }
 
+commented_preserves_decisive_baseline() {
+    setup_reliability_poll commented-baseline
+    local baseline="$reliability_dir/work/prs/owner__repository__pr-7/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '100\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_b"
+
+    local before_rows
+    before_rows=$(printf '100\t%s\t2026-08-26T10:00:00Z\tCHANGES_REQUESTED\n101\t%s\t2026-08-26T10:30:00Z\tCOMMENTED' \
+        "$repo_commit_a" "$repo_commit_a")
+    run_reliability_poll owner/repository#7 confirmed \
+        BEFORE_REVIEWS_TSV="$before_rows" PROVIDER_ARGS="$reliability_dir/args"
+    grep -Fq 'Review mode: delta-re-review' "$reliability_dir/args" ||
+        fail "COMMENTED after CHANGES_REQUESTED reset review mode from delta-re-review"
+    grep -Fq "Primary diff range: $repo_commit_a..$repo_commit_b" "$reliability_dir/args" ||
+        fail "COMMENTED after CHANGES_REQUESTED lost prior decisive commit"
+    grep -Fq "id=100 state=CHANGES_REQUESTED commit=$repo_commit_a" "$reliability_dir/args" ||
+        fail "COMMENTED after CHANGES_REQUESTED overwrote prior decisive state"
+
+    rm -f -- "$reliability_dir/review"
+    printf '100\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    before_rows=$(printf '100\t%s\t2026-08-26T10:00:00Z\tDISMISSED\n101\t%s\t2026-08-26T10:30:00Z\tCOMMENTED' \
+        "$repo_commit_a" "$repo_commit_a")
+    run_reliability_poll owner/repository#7 confirmed \
+        BEFORE_REVIEWS_TSV="$before_rows" \
+        TIMELINE_DISMISSED_TSV="$(printf 'approved\t%s' "$repo_commit_b")" \
+        PROVIDER_ARGS="$reliability_dir/args-dismissed"
+    grep -Fq 'Review mode: delta-re-review' "$reliability_dir/args-dismissed" ||
+        fail "COMMENTED after push-dismissed APPROVED reset review mode from delta-re-review"
+    grep -Fq 'state=APPROVED (dismissed on push)' "$reliability_dir/args-dismissed" ||
+        fail "COMMENTED after push-dismissed APPROVED overwrote prior state"
+
+    git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_c"
+}
+
+commented_confirmation_guard() {
+    setup_reliability_poll commented-confirm
+    if run_reliability_poll owner/another#8 confirmed CONFIRM_VERDICT=COMMENTED; then
+        fail "COMMENTED review on first-pass was wrongly confirmed"
+    fi
+    if grep -Fq 'confirmed review 102' "$reliability_state/cron.log"; then
+        fail "COMMENTED review on first-pass logged confirmation"
+    fi
+    grep -Fq "owner/another#8 $another_head 1 " "$reliability_state/provider-failures" ||
+        fail "COMMENTED review on first-pass did not record a failure"
+
+    # Delta re-review also rejects COMMENTED confirmation.
+    setup_reliability_poll commented-confirm-delta
+    local baseline="$reliability_dir/work/prs/owner__repository__pr-7/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_b"
+    if run_reliability_poll owner/repository#7 confirmed CONFIRM_VERDICT=COMMENTED \
+        BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:00:00Z\tCHANGES_REQUESTED' "$repo_commit_a")"; then
+        git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_c"
+        fail "COMMENTED review on delta-re-review was wrongly confirmed"
+    fi
+
+    # Same-head-followup still confirms COMMENTED.
+    setup_reliability_poll commented-confirm-followup
+    baseline="$reliability_dir/work/prs/owner__repository__pr-7/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll owner/repository#7 confirmed CONFIRM_VERDICT=COMMENTED \
+        BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:00:00Z\tAPPROVED' "$repo_commit_b")"
+    grep -Fq "confirmed review 102 for owner/repository#7 at $repo_commit_b" "$reliability_state/cron.log" || {
+        git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_c"
+        fail "COMMENTED review on same-head-followup failed confirmation"
+    }
+    git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_c"
+}
+
+clean_base_merge_fast_path() {
+    setup_reliability_poll clean-base-merge
+    local cm_remotes="$reliability_dir/remotes"
+    local cm_bare="$cm_remotes/owner/cleanmerge.git"
+    local cm_work="$reliability_dir/seed"
+    mkdir -p "$cm_remotes/owner"
+    git init -q --bare "$cm_bare"
+    git init -q -b main "$cm_work"
+    git -C "$cm_work" config user.email "test@example.com"
+    git -C "$cm_work" config user.name "Test User"
+    printf 'shared base\n' >"$cm_work/shared.txt"
+    printf 'pr base\n' >"$cm_work/pr.txt"
+    git -C "$cm_work" add shared.txt pr.txt
+    git -C "$cm_work" commit -q -m "base"
+    local base1
+    base1=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" remote add origin "$cm_bare"
+    git -C "$cm_work" push -q origin main
+
+    git -C "$cm_work" checkout -q -b pr-branch
+    printf 'pr feature\n' >>"$cm_work/pr.txt"
+    git -C "$cm_work" add pr.txt
+    git -C "$cm_work" commit -q -m "pr feature"
+    local commit_a
+    commit_a=$(git -C "$cm_work" rev-parse HEAD)
+
+    # Advance main cleanly on a disjoint file.
+    git -C "$cm_work" checkout -q main
+    printf 'main disjoint\n' >"$cm_work/main-only.txt"
+    git -C "$cm_work" add main-only.txt
+    git -C "$cm_work" commit -q -m "advance main cleanly"
+    local base2
+    base2=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" push -q origin main
+
+    # 1) Clean merge commit.
+    git -C "$cm_work" checkout -q --detach "$commit_a"
+    git -C "$cm_work" merge -q --no-edit "$base2"
+    local clean_merge_sha
+    clean_merge_sha=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" push -q origin HEAD:refs/pull/15/head
+
+    # 2) Dirty merge commit (evil merge with extra edit during merge).
+    git -C "$cm_work" checkout -q --detach "$commit_a"
+    git -C "$cm_work" merge -q --no-commit "$base2" >/dev/null
+    printf 'sneaky edit during merge\n' >>"$cm_work/pr.txt"
+    git -C "$cm_work" add pr.txt
+    git -C "$cm_work" commit -q -m "merge with manual edit"
+    local dirty_merge_sha
+    dirty_merge_sha=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" push -q origin HEAD:refs/heads/dirty-merge
+
+    # 3) Clean merge plus extra PR commit.
+    git -C "$cm_work" checkout -q --detach "$clean_merge_sha"
+    printf 'follow-up pr edit\n' >>"$cm_work/pr.txt"
+    git -C "$cm_work" add pr.txt
+    git -C "$cm_work" commit -q -m "extra pr commit after merge"
+    local extra_commit_sha
+    extra_commit_sha=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" push -q origin HEAD:refs/heads/extra-commit
+
+    local baseline="$reliability_dir/work/prs/owner__cleanmerge__pr-15/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '101\tmain\t%s\n' "$base1" >"$baseline"
+    printf 'owner/cleanmerge#15\t%s\tmain\t%s\tOPEN\n' "$clean_merge_sha" "$base2" >"$reliability_dir/pr-meta.tsv"
+
+    # Case 1: Clean base merge after APPROVED routes Codex to low effort and notes clean merge.
+    run_reliability_poll owner/cleanmerge#15 confirmed \
+        PR_REVIEW_GIT_BASE_URL="file://$cm_remotes" \
+        PR_REVIEW_CODEX_EFFORT=medium PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low \
+        BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:00:00Z\tAPPROVED' "$commit_a")" \
+        PROVIDER_ARGS="$reliability_dir/clean-args"
+    grep -Fq 'Clean base-branch merge detected: git show --remerge-diff is empty' "$reliability_dir/clean-args" ||
+        fail "clean base merge was not noted in delta_summary"
+    assert_arg_pair "$reliability_dir/clean-args" --config 'model_reasoning_effort="low"' \
+        "clean base merge did not route Codex to PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT"
+
+    # Case 2: Clean base merge after push-dismissed APPROVED also uses low effort.
+    rm -f -- "$reliability_dir/review"
+    printf '101\tmain\t%s\n' "$base1" >"$baseline"
+    run_reliability_poll owner/cleanmerge#15 confirmed \
+        PR_REVIEW_GIT_BASE_URL="file://$cm_remotes" \
+        PR_REVIEW_CODEX_EFFORT=medium PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low \
+        BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:00:00Z\tDISMISSED' "$commit_a")" \
+        TIMELINE_DISMISSED_TSV="$(printf 'approved\t%s' "$clean_merge_sha")" \
+        PROVIDER_ARGS="$reliability_dir/clean-dismissed-args"
+    grep -Fq 'Clean base-branch merge detected: git show --remerge-diff is empty' "$reliability_dir/clean-dismissed-args" ||
+        fail "clean base merge after push-dismissed approval was not detected"
+    assert_arg_pair "$reliability_dir/clean-dismissed-args" --config 'model_reasoning_effort="low"' \
+        "clean base merge after push-dismissed approval did not use low effort"
+
+    # Case 3: Merge with manual/conflict edit keeps normal effort.
+    rm -f -- "$reliability_dir/review"
+    git -C "$cm_bare" update-ref refs/pull/15/head "$dirty_merge_sha"
+    printf '101\tmain\t%s\n' "$base1" >"$baseline"
+    printf 'owner/cleanmerge#15\t%s\tmain\t%s\tOPEN\n' "$dirty_merge_sha" "$base2" >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll owner/cleanmerge#15 confirmed \
+        PR_REVIEW_GIT_BASE_URL="file://$cm_remotes" \
+        PR_REVIEW_CODEX_EFFORT=medium PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low \
+        BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:00:00Z\tAPPROVED' "$commit_a")" \
+        PROVIDER_ARGS="$reliability_dir/dirty-args"
+    if grep -Fq 'Clean base-branch merge detected' "$reliability_dir/dirty-args"; then
+        fail "merge with manual edits was misclassified as a clean base merge"
+    fi
+    assert_arg_pair "$reliability_dir/dirty-args" --config 'model_reasoning_effort="medium"' \
+        "merge with manual edits did not keep normal Codex effort"
+
+    # Case 4: Merge plus extra PR commit keeps normal effort.
+    rm -f -- "$reliability_dir/review"
+    git -C "$cm_bare" update-ref refs/pull/15/head "$extra_commit_sha"
+    printf '101\tmain\t%s\n' "$base1" >"$baseline"
+    printf 'owner/cleanmerge#15\t%s\tmain\t%s\tOPEN\n' "$extra_commit_sha" "$base2" >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll owner/cleanmerge#15 confirmed \
+        PR_REVIEW_GIT_BASE_URL="file://$cm_remotes" \
+        PR_REVIEW_CODEX_EFFORT=medium PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low \
+        BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:00:00Z\tAPPROVED' "$commit_a")" \
+        PROVIDER_ARGS="$reliability_dir/extra-args"
+    if grep -Fq 'Clean base-branch merge detected' "$reliability_dir/extra-args"; then
+        fail "merge with extra PR commit was misclassified as a clean base merge"
+    fi
+    assert_arg_pair "$reliability_dir/extra-args" --config 'model_reasoning_effort="medium"' \
+        "merge with extra PR commit did not keep normal Codex effort"
+
+    # Case 5: Clean merge after CHANGES_REQUESTED keeps normal effort.
+    rm -f -- "$reliability_dir/review"
+    git -C "$cm_bare" update-ref refs/pull/15/head "$clean_merge_sha"
+    printf '101\tmain\t%s\n' "$base1" >"$baseline"
+    printf 'owner/cleanmerge#15\t%s\tmain\t%s\tOPEN\n' "$clean_merge_sha" "$base2" >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll owner/cleanmerge#15 confirmed \
+        PR_REVIEW_GIT_BASE_URL="file://$cm_remotes" \
+        PR_REVIEW_CODEX_EFFORT=medium PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low \
+        BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:00:00Z\tCHANGES_REQUESTED' "$commit_a")" \
+        PROVIDER_ARGS="$reliability_dir/cr-merge-args"
+    if grep -Fq 'Clean base-branch merge detected' "$reliability_dir/cr-merge-args"; then
+        fail "clean merge after CHANGES_REQUESTED triggered clean-merge fast path"
+    fi
+    assert_arg_pair "$reliability_dir/cr-merge-args" --config 'model_reasoning_effort="medium"' \
+        "clean merge after CHANGES_REQUESTED did not keep normal Codex effort"
+
+    # Case 6: Octopus merge (>2 parents) with manual edit must NOT qualify as clean base merge.
+    git -C "$cm_work" checkout -q -b base-side "$base1"
+    printf 'side base line\n' >"$cm_work/side.txt"
+    git -C "$cm_work" add side.txt
+    git -C "$cm_work" commit -q -m "side base commit"
+    local base_side
+    base_side=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" checkout -q main
+    git -C "$cm_work" merge -q --no-edit "$base_side"
+    local base3
+    base3=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" push -q origin main
+    git -C "$cm_work" checkout -q --detach "$commit_a"
+    git -C "$cm_work" merge -q --no-commit "$base2" "$base_side"
+    printf 'sneaky octopus edit\n' >>"$cm_work/pr.txt"
+    git -C "$cm_work" add pr.txt
+    git -C "$cm_work" commit -q -m "octopus merge with manual edit"
+    local octopus_sha
+    octopus_sha=$(git -C "$cm_work" rev-parse HEAD)
+    git -C "$cm_work" push -q origin HEAD:refs/heads/octopus-merge
+    git -C "$cm_bare" update-ref refs/pull/15/head "$octopus_sha"
+    rm -f -- "$reliability_dir/review"
+    printf '101\tmain\t%s\n' "$base1" >"$baseline"
+    printf 'owner/cleanmerge#15\t%s\tmain\t%s\tOPEN\n' "$octopus_sha" "$base3" >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll owner/cleanmerge#15 confirmed \
+        PR_REVIEW_GIT_BASE_URL="file://$cm_remotes" \
+        PR_REVIEW_CODEX_EFFORT=medium PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low \
+        BEFORE_REVIEWS_TSV="$(printf '101\t%s\t2026-08-26T10:00:00Z\tAPPROVED' "$commit_a")" \
+        PROVIDER_ARGS="$reliability_dir/octopus-args"
+    if grep -Fq 'Clean base-branch merge detected' "$reliability_dir/octopus-args"; then
+        fail "octopus merge (>2 parents) was misclassified as a clean base merge"
+    fi
+    assert_arg_pair "$reliability_dir/octopus-args" --config 'model_reasoning_effort="medium"' \
+        "octopus merge (>2 parents) did not keep normal Codex effort"
+}
+
+max_cr_rounds_escalation() {
+    local bad_val status
+    for bad_val in -1 abc 01; do
+        status=0
+        HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_MAX_CR_ROUNDS="$bad_val" \
+            "$project_dir/bin/pr-review-cron" 2>"$test_dir/bad-max-cr.err" || status=$?
+        [[ "$status" -eq 2 ]] || fail "invalid PR_REVIEW_MAX_CR_ROUNDS=$bad_val exited $status instead of 2"
+        grep -Fq 'PR_REVIEW_MAX_CR_ROUNDS' "$test_dir/bad-max-cr.err" ||
+            fail "invalid PR_REVIEW_MAX_CR_ROUNDS=$bad_val omitted diagnostic"
+    done
+
+    setup_reliability_poll max-cr-rounds
+    local baseline="$reliability_dir/work/prs/owner__repository__pr-7/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_b"
+
+    local three_cr_rows
+    three_cr_rows=$(printf '%s\n' \
+        "$(printf '98\t%s\t2026-08-26T08:00:00Z\tCHANGES_REQUESTED' "$repo_base_sha")" \
+        "$(printf '99\t%s\t2026-08-26T09:00:00Z\tCHANGES_REQUESTED' "$repo_commit_c")" \
+        "$(printf '101\t%s\t2026-08-26T10:00:00Z\tCHANGES_REQUESTED' "$repo_commit_a")")
+
+    run_reliability_poll owner/repository#7 confirmed PR_WATCH_RECORD_STATE=1 \
+        BEFORE_REVIEWS_TSV="$three_cr_rows"
+    [[ ! -e "$reliability_dir/provider-calls" ]] || fail "provider ran despite 3 consecutive CR rounds"
+    grep -Fqx "$(printf 'owner/repository#7\t%s\tmax-cr-rounds' "$repo_commit_b")" \
+        "$reliability_state/escalations.state" || fail "max-cr-rounds escalation was not recorded"
+    grep -Fq 'create:' "$reliability_dir/alert.log" || fail "max-cr-rounds did not emit a health alert"
+    grep -Fq 'Escalated for human adjudication after 3 consecutive change-request rounds' \
+        "$reliability_dir/alert.log" || fail "max-cr-rounds alert message mismatch"
+    grep -Fq 'owner/repository#7 ' "$reliability_state/pr-watch.seen" ||
+        fail "max-cr-rounds did not commit watcher state"
+
+    # Unchanged-head second poll (emitted again by real pr-watch) stays paused without re-escalating or creating worktrees.
+    rm -rf -- "$reliability_dir/work/prs/owner__repository__pr-7"
+    local alert_count_before
+    alert_count_before=$(wc -l <"$reliability_dir/alert.log")
+    run_reliability_poll owner/repository#7 confirmed BEFORE_REVIEWS_TSV="$three_cr_rows"
+    [[ ! -e "$reliability_dir/provider-calls" ]] || fail "provider ran on unchanged-head second poll after max-cr-rounds"
+    [[ ! -d "$reliability_dir/work/prs/owner__repository__pr-7" ]] ||
+        fail "unchanged-head second poll prepared worktree after max-cr-rounds"
+    [[ "$(wc -l <"$reliability_dir/alert.log")" == "$alert_count_before" ]] ||
+        fail "unchanged-head second poll re-emitted alert after max-cr-rounds"
+    grep -Fq 'remains escalated for human adjudication' "$reliability_state/cron.log" ||
+        fail "unchanged-head second poll did not log remains escalated"
+
+    # Empty poll (even after head advances) keeps max-cr-rounds open until PR closes/merges or review confirms.
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_c" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll '' unused
+    jq -e 'length == 1' "$reliability_dir/open-alert.json" >/dev/null ||
+        fail "max-cr-rounds health alert closed prematurely while PR remained open"
+    grep -Fq 'max-cr-rounds' "$reliability_state/escalations.state" ||
+        fail "reconcile_escalations dropped max-cr-rounds while PR remained open"
+
+    # Merging the PR clears max-cr-rounds and closes the alert.
+    printf 'owner/repository#7\t%s\tmain\t%s\tMERGED\n' "$repo_commit_c" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll '' unused
+    [[ ! -s "$reliability_state/escalations.state" ]] ||
+        fail "merging PR did not clear max-cr-rounds escalation"
+    grep -Fq 'close:' "$reliability_dir/alert.log" ||
+        fail "merging PR did not close max-cr-rounds health alert"
+
+    # Redacted alert hides PR identifier.
+    setup_reliability_poll max-cr-redacted
+    baseline="$reliability_dir/work/prs/owner__repository__pr-7/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll owner/repository#7 confirmed PR_REVIEW_ALERT_REDACT=1 \
+        BEFORE_REVIEWS_TSV="$three_cr_rows"
+    grep -Fq 'create:' "$reliability_dir/alert.log" || fail "redacted max-cr-rounds alert was not created"
+    if grep -Eq 'owner/repository|#7' "$reliability_dir/alert.log"; then
+        fail "redacted max-cr-rounds alert exposed PR identifier"
+    fi
+
+    # same-head-followup at 3 CR rounds still invokes the provider.
+    setup_reliability_poll max-cr-followup
+    baseline="$reliability_dir/work/prs/owner__repository__pr-7/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    local three_cr_same_head
+    three_cr_same_head=$(printf '%s\n' \
+        "$(printf '98\t%s\t2026-08-26T08:00:00Z\tCHANGES_REQUESTED' "$repo_base_sha")" \
+        "$(printf '99\t%s\t2026-08-26T09:00:00Z\tCHANGES_REQUESTED' "$repo_commit_a")" \
+        "$(printf '101\t%s\t2026-08-26T10:00:00Z\tCHANGES_REQUESTED' "$repo_commit_b")")
+    run_reliability_poll owner/repository#7 confirmed BEFORE_REVIEWS_TSV="$three_cr_same_head"
+    [[ -s "$reliability_dir/provider-calls" ]] || fail "same-head-followup was wrongly blocked by max-cr-rounds"
+
+    # Intervening APPROVED review resets the consecutive CR counter (CR -> CR -> APPROVED -> CR must NOT escalate).
+    setup_reliability_poll max-cr-reset-after-approve
+    baseline="$reliability_dir/work/prs/owner__repository__pr-7/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    local reset_cr_rows
+    reset_cr_rows=$(printf '%s\n' \
+        "$(printf '97\t%s\t2026-08-26T07:00:00Z\tCHANGES_REQUESTED' "$repo_base_sha")" \
+        "$(printf '98\t%s\t2026-08-26T08:00:00Z\tCHANGES_REQUESTED' "$repo_commit_c")" \
+        "$(printf '99\t%s\t2026-08-26T09:00:00Z\tAPPROVED' "$repo_commit_c")" \
+        "$(printf '101\t%s\t2026-08-26T10:00:00Z\tCHANGES_REQUESTED' "$repo_commit_a")")
+    run_reliability_poll owner/repository#7 confirmed BEFORE_REVIEWS_TSV="$reset_cr_rows"
+    [[ -s "$reliability_dir/provider-calls" ]] ||
+        fail "intervening APPROVED review did not reset consecutive CR escalation count"
+
+    # PR_REVIEW_MAX_CR_ROUNDS=0 disables escalation.
+    setup_reliability_poll max-cr-disabled
+    baseline="$reliability_dir/work/prs/owner__repository__pr-7/review-baseline"
+    mkdir -p "$(dirname "$baseline")"
+    printf '101\tmain\t%s\n' "$repo_base_sha" >"$baseline"
+    printf 'owner/repository#7\t%s\tmain\t%s\tOPEN\n' "$repo_commit_b" "$repo_base_sha" \
+        >"$reliability_dir/pr-meta.tsv"
+    run_reliability_poll owner/repository#7 confirmed PR_REVIEW_MAX_CR_ROUNDS=0 \
+        BEFORE_REVIEWS_TSV="$three_cr_rows"
+    [[ -s "$reliability_dir/provider-calls" ]] || fail "PR_REVIEW_MAX_CR_ROUNDS=0 did not disable escalation"
+
+    git -C "$remotes_root/owner/repository.git" update-ref refs/pull/7/head "$repo_commit_c"
+}
+
 reliability_failures=0
 set +e
 for reliability_case in watch_escalation_lifecycle failure_escalation_lifecycle scoped_auth_diagnostics \
     redacted_health_alert batch_budget_deferral fallback_budget_deferral \
-    budget_clamp_and_validation agy_unprefixed_signin_stderr; do
+    budget_clamp_and_validation agy_unprefixed_signin_stderr \
+    commented_preserves_decisive_baseline commented_confirmation_guard \
+    clean_base_merge_fast_path max_cr_rounds_escalation; do
     (set -e; "$reliability_case")
     reliability_failures=$((reliability_failures + ($? != 0)))
 done

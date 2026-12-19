@@ -92,11 +92,19 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 
 ## Default reviewer models
 
-| Role | Provider | Model | Reasoning or effort option |
+| Role | Provider | First-pass model and effort | Delta model and effort |
 | --- | --- | --- | --- |
-| `codex` | `codex` | `gpt-6.1-terra` | `PR_REVIEW_CODEX_EFFORT=medium` |
-| `claude` | `claude` | `sonnet` | `PR_REVIEW_CLAUDE_EFFORT=medium` |
-| `gemini` | `agy` | `gemini-4-hydrogen-medium` | In the model name. `--effort` is omitted. |
+| `codex` | `codex` | `gpt-6.1-terra` / `medium` | `gpt-6.1-terra` / `medium` |
+| `claude` | `claude` | `opus` / `medium` | `sonnet` / `medium` |
+| `gemini` | `agy` | `gemini-4-hydrogen-medium` / model default | `gemini-4-hydrogen-medium` / model default |
+
+Rebased reviews use the first-pass settings. Same-head follow-ups use the delta settings.
+Set the optional `_DELTA_MODEL` and `_DELTA_EFFORT` overrides in the applicable host config.
+The override prefixes are `PR_REVIEW_CODEX`, `PR_REVIEW_CLAUDE`, and `PR_REVIEW_ANTIGRAVITY`.
+
+A 10-PR offline replay compared two model tiers at two effort levels.
+If weekly quota falls below 20%, revert the upgraded first-pass tier to its prior setting.
+Keep fallback API spending within $25 per month.
 
 Set `PR_REVIEW_ALERT_REPO=thelarklanlabs/pr-review` to open or update one health issue on escalations or auth failures.
 Store optional unattended tokens (such as `CLAUDE_CODE_OAUTH_TOKEN`) in `~/.config/pr-review/provider.env` with mode `600`.
@@ -110,6 +118,35 @@ The review agents run shell commands as the bot user, so they can read every key
 This applies to the `gh` token and to both fallback keys.
 Redaction removes the fallback keys from the shell environment, but it is not a security boundary.
 To limit the effect of a leaked key, restrict each fallback key to its API and give its project a budget cap.
+
+## Private review metrics
+
+Cron appends finding metadata to `~/.local/state/pr-review/reviews.jsonl` with mode `600`.
+It records the model and effort that produced the confirmed review.
+The round is one plus the number of distinct heads with earlier change requests from that reviewer.
+The log includes finding paths and line numbers. It omits the review text.
+
+Run `scripts/review-metrics.py --fetch-github --redact-private` to collect from the three reviewer hosts and query GitHub.
+Use repeatable `--ssh-host` and `--input` options to select hosts and local logs.
+Use `--output-dir` to change the default output path of `~/.local/state/pr-review/metrics`.
+The collector creates new output directories with mode `700`. The JSON and Markdown reports have mode `600`.
+Redaction aliases private names and masks PR numbers. Use `--private-repo OWNER/REPO` to supply additional private names.
+Keep the reports private. They contain finding metadata even with redaction enabled.
+
+For offline replay, pass `--input PATH --pr-data PATH`.
+The PR data file is a JSON object with a `prs` array.
+Each entry has `repo`, `pr`, and `state` fields. Use `MERGED` or `CLOSED` for closed PRs.
+Set `private` to `true` for a private repository.
+List commits in PR order, including the reviewed head.
+Each commit has a `sha` and a `files` array with GitHub-style `filename` and unified `patch` fields.
+Use `committed_at` timestamps with `approved_at` or `merged_at` to bound the history.
+Optional `waivers` entries have `bot` and `head` fields.
+A matching `quorum_events` entry with `event` set to `waived` also counts.
+
+The report classifies findings as abandoned, waived, fixed, or unresolved.
+A fix requires a later patch hunk within five lines of the finding in the same file.
+The overlap is a replay heuristic. Missing commits or patches can leave findings unresolved.
+Compare approval rates, duration, fallback use, and finding outcomes before changing a model tier.
 
 ## Quorum deployment
 

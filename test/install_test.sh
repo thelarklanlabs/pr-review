@@ -30,6 +30,7 @@ codex_cron=$("$install_dir/install.sh" --role codex --print-crontab)
 assert_contains "$codex_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "codex must run each minute"
 assert_contains "$codex_cron" 'PR_REVIEW_CODEX_MODEL=gpt-6.1-terra' "codex model mismatch"
 assert_contains "$codex_cron" 'PR_REVIEW_CODEX_EFFORT=medium' "codex effort mismatch"
+assert_contains "$codex_cron" 'PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low' "codex clean-merge effort mismatch"
 assert_contains "$codex_cron" "$install_dir/bin/pr-review-cron" "codex runner path mismatch"
 assert_contains "$codex_cron" '19 * * * * ' "codex updater schedule missing"
 assert_contains "$codex_cron" "$install_dir/bin/pr-review-update" "codex updater path mismatch"
@@ -37,9 +38,30 @@ assert_contains "$codex_cron" 'PR_REVIEW_OWNER=thelarklan,thelarklanlabs' "codex
 
 claude_cron=$("$install_dir/install.sh" --role claude --print-crontab)
 assert_contains "$claude_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "claude must run each minute"
-assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_MODEL=sonnet' "claude model mismatch"
+assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_MODEL=opus' "claude model mismatch"
 assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_EFFORT=medium' "claude effort mismatch"
 assert_contains "$claude_cron" 'PR_REVIEW_PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"' "claude PATH missing"
+
+assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_MODEL=sonnet' "claude delta model mismatch"
+assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_EFFORT=medium' "claude delta effort mismatch"
+
+for invalid in 'two words' 'opus;false'; do
+    printf '\nPR_REVIEW_CLAUDE_DELTA_MODEL=%q\n' "$invalid" >>"$install_dir/hosts/claude.env"
+    if "$install_dir/install.sh" --role claude --print-crontab >"$test_dir/invalid.out" 2>"$test_dir/invalid.err"; then
+        fail "installer accepted an unsafe delta model"
+    fi
+    grep -Fq PR_REVIEW_CLAUDE_DELTA_MODEL "$test_dir/invalid.err" || fail "missing delta model diagnostic"
+    [[ ! -s "$test_dir/invalid.out" ]] || fail "installer rendered an unsafe crontab"
+done
+
+cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env.bak"
+printf '\nPR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=%q\n' 'low;false' >>"$install_dir/hosts/codex.env"
+if "$install_dir/install.sh" --role codex --print-crontab >"$test_dir/invalid-cm.out" 2>"$test_dir/invalid-cm.err"; then
+    fail "installer accepted an unsafe clean-merge effort"
+fi
+grep -Fq PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT "$test_dir/invalid-cm.err" || fail "missing clean-merge effort diagnostic"
+[[ ! -s "$test_dir/invalid-cm.out" ]] || fail "installer rendered an unsafe clean-merge crontab"
+mv -f -- "$install_dir/hosts/codex.env.bak" "$install_dir/hosts/codex.env"
 
 gemini_cron=$("$install_dir/install.sh" --role gemini --print-crontab)
 assert_contains "$gemini_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "gemini must run each minute"
@@ -47,6 +69,11 @@ assert_contains "$gemini_cron" 'PR_REVIEW_GEMINI_DRIVER=agy' "gemini driver mism
 assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_MODEL=gemini-4-hydrogen-medium' "gemini model mismatch"
 assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_EFFORT=""' "gemini effort should be empty"
 assert_contains "$gemini_cron" 'PR_REVIEW_GEMINI_FALLBACK_MODEL="gemini-4-hydrogen"' "gemini fallback model mismatch"
+[[ "$codex_cron" != *"_DELTA_"* && "$gemini_cron" != *"_DELTA_"* ]] || fail "unset delta options appeared in crontab"
+printf '\nPR_REVIEW_ANTIGRAVITY_DELTA_MODEL=delta-agy\n' >>"$install_dir/hosts/gemini.env"
+gemini_delta_cron=$("$install_dir/install.sh" --role gemini --print-crontab)
+assert_contains "$gemini_delta_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_MODEL=delta-agy' "gemini delta model missing"
+assert_contains "$gemini_delta_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_EFFORT=""' "gemini delta effort must clear"
 for cron in "$codex_cron" "$claude_cron" "$gemini_cron"; do
     assert_contains "$cron" 'PR_REVIEW_LABEL=bot-review' "bot cron line is missing the opt-in label"
     assert_contains "$cron" 'PR_REVIEW_COHORT=larkbot-codex,larkbot-claude,larkbot-gemini' "bot cron line is missing the review cohort"

@@ -58,6 +58,12 @@ if [[ ! "$max_rate_limit_failures" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 
+max_cr_rounds="${PR_REVIEW_MAX_CR_ROUNDS:-3}"
+if [[ ! "$max_cr_rounds" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_MAX_CR_ROUNDS must be a non-negative integer\n' >&2
+    exit 2
+fi
+
 retry_backoff="${PR_REVIEW_RETRY_BACKOFF_SECONDS:-900}"
 if [[ ! "$retry_backoff" =~ ^(0|[1-9][0-9]*)$ ]]; then
     printf 'pr-review-cron: PR_REVIEW_RETRY_BACKOFF_SECONDS must be a non-negative integer\n' >&2
@@ -161,6 +167,7 @@ work_root="${PR_REVIEW_WORK_ROOT:-$HOME/.local/share/pr-review/work}"
 repos_root="$work_root/repos"
 prs_root="$work_root/prs"
 log_file="$state_dir/cron.log"
+reviews_log_file="$state_dir/reviews.jsonl"
 state_file="$state_dir/pr-watch.seen"
 failure_file="$state_dir/provider-failures"
 escalation_file="$state_dir/escalations.state"
@@ -327,6 +334,15 @@ write_escalation_state() {
     mv -f -- "$escalation_next" "$escalation_file"
 }
 
+has_escalation_record() {
+    local item="$1" head="$2" reason="$3"
+    [[ -s "$escalation_file" ]] || return 1
+    awk -F '\t' -v item="$item" -v head="$head" -v reason="$reason" '
+        $1 == item && $2 == head && $3 == reason { found = 1; exit }
+        END { exit !found }
+    ' "$escalation_file"
+}
+
 reconcile_escalations() {
     local item head reason metadata pr_state pr_head
     active_escalations=0
@@ -339,7 +355,7 @@ reconcile_escalations() {
                 --jq '[.state, .headRefOid] | @tsv' </dev/null); then
             IFS=$'\t' read -r pr_state pr_head <<<"$metadata"
             if [[ "$pr_state" == MERGED || "$pr_state" == CLOSED ||
-                ( -n "$head" && "$head" != - && -n "$pr_head" && "$pr_head" != "$head" ) ]]; then
+                ( "$reason" != "max-cr-rounds" && -n "$head" && "$head" != - && -n "$pr_head" && "$pr_head" != "$head" ) ]]; then
                 continue
             fi
         fi
@@ -380,8 +396,11 @@ inspect_reviewer_state() {
     local rows review_id commit submitted state
     local active_id="" active_commit="" active_time="" active_state=""
     local decisive_id="" decisive_commit="" decisive_time="" decisive_state=""
+    local reset_id="" reset_time=""
     local prior_id="" prior_commit="" prior_state="" push_status=0
-    local -A change_request_commits=()
+    local cr_event cr_submitted cr_id cr_commit
+    local -a cr_events=()
+    local -A change_request_commits=() consecutive_cr_commits=()
 
     rows=$(network_call gh api --paginate "/repos/$repo/pulls/$number/reviews?per_page=100" \
         --jq ".[] | select(((.user.login // \"\") | ascii_downcase) == \"${reviewer,,}\") | [((.id // 0) | tostring), (if (.commit_id // \"\") == \"\" then \"-\" else .commit_id end), (if (.submitted_at // \"\") == \"\" then \"-\" else .submitted_at end), (if (.state // \"\") == \"\" then \"-\" else (.state | ascii_upcase) end)] | @tsv") || return 1
@@ -393,6 +412,11 @@ inspect_reviewer_state() {
         [[ -n "$review_id" && "$review_id" != "0" ]] || continue
         if [[ "$state" == "CHANGES_REQUESTED" ]]; then
             change_request_commits["${commit:-review-$review_id}"]=1
+            cr_events+=("$submitted"$'\t'"$review_id"$'\t'"${commit:-review-$review_id}")
+        elif [[ "$state" == "APPROVED" || "$state" == "DISMISSED" ]] &&
+            is_newer_review "$submitted" "$review_id" "$reset_time" "$reset_id"; then
+            reset_id="$review_id"
+            reset_time="$submitted"
         fi
         if [[ "$state" != "DISMISSED" ]] &&
             is_newer_review "$submitted" "$review_id" "$active_time" "$active_id"; then
@@ -410,9 +434,15 @@ inspect_reviewer_state() {
         fi
     done <<<"$rows"
 
+    for cr_event in "${cr_events[@]}"; do
+        IFS=$'\t' read -r cr_submitted cr_id cr_commit <<<"$cr_event"
+        if [[ -z "$reset_id" ]] || is_newer_review "$cr_submitted" "$cr_id" "$reset_time" "$reset_id"; then
+            consecutive_cr_commits["$cr_commit"]=1
+        fi
+    done
+
     if (( include_dismissed_context == 1 )); then
-        if [[ "$decisive_state" == "DISMISSED" && -n "$decisive_id" ]] &&
-            is_newer_review "$decisive_time" "$decisive_id" "$active_time" "$active_id"; then
+        if [[ "$decisive_state" == "DISMISSED" && -n "$decisive_id" ]]; then
             push_status=0
             was_push_dismissed_approval "$repo" "$number" "$decisive_id" || push_status=$?
             if (( push_status == 0 )); then
@@ -426,17 +456,18 @@ inspect_reviewer_state() {
                 prior_commit=""
                 prior_state="DISMISSED (manual)"
             fi
-        elif [[ -n "$active_id" ]]; then
-            prior_id="$active_id"
-            prior_commit="$active_commit"
-            prior_state="$active_state"
+        elif [[ -n "$decisive_id" && ( "$decisive_state" == "APPROVED" || "$decisive_state" == "CHANGES_REQUESTED" ) ]]; then
+            prior_id="$decisive_id"
+            prior_commit="$decisive_commit"
+            prior_state="$decisive_state"
         fi
     fi
 
-    # Line 7 counts the distinct head commits where this reviewer requested changes.
-    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    # Line 7 counts all distinct head commits with CHANGES_REQUESTED.
+    # Line 8 counts consecutive distinct head commits with CHANGES_REQUESTED since the last APPROVED or DISMISSED review.
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
         "$active_id" "$active_commit" "$prior_id" "$prior_commit" "$prior_state" "$active_state" \
-        "${#change_request_commits[@]}"
+        "${#change_request_commits[@]}" "${#consecutive_cr_commits[@]}"
 }
 
 read_pr_metadata() {
@@ -621,10 +652,43 @@ write_gemini_cli_home() {
     ' >"$cli_home/.gemini/settings.json"
 }
 
+select_provider_settings() {
+    local delta_prefix=""
+    case "$provider" in
+        codex)
+            selected_model="${PR_REVIEW_CODEX_MODEL:-gpt-6.1-terra}"
+            selected_effort="${PR_REVIEW_CODEX_EFFORT:-high}"
+            delta_prefix=PR_REVIEW_CODEX
+            ;;
+        claude)
+            selected_model="${PR_REVIEW_CLAUDE_MODEL:-sonnet}"
+            selected_effort="${PR_REVIEW_CLAUDE_EFFORT:-high}"
+            delta_prefix=PR_REVIEW_CLAUDE
+            ;;
+        gemini)
+            selected_model="${PR_REVIEW_GEMINI_MODEL:-}"
+            selected_effort=""
+            if [[ "${PR_REVIEW_GEMINI_DRIVER:-agy}" == agy ]]; then
+                selected_model="${PR_REVIEW_ANTIGRAVITY_MODEL:-gemini-4-hydrogen-medium}"
+                selected_effort="${PR_REVIEW_ANTIGRAVITY_EFFORT:-}"
+                delta_prefix=PR_REVIEW_ANTIGRAVITY
+            fi
+            ;;
+    esac
+    if [[ -n "$delta_prefix" && ( "$review_mode" == delta-re-review || "$review_mode" == same-head-followup ) ]]; then
+        local delta_model="${delta_prefix}_DELTA_MODEL" delta_effort="${delta_prefix}_DELTA_EFFORT"
+        selected_model="${!delta_model:-$selected_model}"
+        selected_effort="${!delta_effort-$selected_effort}"
+    fi
+    if [[ "$provider" == codex && "${clean_base_merge:-0}" == 1 && -n "${PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT:-}" ]]; then
+        selected_effort="$PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT"
+    fi
+}
+
 run_provider() {
     local prompt="$1" pr_worktree="$2" effective_timeout="$3" executable driver
+    local model="$4" effort="$5"
     local -a timeout_args=(--signal=TERM "--kill-after=${kill_after_s}s" "$effective_timeout")
-    local codex_model codex_effort claude_model claude_effort agy_model agy_effort
     local -a codex_args claude_args agy_args gemini_args gemini_env
 
     case "$provider" in
@@ -633,15 +697,13 @@ run_provider() {
                 printf 'pr-review-cron: Codex CLI is not installed\n' >&2
                 return 127
             }
-            codex_model="${PR_REVIEW_CODEX_MODEL:-gpt-6.1-terra}"
-            codex_effort="${PR_REVIEW_CODEX_EFFORT:-high}"
             codex_args=(
                 exec --ephemeral --approve-for-me --skip-git-repo-check --json
-                --model "$codex_model"
+                --model "$model"
                 --config 'shell_environment_policy.filters.CODEX_API_KEY="exclude"'
             )
-            if [[ -n "$codex_effort" ]]; then
-                codex_args+=(--config "model_reasoning_effort=\"$codex_effort\"")
+            if [[ -n "$effort" ]]; then
+                codex_args+=(--config "model_reasoning_effort=\"$effort\"")
             fi
             codex_args+=(--add-dir "$pr_worktree" -- "$prompt")
             timeout "${timeout_args[@]}" \
@@ -652,15 +714,13 @@ run_provider() {
                 printf 'pr-review-cron: Claude CLI is not installed\n' >&2
                 return 127
             }
-            claude_model="${PR_REVIEW_CLAUDE_MODEL:-sonnet}"
-            claude_effort="${PR_REVIEW_CLAUDE_EFFORT:-high}"
             claude_args=(
                 --print --permission-mode bypassPermissions
                 --no-session-persistence --output-format text
-                --model "$claude_model"
+                --model "$model"
             )
-            if [[ -n "$claude_effort" ]]; then
-                claude_args+=(--effort "$claude_effort")
+            if [[ -n "$effort" ]]; then
+                claude_args+=(--effort "$effort")
             fi
             claude_args+=(--add-dir "$pr_worktree" -- "$prompt")
             timeout "${timeout_args[@]}" \
@@ -680,8 +740,8 @@ run_provider() {
                         --prompt "$prompt" --approval-mode yolo --output-format text
                         --include-directories "$pr_worktree"
                     )
-                    if [[ -n "${PR_REVIEW_GEMINI_MODEL:-}" ]]; then
-                        gemini_args+=(--model "$PR_REVIEW_GEMINI_MODEL")
+                    if [[ -n "$model" ]]; then
+                        gemini_args+=(--model "$model")
                     fi
                     # Headless runs need a trusted folder, or the CLI drops yolo mode and stops.
                     gemini_env=(GEMINI_CLI_TRUST_WORKSPACE=true)
@@ -698,16 +758,14 @@ run_provider() {
                         printf 'pr-review-cron: Antigravity CLI (agy) is not installed\n' >&2
                         return 127
                     }
-                    agy_model="${PR_REVIEW_ANTIGRAVITY_MODEL:-gemini-4-hydrogen-medium}"
-                    agy_effort="${PR_REVIEW_ANTIGRAVITY_EFFORT:-}"
                     agy_args=(
                         --dangerously-skip-permissions
                         --output-format text
                         --print-timeout "$effective_timeout"
-                        --model "$agy_model"
+                        --model "$model"
                     )
-                    if [[ -n "$agy_effort" ]]; then
-                        agy_args+=(--effort "$agy_effort")
+                    if [[ -n "$effort" ]]; then
+                        agy_args+=(--effort "$effort")
                     fi
                     agy_args+=("--print=$prompt")
                     timeout "${timeout_args[@]}" \
@@ -904,7 +962,24 @@ is_review_confirmed() {
     (( provider_status == 0 && after_head_status == 0 && after_review_status == 0 )) &&
         [[ -n "$after_review_id" ]] &&
         [[ "$after_review_id" != "$before_review_id" ]] &&
-        [[ "$after_review_commit" == "$current_head" && "$after_head" == "$current_head" ]]
+        [[ "$after_review_commit" == "$current_head" && "$after_head" == "$current_head" ]] &&
+        { [[ "$review_mode" == "same-head-followup" ]] ||
+            [[ "$after_review_state" == "APPROVED" || "$after_review_state" == "CHANGES_REQUESTED" ]]; }
+}
+
+log_review_telemetry() {
+    local endpoint="/repos/$repo/pulls/$number/reviews/$after_review_id"
+    local review_json comments_json
+    if ! review_json=$(network_call gh api "$endpoint" 2>/dev/null) ||
+        ! comments_json=$(network_call gh api "$endpoint/comments?per_page=100" --paginate 2>/dev/null | jq -cs 'add // []' 2>/dev/null); then
+        printf 'pr-review-cron: could not fetch findings for confirmed review %s\n' "$after_review_id"
+        review_json='{}'
+        comments_json='[]'
+    fi
+    printf '%s\n%s\n' "$review_json" "$comments_json" |
+        python3 "$script_dir/../scripts/review-telemetry.py" "$reviews_log_file" \
+            "$repo" "$number" "$current_head" "$review_mode" "$((earlier_change_requests + 1))" \
+            "$provider" "$selected_model" "$selected_effort" "$after_review_state" "$duration_s" "$used_fallback"
 }
 
 can_retry_codex_fallback() {
@@ -931,7 +1006,6 @@ can_retry_gemini_fallback() {
 run_gemini_fallback_provider() {
     PR_REVIEW_GEMINI_DRIVER=gemini \
         PR_REVIEW_GEMINI_BIN="${PR_REVIEW_GEMINI_FALLBACK_BIN:-}" \
-        PR_REVIEW_GEMINI_MODEL="${PR_REVIEW_GEMINI_FALLBACK_MODEL:-${PR_REVIEW_GEMINI_MODEL:-}}" \
         GEMINI_API_KEY="$gemini_fallback_api_key" \
         run_provider "$@"
 }
@@ -1016,8 +1090,31 @@ while IFS= read -r item; do
     prior_review_commit="${before_review[3]:-}"
     prior_review_state="${before_review[4]:-}"
     earlier_change_requests="${before_review[6]:-0}"
+    consecutive_change_requests="${before_review[7]:-0}"
 
     prune_other_heads "$item" "$current_head"
+    if [[ "$prior_review_commit" != "$current_head" && "$prior_review_state" == "CHANGES_REQUESTED" ]]; then
+        if has_escalation_record "$item" "$current_head" max-cr-rounds; then
+            paused=$((paused + 1))
+            printf '[%s] %s at %s remains escalated for human adjudication\n' \
+                "$(date --iso-8601=seconds)" "$item" "$current_head"
+            continue
+        fi
+        if (( max_cr_rounds > 0 && consecutive_change_requests >= max_cr_rounds )); then
+            write_escalation_state "$item" "$current_head" max-cr-rounds
+            printf '[%s] ESCALATE: %s reached %s consecutive change-request rounds at %s; escalated for human adjudication\n' \
+                "$(date --iso-8601=seconds)" "$item" "$consecutive_change_requests" "$current_head"
+            alert_reasons+=("max-cr-rounds:$item@$current_head")
+            if (( alert_redact )); then
+                alert_lines+=("- Escalated for human adjudication after $consecutive_change_requests consecutive change-request rounds (item redacted; check host cron.log)")
+            else
+                alert_lines+=("- Escalated for human adjudication after $consecutive_change_requests consecutive change-request rounds: $item at \`$current_head\`")
+            fi
+            commit_item_state "$item"
+            paused=$((paused + 1))
+            continue
+        fi
+    fi
     read -r attempt_count next_retry failure_kind recorded_max < <(failure_state "$item" "$current_head")
     item_max_failures="$max_failures"
     if [[ "$failure_kind" == "rate-limit" ]]; then
@@ -1064,6 +1161,7 @@ while IFS= read -r item; do
     branch_body="$skill_first_pass_body"
     diff_range="refs/pr-review/bases/$number...$current_head"
     delta_summary=""
+    clean_base_merge=0
     baseline_file="$(dirname -- "$pr_worktree")/review-baseline"
     merge_base=$(git -C "$pr_worktree" merge-base "refs/pr-review/bases/$number" "$current_head" || true)
     baseline_id="" baseline_ref="" baseline_merge_base=""
@@ -1095,6 +1193,35 @@ while IFS= read -r item; do
                     --not "refs/pr-review/bases/$number" 2>/dev/null || printf '0')
                 delta_summary=$(printf '%s\nBase branch merged since prior review: origin/%s changes are in the delta range but are not part of this pull request.\nPull-request commits since prior review (excluding base-branch commits): %s\nList them with: git log --oneline %s --not refs/pr-review/bases/%s' \
                     "$delta_summary" "$base_ref" "$own_commit_count" "$diff_range" "$number")
+                if (( own_commit_count >= 1 )) &&
+                    [[ "$prior_review_state" == "APPROVED" || "$prior_review_state" == "APPROVED (dismissed on push)" ]]; then
+                    all_clean_merges=1
+                    checked_own_commits=0
+                    if own_commit_parents=$(git -C "$pr_worktree" rev-list --parents "$diff_range" \
+                        --not "refs/pr-review/bases/$number" 2>/dev/null); then
+                        while read -r own_commit _parent1 parent2 extra_parents; do
+                            [[ -n "$own_commit" ]] || continue
+                            checked_own_commits=$((checked_own_commits + 1))
+                            # git show --remerge-diff skips octopus merges (>2 parents) with empty stdout.
+                            if [[ -z "$parent2" || -n "$extra_parents" ]]; then
+                                all_clean_merges=0
+                                break
+                            fi
+                            if ! remerge_diff=$(git -C "$pr_worktree" show --remerge-diff --format='' "$own_commit" 2>/dev/null) ||
+                                [[ -n "$remerge_diff" ]]; then
+                                all_clean_merges=0
+                                break
+                            fi
+                        done <<<"$own_commit_parents"
+                    else
+                        all_clean_merges=0
+                    fi
+                    if (( all_clean_merges == 1 && checked_own_commits == own_commit_count )); then
+                        clean_base_merge=1
+                        delta_summary=$(printf '%s\nClean base-branch merge detected: git show --remerge-diff is empty (no conflict-resolution edits and no PR-side changes since prior approval).' \
+                            "$delta_summary")
+                    fi
+                fi
             fi
         else
             review_mode="rebased-re-review"
@@ -1105,6 +1232,18 @@ while IFS= read -r item; do
     if [[ -z "$delta_summary" ]]; then
         full_stat=$(git -C "$pr_worktree" diff --stat "$diff_range" 2>/dev/null | head -n 40 || true)
         delta_summary=$(printf 'Diffstat (%s):\n%s' "$diff_range" "${full_stat:-none}")
+        if [[ "$review_mode" == "rebased-re-review" && -n "$prior_review_commit" && -n "$baseline_merge_base" ]] &&
+            git -C "$pr_worktree" cat-file -e "${baseline_merge_base}^{commit}" 2>/dev/null &&
+            git -C "$pr_worktree" cat-file -e "${prior_review_commit}^{commit}" 2>/dev/null; then
+            range_diff=$(git -C "$pr_worktree" range-diff --no-color \
+                "${baseline_merge_base}..${prior_review_commit}" \
+                "${merge_base}..${current_head}" 2>/dev/null | head -n 80 || true)
+            if [[ -n "$range_diff" ]]; then
+                delta_summary=$(printf '%s\nRange-diff since prior review (%s..%s vs %s..%s):\n%s' \
+                    "$delta_summary" "${baseline_merge_base:0:12}" "${prior_review_commit:0:12}" \
+                    "${merge_base:0:12}" "${current_head:0:12}" "$range_diff")
+            fi
+        fi
     fi
 
     prior_context_line="Prior review by $reviewer: none"
@@ -1141,13 +1280,17 @@ while IFS= read -r item; do
         defer_item_for_budget
         continue
     fi
-    printf '[%s] reviewing %s at %s (mode=%s, worktree=%s)\n' \
-        "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
+    select_provider_settings
+    printf '[%s] reviewing %s at %s (mode=%s, model=%s, effort=%s, worktree=%s)\n' \
+        "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$selected_model" "$selected_effort" "$pr_worktree"
     : >"$provider_out"
     : >"$provider_err"
+    used_fallback=false
+    provider_started=$SECONDS
     set +e
-    (cd -- "$pr_scratch" && run_provider "$prompt" "$pr_worktree" "$effective_timeout") </dev/null >"$provider_out" 2>"$provider_err"
+    (cd -- "$pr_scratch" && run_provider "$prompt" "$pr_worktree" "$effective_timeout" "$selected_model" "$selected_effort") </dev/null >"$provider_out" 2>"$provider_err"
     provider_status=$?
+    duration_s=$((SECONDS - provider_started))
     set -e
     cat -- "$provider_out"
     cat -- "$provider_err"
@@ -1177,22 +1320,27 @@ while IFS= read -r item; do
         else
             printf '[%s] %s hit an agy quota or sign-in failure; retrying with Gemini CLI and fallback API key\n' \
                 "$(date --iso-8601=seconds)" "$item"
+            selected_model="${PR_REVIEW_GEMINI_FALLBACK_MODEL:-${PR_REVIEW_GEMINI_MODEL:-}}"
+            selected_effort=""
         fi
-        printf '[%s] reviewing %s at %s (mode=%s, fallback=api-key, worktree=%s)\n' \
-            "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$pr_worktree"
+        printf '[%s] reviewing %s at %s (mode=%s, fallback=api-key, model=%s, effort=%s, worktree=%s)\n' \
+            "$(date --iso-8601=seconds)" "$item" "$current_head" "$review_mode" "$selected_model" "$selected_effort" "$pr_worktree"
         : >"$provider_out"
         : >"$provider_err"
         # An agy sign-in failure starts the Gemini fallback.
         # Classify the fallback run on its own output, so a fallback rate limit gets the rate-limit backoff.
         # auth_alert and the alert reasons stay set, so the health alert still reports the agy sign-in failure.
         item_auth_alert=0
+        used_fallback=true
+        provider_started=$SECONDS
         set +e
         if [[ "$fallback_kind" == "codex" ]]; then
-            (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$effective_timeout") </dev/null >"$provider_out" 2>"$provider_err"
+            (cd -- "$pr_scratch" && CODEX_API_KEY="$codex_fallback_api_key" run_provider "$prompt" "$pr_worktree" "$effective_timeout" "$selected_model" "$selected_effort") </dev/null >"$provider_out" 2>"$provider_err"
         else
-            (cd -- "$pr_scratch" && run_gemini_fallback_provider "$prompt" "$pr_worktree" "$effective_timeout") </dev/null >"$provider_out" 2>"$provider_err"
+            (cd -- "$pr_scratch" && run_gemini_fallback_provider "$prompt" "$pr_worktree" "$effective_timeout" "$selected_model" "$selected_effort") </dev/null >"$provider_out" 2>"$provider_err"
         fi
         provider_status=$?
+        duration_s=$((duration_s + SECONDS - provider_started))
         set -e
         cat -- "$provider_out"
         cat -- "$provider_err"
@@ -1215,6 +1363,9 @@ while IFS= read -r item; do
         processed=$((processed + 1))
         printf '[%s] confirmed review %s for %s at %s\n' \
             "$(date --iso-8601=seconds)" "$after_review_id" "$item" "$after_head"
+        if ! log_review_telemetry; then
+            printf 'pr-review-cron: could not write telemetry for confirmed review %s\n' "$after_review_id"
+        fi
     else
         failed=$((failed + 1))
         next_attempt=$((attempt_count + 1))

@@ -345,7 +345,6 @@ main() {
             if [[ "$login_lc" == "${reviewer,,}" ]]; then
                 if [[ "$state_uc" != "DISMISSED" ]] &&
                     _pr_watch_is_newer "$submitted" "$review_id" "$last_review" "$last_review_id"; then
-                    reviewed="$commit"
                     last_review="$submitted"
                     last_review_id="$review_id"
                 fi
@@ -373,6 +372,12 @@ main() {
                 fi
             fi
         done <<<"$review_rows"
+
+        if [[ "$my_decisive_state" == "APPROVED" || "$my_decisive_state" == "CHANGES_REQUESTED" ]]; then
+            reviewed="$my_decisive_commit"
+        else
+            reviewed=""
+        fi
 
         if [[ "$head" != "$reviewed" ]]; then
             if ((${#cohort_list[@]} > 0)); then
