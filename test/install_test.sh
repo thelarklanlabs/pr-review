@@ -30,6 +30,7 @@ codex_cron=$("$install_dir/install.sh" --role codex --print-crontab)
 assert_contains "$codex_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "codex must run each minute"
 assert_contains "$codex_cron" 'PR_REVIEW_CODEX_MODEL=gpt-6.1-terra' "codex model mismatch"
 assert_contains "$codex_cron" 'PR_REVIEW_CODEX_EFFORT=medium' "codex effort mismatch"
+assert_contains "$codex_cron" 'PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low' "codex clean-merge effort mismatch"
 assert_contains "$codex_cron" "$install_dir/bin/pr-review-cron" "codex runner path mismatch"
 assert_contains "$codex_cron" '19 * * * * ' "codex updater schedule missing"
 assert_contains "$codex_cron" "$install_dir/bin/pr-review-update" "codex updater path mismatch"
@@ -52,6 +53,15 @@ for invalid in 'two words' 'opus;false'; do
     grep -Fq PR_REVIEW_CLAUDE_DELTA_MODEL "$test_dir/invalid.err" || fail "missing delta model diagnostic"
     [[ ! -s "$test_dir/invalid.out" ]] || fail "installer rendered an unsafe crontab"
 done
+
+cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env.bak"
+printf '\nPR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=%q\n' 'low;false' >>"$install_dir/hosts/codex.env"
+if "$install_dir/install.sh" --role codex --print-crontab >"$test_dir/invalid-cm.out" 2>"$test_dir/invalid-cm.err"; then
+    fail "installer accepted an unsafe clean-merge effort"
+fi
+grep -Fq PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT "$test_dir/invalid-cm.err" || fail "missing clean-merge effort diagnostic"
+[[ ! -s "$test_dir/invalid-cm.out" ]] || fail "installer rendered an unsafe clean-merge crontab"
+mv -f -- "$install_dir/hosts/codex.env.bak" "$install_dir/hosts/codex.env"
 
 gemini_cron=$("$install_dir/install.sh" --role gemini --print-crontab)
 assert_contains "$gemini_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "gemini must run each minute"

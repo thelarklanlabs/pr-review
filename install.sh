@@ -63,6 +63,7 @@ PR_REVIEW_REVIEWER=""
 PR_REVIEW_COHORT=""
 PR_REVIEW_CODEX_MODEL=""
 PR_REVIEW_CODEX_EFFORT=""
+PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=""
 PR_REVIEW_CLAUDE_MODEL=""
 PR_REVIEW_CLAUDE_EFFORT=""
 PR_REVIEW_GEMINI_DRIVER=""
@@ -85,7 +86,7 @@ done
 source "$host_env"
 
 for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_{MODEL,EFFORT,DELTA_MODEL,DELTA_EFFORT} \
-    PR_REVIEW_GEMINI_FALLBACK_MODEL; do
+    PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT PR_REVIEW_GEMINI_FALLBACK_MODEL; do
     value="${!setting}"
     if [[ -n "$value" && ! "$value" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
         printf 'install.sh: unsafe value for %s\n' "$setting" >&2
@@ -151,6 +152,9 @@ render_cron_block() {
                     "PR_REVIEW_CODEX_MODEL=$PR_REVIEW_CODEX_MODEL"
                     "PR_REVIEW_CODEX_EFFORT=$PR_REVIEW_CODEX_EFFORT"
                 )
+                if [[ -n "$PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT" ]]; then
+                    env_parts+=("PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=$PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT")
+                fi
                 delta_prefix=PR_REVIEW_CODEX
                 ;;
             claude)

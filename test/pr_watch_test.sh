@@ -104,6 +104,13 @@ case "$endpoint" in
             dismissed)
                 printf 'larkbot-codex\thead-one\t2026-08-26T10:00:00Z\tDISMISSED\t10\n'
                 ;;
+            commented-only-head)
+                printf 'larkbot-codex\thead-one\t2026-08-26T10:00:00Z\tCOMMENTED\t10\n'
+                ;;
+            approved-then-commented-head | approved-then-commented-head-old-cmd | approved-then-commented-head-new-cmd)
+                printf 'larkbot-codex\thead-one\t2026-08-26T10:00:00Z\tAPPROVED\t10\n'
+                printf 'larkbot-codex\thead-one\t2026-08-26T10:05:00Z\tCOMMENTED\t11\n'
+                ;;
             tiered-defer)
                 printf 'larkbot-codex\thead-old\t2026-08-26T10:00:00Z\tAPPROVED\t10\n'
                 printf 'larkbot-claude\thead-old\t2026-08-26T10:01:00Z\tCHANGES_REQUESTED\t11\n'
@@ -200,6 +207,15 @@ case "$endpoint" in
             else [] end) as $threads |
             {data: {repository: {pullRequest: {reviewThreads: {nodes: $threads, pageInfo: {hasNextPage: false}}}}}}
         ' | apply_filter "$@"
+        ;;
+    *" /repos/thelarklan/repo/issues/1/comments?per_page=100&since=2026-08-26T10:05:00Z "*)
+        if [[ "$GH_SCENARIO" == "approved-then-commented-head-old-cmd" ]]; then
+            jq -cn '[{id: 41, created_at: "2026-08-26T10:03:00Z", user: {login: "other-user"}, author_association: "COLLABORATOR", body: "@larkbot-codex review"}]'
+        elif [[ "$GH_SCENARIO" == "approved-then-commented-head-new-cmd" ]]; then
+            jq -cn '[{id: 42, created_at: "2026-08-26T10:06:00Z", user: {login: "other-user"}, author_association: "COLLABORATOR", body: "@larkbot-codex review"}]'
+        else
+            printf '[]\n'
+        fi | apply_filter "$@"
         ;;
     *" /repos/thelarklan/repo/issues/1/comments?per_page=100&since=2026-08-26T10:00:00Z "*)
         # Apply the real --jq filter of pr-watch to a JSON fixture, so the tests cover the filter.
@@ -310,6 +326,22 @@ grep -Fq 'flock is not installed' "$test_dir/stderr" || \
 run_watch dismissed "$test_dir/dismissed.state"
 [[ "$watch_status" -eq 0 ]] || fail "dismissed-review watch failed"
 [[ "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] || fail "dismissed review suppressed work"
+
+# A COMMENTED-only review on HEAD is not a decisive review and must keep the PR queued.
+run_watch commented-only-head "$test_dir/commented-only.state"
+[[ "$watch_status" -eq 0 ]] || fail "commented-only-head watch failed"
+[[ "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] || fail "COMMENTED-only review on HEAD suppressed work"
+
+# APPROVED on HEAD followed by COMMENTED on HEAD stays reviewed and advances since= to the COMMENTED reply.
+run_watch approved-then-commented-head "$test_dir/approved-commented.state"
+[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] ||
+    fail "APPROVED then COMMENTED on HEAD was unexpectedly re-queued"
+run_watch approved-then-commented-head-old-cmd "$test_dir/approved-commented-old.state"
+[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] ||
+    fail "command older than COMMENTED follow-up re-queued reviewed HEAD"
+run_watch approved-then-commented-head-new-cmd "$test_dir/approved-commented-new.state"
+[[ "$watch_status" -eq 0 && "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] ||
+    fail "command newer than COMMENTED follow-up did not wake reviewed HEAD"
 
 run_watch self-draft "$test_dir/self-draft.state"
 [[ "$watch_status" -eq 0 ]] || fail "self/draft watch failed"

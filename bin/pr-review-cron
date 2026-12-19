@@ -58,6 +58,12 @@ if [[ ! "$max_rate_limit_failures" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 
+max_cr_rounds="${PR_REVIEW_MAX_CR_ROUNDS:-3}"
+if [[ ! "$max_cr_rounds" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_MAX_CR_ROUNDS must be a non-negative integer\n' >&2
+    exit 2
+fi
+
 retry_backoff="${PR_REVIEW_RETRY_BACKOFF_SECONDS:-900}"
 if [[ ! "$retry_backoff" =~ ^(0|[1-9][0-9]*)$ ]]; then
     printf 'pr-review-cron: PR_REVIEW_RETRY_BACKOFF_SECONDS must be a non-negative integer\n' >&2
@@ -340,7 +346,7 @@ reconcile_escalations() {
                 --jq '[.state, .headRefOid] | @tsv' </dev/null); then
             IFS=$'\t' read -r pr_state pr_head <<<"$metadata"
             if [[ "$pr_state" == MERGED || "$pr_state" == CLOSED ||
-                ( -n "$head" && "$head" != - && -n "$pr_head" && "$pr_head" != "$head" ) ]]; then
+                ( "$reason" != "max-cr-rounds" && -n "$head" && "$head" != - && -n "$pr_head" && "$pr_head" != "$head" ) ]]; then
                 continue
             fi
         fi
@@ -412,8 +418,7 @@ inspect_reviewer_state() {
     done <<<"$rows"
 
     if (( include_dismissed_context == 1 )); then
-        if [[ "$decisive_state" == "DISMISSED" && -n "$decisive_id" ]] &&
-            is_newer_review "$decisive_time" "$decisive_id" "$active_time" "$active_id"; then
+        if [[ "$decisive_state" == "DISMISSED" && -n "$decisive_id" ]]; then
             push_status=0
             was_push_dismissed_approval "$repo" "$number" "$decisive_id" || push_status=$?
             if (( push_status == 0 )); then
@@ -427,10 +432,10 @@ inspect_reviewer_state() {
                 prior_commit=""
                 prior_state="DISMISSED (manual)"
             fi
-        elif [[ -n "$active_id" ]]; then
-            prior_id="$active_id"
-            prior_commit="$active_commit"
-            prior_state="$active_state"
+        elif [[ -n "$decisive_id" && ( "$decisive_state" == "APPROVED" || "$decisive_state" == "CHANGES_REQUESTED" ) ]]; then
+            prior_id="$decisive_id"
+            prior_commit="$decisive_commit"
+            prior_state="$decisive_state"
         fi
     fi
 
@@ -649,6 +654,9 @@ select_provider_settings() {
         local delta_model="${delta_prefix}_DELTA_MODEL" delta_effort="${delta_prefix}_DELTA_EFFORT"
         selected_model="${!delta_model:-$selected_model}"
         selected_effort="${!delta_effort-$selected_effort}"
+    fi
+    if [[ "$provider" == codex && "${clean_base_merge:-0}" == 1 && -n "${PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT:-}" ]]; then
+        selected_effort="$PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT"
     fi
 }
 
@@ -929,7 +937,9 @@ is_review_confirmed() {
     (( provider_status == 0 && after_head_status == 0 && after_review_status == 0 )) &&
         [[ -n "$after_review_id" ]] &&
         [[ "$after_review_id" != "$before_review_id" ]] &&
-        [[ "$after_review_commit" == "$current_head" && "$after_head" == "$current_head" ]]
+        [[ "$after_review_commit" == "$current_head" && "$after_head" == "$current_head" ]] &&
+        { [[ "$review_mode" == "same-head-followup" ]] ||
+            [[ "$after_review_state" == "APPROVED" || "$after_review_state" == "CHANGES_REQUESTED" ]]; }
 }
 
 log_review_telemetry() {
@@ -1103,6 +1113,7 @@ while IFS= read -r item; do
     branch_body="$skill_first_pass_body"
     diff_range="refs/pr-review/bases/$number...$current_head"
     delta_summary=""
+    clean_base_merge=0
     baseline_file="$(dirname -- "$pr_worktree")/review-baseline"
     merge_base=$(git -C "$pr_worktree" merge-base "refs/pr-review/bases/$number" "$current_head" || true)
     baseline_id="" baseline_ref="" baseline_merge_base=""
@@ -1134,6 +1145,34 @@ while IFS= read -r item; do
                     --not "refs/pr-review/bases/$number" 2>/dev/null || printf '0')
                 delta_summary=$(printf '%s\nBase branch merged since prior review: origin/%s changes are in the delta range but are not part of this pull request.\nPull-request commits since prior review (excluding base-branch commits): %s\nList them with: git log --oneline %s --not refs/pr-review/bases/%s' \
                     "$delta_summary" "$base_ref" "$own_commit_count" "$diff_range" "$number")
+                if (( own_commit_count >= 1 )) &&
+                    [[ "$prior_review_state" == "APPROVED" || "$prior_review_state" == "APPROVED (dismissed on push)" ]]; then
+                    all_clean_merges=1
+                    checked_own_commits=0
+                    if own_commit_parents=$(git -C "$pr_worktree" rev-list --parents "$diff_range" \
+                        --not "refs/pr-review/bases/$number" 2>/dev/null); then
+                        while read -r own_commit _parent1 parent2 _rest; do
+                            [[ -n "$own_commit" ]] || continue
+                            checked_own_commits=$((checked_own_commits + 1))
+                            if [[ -z "$parent2" ]]; then
+                                all_clean_merges=0
+                                break
+                            fi
+                            if ! remerge_diff=$(git -C "$pr_worktree" show --remerge-diff --format='' "$own_commit" 2>/dev/null) ||
+                                [[ -n "$remerge_diff" ]]; then
+                                all_clean_merges=0
+                                break
+                            fi
+                        done <<<"$own_commit_parents"
+                    else
+                        all_clean_merges=0
+                    fi
+                    if (( all_clean_merges == 1 && checked_own_commits == own_commit_count )); then
+                        clean_base_merge=1
+                        delta_summary=$(printf '%s\nClean base-branch merge detected: git show --remerge-diff is empty (no conflict-resolution edits and no PR-side changes since prior approval).' \
+                            "$delta_summary")
+                    fi
+                fi
             fi
         else
             review_mode="rebased-re-review"
@@ -1141,9 +1180,36 @@ while IFS= read -r item; do
             diff_range="refs/pr-review/bases/$number...$current_head"
         fi
     fi
+    if (( max_cr_rounds > 0 && earlier_change_requests >= max_cr_rounds )) &&
+        [[ "$review_mode" != "same-head-followup" && "$prior_review_state" == "CHANGES_REQUESTED" ]]; then
+        write_escalation_state "$item" "$current_head" max-cr-rounds
+        printf '[%s] ESCALATE: %s reached %s consecutive change-request rounds at %s; escalated for human adjudication\n' \
+            "$(date --iso-8601=seconds)" "$item" "$earlier_change_requests" "$current_head"
+        alert_reasons+=("max-cr-rounds:$item@$current_head")
+        if (( alert_redact )); then
+            alert_lines+=("- Escalated for human adjudication after $earlier_change_requests consecutive change-request rounds (item redacted; check host cron.log)")
+        else
+            alert_lines+=("- Escalated for human adjudication after $earlier_change_requests consecutive change-request rounds: $item at \`$current_head\`")
+        fi
+        commit_item_state "$item"
+        paused=$((paused + 1))
+        continue
+    fi
     if [[ -z "$delta_summary" ]]; then
         full_stat=$(git -C "$pr_worktree" diff --stat "$diff_range" 2>/dev/null | head -n 40 || true)
         delta_summary=$(printf 'Diffstat (%s):\n%s' "$diff_range" "${full_stat:-none}")
+        if [[ "$review_mode" == "rebased-re-review" && -n "$prior_review_commit" && -n "$baseline_merge_base" ]] &&
+            git -C "$pr_worktree" cat-file -e "${baseline_merge_base}^{commit}" 2>/dev/null &&
+            git -C "$pr_worktree" cat-file -e "${prior_review_commit}^{commit}" 2>/dev/null; then
+            range_diff=$(git -C "$pr_worktree" range-diff --no-color \
+                "${baseline_merge_base}..${prior_review_commit}" \
+                "${merge_base}..${current_head}" 2>/dev/null | head -n 80 || true)
+            if [[ -n "$range_diff" ]]; then
+                delta_summary=$(printf '%s\nRange-diff since prior review (%s..%s vs %s..%s):\n%s' \
+                    "$delta_summary" "${baseline_merge_base:0:12}" "${prior_review_commit:0:12}" \
+                    "${merge_base:0:12}" "${current_head:0:12}" "$range_diff")
+            fi
+        fi
     fi
 
     prior_context_line="Prior review by $reviewer: none"
