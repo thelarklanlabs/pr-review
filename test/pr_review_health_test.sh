@@ -12,6 +12,7 @@ unset PR_REVIEW_ROLE PR_REVIEW_HEALTH_REPO PR_REVIEW_HEALTH_UPSTREAM \
     PR_REVIEW_MAX_FAILURES PR_REVIEW_MAX_RATE_LIMIT_FAILURES \
     PR_REVIEW_PROVIDER PR_REVIEW_REVIEWER PR_REVIEW_GEMINI_DRIVER \
     PR_REVIEW_SANDBOX_USER PR_REVIEW_SANDBOX_SUDOERS_FILE PR_REVIEW_HEALTH_CHECK_SANDBOX \
+    PR_REVIEW_SANDBOX_CHECK_BIN PR_REVIEW_SUDO_BIN \
     PR_REVIEW_PATH QUORUM_CONFIG_FILE QUORUM_CONFIG_FILES XDG_STATE_HOME
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -74,7 +75,7 @@ upstream="$test_dir/upstream.git"
 clone="$test_dir/clone"
 git init -q --bare "$upstream"
 git init -q -b main "$clone"
-cp -R "$project_dir/install.sh" "$project_dir/hosts" "$project_dir/bin" "$project_dir/github" "$clone/"
+cp -R "$project_dir/install.sh" "$project_dir/hosts" "$project_dir/bin" "$project_dir/github" "$project_dir/scripts" "$clone/"
 sed -i "s|^PR_REVIEW_PATH=.*|PR_REVIEW_PATH='$fake_bin:/usr/bin:/bin'|" "$clone/hosts/codex.env"
 git -C "$clone" add -A
 git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -m fixture
@@ -722,6 +723,10 @@ if [[ "${1:-}" == "-u" && "${2:-}" == "pr-review-sandbox" ]]; then
     printf '998\n'
     exit 0
 fi
+if [[ "${1:-}" == "-u" && "${2:-}" == "pr-review-proxy" ]]; then
+    printf '997\n'
+    exit 0
+fi
 exec /usr/bin/id "$@"
 EOF
 cat >"$sb_bin/nft" <<'EOF'
@@ -755,27 +760,67 @@ printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\n
 # Configured in hosts/codex.env but not yet installed in crontab -> WARN sandbox.
 git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -am "enable sandbox in fixture"
 git -C "$clone" push --force -q "$upstream" main
-PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
     fail "sandbox in env but not yet in crontab must only warn: $output"
 assert_contains "$output" 'WARN sandbox   ' "env-only sandbox did not warn"
 
-# Enabled in crontab + provisioned host -> OK sandbox.
+# Enabled in crontab + provisioned host (direct setup-sandbox.sh --check fallback) -> OK sandbox.
 {
     printf 'SHELL=/bin/bash\n'
     bash "$clone/install.sh" --role codex --print-crontab
 } >"$FAKE_CRONTAB"
-PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
     fail "provisioned sandbox host must pass: $output"
 assert_contains "$output" 'OK   sandbox   ' "provisioned sandbox did not report OK"
 
+# Root-owned verifier path via sudo -n: OK, FAIL (verifier failure), and FAIL (sudo permission denied).
+fake_check_bin="$test_dir/pr-review-sandbox-check"
+cat >"$fake_check_bin" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+fake_sudo_bin="$test_dir/fake-sudo"
+cat >"$fake_sudo_bin" <<'EOF'
+#!/usr/bin/env bash
+case "${FAKE_SUDO_VERIFIER_MODE:-ok}" in
+    ok)
+        printf 'OK   firewall  nftables active\n'
+        exit 0
+        ;;
+    fail)
+        printf 'FAIL firewall  effective dual-stack rule missing\n'
+        exit 1
+        ;;
+    denied)
+        printf 'sudo: a password is required\n' >&2
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$fake_check_bin" "$fake_sudo_bin"
+
+PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=ok run_health ||
+    fail "root sandbox verifier OK must pass health check: $output"
+assert_contains "$output" 'OK   sandbox   verified via' "root verifier OK message missing"
+
+if PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=fail run_health; then
+    fail "root sandbox verifier FAIL must fail health check"
+fi
+assert_contains "$output" 'effective dual-stack rule missing' "root verifier failure details missing"
+
+if PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=denied run_health; then
+    fail "sudo permission denied on root sandbox verifier must fail health check"
+fi
+assert_contains "$output" 'cannot run root sandbox verifier' "sudo permission denied diagnostic missing"
+
 # Enabled in crontab + missing firewall rule -> FAIL sandbox.
-if PATH="$sb_bin:$PATH" FAKE_NFT_ACTIVE=0 PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health; then
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" FAKE_NFT_ACTIVE=0 PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health; then
     fail "missing sandbox firewall rule must fail health check"
 fi
 assert_contains "$output" 'FAIL sandbox   ' "missing firewall rule did not report FAIL sandbox"
 
 # Enabled in crontab + missing sudoers -> FAIL sandbox.
-if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_SUDOERS_FILE="$test_dir/nonexistent-sudoers" run_health; then
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$test_dir/nonexistent-sudoers" run_health; then
     fail "missing sandbox sudoers must fail health check"
 fi
 assert_contains "$output" 'FAIL sandbox   ' "missing sudoers did not report FAIL sandbox"

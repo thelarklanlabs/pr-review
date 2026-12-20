@@ -2684,14 +2684,25 @@ sandbox_and_repro_gate_c() {
 
     for bad_cfg in \
         "PR_REVIEW_SANDBOX_USER=Bad;User PR_REVIEW_WRAPPER_SUBMIT=1" \
+        "PR_REVIEW_SANDBOX_USER=root PR_REVIEW_WRAPPER_SUBMIT=1" \
         "PR_REVIEW_PROXY_ENABLED=2" \
-        "PR_REVIEW_PROXY_USER=BadUser"; do
+        "PR_REVIEW_PROXY_USER=BadUser" \
+        "PR_REVIEW_PROXY_USER=root" \
+        "PR_REVIEW_SANDBOX_USER=sameuser PR_REVIEW_PROXY_USER=sameuser PR_REVIEW_WRAPPER_SUBMIT=1"; do
         status=0
         # shellcheck disable=SC2086
         env HOME="$home_dir" PR_REVIEW_PROVIDER=codex $bad_cfg \
             "$project_dir/bin/pr-review-cron" 2>/dev/null || status=$?
         [[ "$status" == 2 ]] || fail "invalid sandbox/proxy config '$bad_cfg' exited $status instead of 2"
     done
+
+    # Gemini + agy + proxy must exit 2 (agy uses OAuth, not API-key proxy).
+    status=0
+    env HOME="$home_dir" PR_REVIEW_PROVIDER=gemini PR_REVIEW_GEMINI_DRIVER=agy PR_REVIEW_PROXY_ENABLED=1 \
+        "$project_dir/bin/pr-review-cron" 2>"$test_dir/gemini-agy-proxy.err" || status=$?
+    [[ "$status" == 2 ]] || fail "gemini+agy with proxy enabled exited $status instead of 2"
+    grep -Fq 'PR_REVIEW_GEMINI_DRIVER=gemini' "$test_dir/gemini-agy-proxy.err" ||
+        fail "missing diagnostic requiring PR_REVIEW_GEMINI_DRIVER=gemini for proxy"
 
     # Set up a repo whose base branch has trusted AGENTS.md and whose PR head tries to inject malicious AGENTS.md.
     setup_reliability_poll gate-c-sandbox
@@ -2862,6 +2873,7 @@ EOF
         PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
         PR_REVIEW_SANDBOX_EXEC="$exec_hook" \
         PR_REVIEW_TEARDOWN_CMD="$teardown_hook" \
+        PR_REVIEW_EGRESS_CHECK_CMD=true \
         PR_REVIEW_PROXY_ENABLED=1 \
         PR_REVIEW_PROXY_BIN="$proxy_wrapper" \
         CONFIRM_HEAD_SHA="$sb_head_sha" || fail "Gate C sandboxed codex run failed: $(cat "$reliability_state/cron.log")"
@@ -2942,6 +2954,7 @@ EOF
         PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
         PR_REVIEW_SANDBOX_EXEC="$exec_hook" \
         PR_REVIEW_TEARDOWN_CMD="$teardown_hook" \
+        PR_REVIEW_EGRESS_CHECK_CMD=true \
         PR_REVIEW_PROXY_ENABLED=1 \
         PR_REVIEW_PROXY_BIN="$proxy_wrapper" \
         CONFIRM_HEAD_SHA="$sb_head_sha" || fail "Gate C sandboxed claude run failed: $(cat "$reliability_state/cron.log")"
@@ -2953,7 +2966,7 @@ EOF
     grep -Eq '^ANTHROPIC_BASE_URL=http://127\.0\.0\.1:[0-9]+/anthropic$' "$claude_env" ||
         fail "sandboxed claude missing ANTHROPIC_BASE_URL proxy override"
 
-    # Verify PR_REVIEW_EGRESS_REQUIRED=1 fails closed when egress check fails.
+    # Verify egress check defaults to REQUIRED (fail closed) whenever PR_REVIEW_SANDBOX_USER is set.
     rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload"
     if run_reliability_poll owner/sandboxrepo#21 unused \
         PR_REVIEW_PROVIDER=claude \
@@ -2962,13 +2975,109 @@ EOF
         PR_REVIEW_WRAPPER_SUBMIT=1 \
         PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
         PR_REVIEW_SANDBOX_EXEC="$exec_hook" \
-        PR_REVIEW_EGRESS_REQUIRED=1 \
         PR_REVIEW_EGRESS_CHECK_CMD=false \
         CONFIRM_HEAD_SHA="$sb_head_sha"; then
-        fail "PR_REVIEW_EGRESS_REQUIRED=1 ran provider despite failed egress check"
+        fail "PR_REVIEW_SANDBOX_USER ran provider despite failed default egress check"
     fi
     grep -Fq 'egress containment check failed' "$reliability_state/cron.log" ||
-        fail "PR_REVIEW_EGRESS_REQUIRED=1 did not log egress containment failure"
+        fail "default egress check did not log egress containment failure"
+
+    # Verify cross-UID sandbox fails explicitly when PR_REVIEW_SANDBOX_WORK_BASE is missing (never falls back to $run_dir).
+    rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload"
+    if run_reliability_poll owner/sandboxrepo#21 unused \
+        PR_REVIEW_PROVIDER=claude \
+        PR_REVIEW_GIT_BASE_URL="file://$sb_remotes" \
+        PR_REVIEW_CLAUDE_BIN="$claude_provider" \
+        PR_REVIEW_WRAPPER_SUBMIT=1 \
+        PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
+        PR_REVIEW_SANDBOX_WORK_BASE="$reliability_dir/nonexistent-work-base" \
+        PR_REVIEW_EGRESS_CHECK_CMD=true \
+        CONFIRM_HEAD_SHA="$sb_head_sha"; then
+        fail "cross-UID sandbox succeeded without writable PR_REVIEW_SANDBOX_WORK_BASE"
+    fi
+    grep -Fq 'missing or unwritable sandbox work directory' "$reliability_state/cron.log" ||
+        fail "cross-UID sandbox did not report missing sandbox work directory"
+
+    # Verify cross-UID proxy startup uses sudo -n -u pr-review-proxy with /var/lib/pr-review-proxy and /etc/pr-review-proxy/secrets.env
+    # and communicates via stdout readiness + stdin EOF shutdown (never requiring proxy access to $run_dir).
+    local proxy_sudo_stub="$reliability_dir/sudo-proxy-stub"
+    local proxy_sudo_log="$reliability_dir/sudo-proxy.log"
+    cat >"$proxy_sudo_stub" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$proxy_sudo_log"
+shift 4 # -n -u pr-review-proxy --
+bin="\$1"; shift
+# Translate privileged /var/lib and /etc default paths into writable test paths after recording them.
+declare -a mapped=()
+while ((\$# > 0)); do
+    case "\$1" in
+        --log-file) mapped+=(--log-file "$reliability_dir/xuid-proxy.jsonl"); shift 2 ;;
+        --cache-dir) mapped+=(--cache-dir "$reliability_dir/xuid-proxy-cache"); shift 2 ;;
+        --secret-env-file) mapped+=(--secret-env-file "$secret_env"); shift 2 ;;
+        *) mapped+=("\$1"); shift ;;
+    esac
+done
+exec "\$bin" "\${mapped[@]}"
+EOF
+    chmod +x "$proxy_sudo_stub"
+    rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload" "$proxy_sudo_log"
+
+    run_reliability_poll owner/sandboxrepo#21 unused \
+        PR_REVIEW_PROVIDER=claude \
+        PR_REVIEW_GIT_BASE_URL="file://$sb_remotes" \
+        PR_REVIEW_CLAUDE_BIN="$claude_provider" \
+        PR_REVIEW_WRAPPER_SUBMIT=1 \
+        PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
+        PR_REVIEW_SANDBOX_EXEC="$exec_hook" \
+        PR_REVIEW_TEARDOWN_CMD="$teardown_hook" \
+        PR_REVIEW_EGRESS_CHECK_CMD=true \
+        PR_REVIEW_PROXY_ENABLED=1 \
+        PR_REVIEW_PROXY_USER=pr-review-proxy \
+        PR_REVIEW_SUDO_BIN="$proxy_sudo_stub" \
+        PR_REVIEW_PROXY_BIN="$proxy_wrapper" \
+        CONFIRM_HEAD_SHA="$sb_head_sha" || fail "cross-UID proxy run failed: $(cat "$reliability_state/cron.log")"
+
+    grep -Fq -- '-n -u pr-review-proxy --' "$proxy_sudo_log" || fail "cross-UID proxy did not invoke sudo -n -u pr-review-proxy"
+    grep -Fq -- '--secret-env-file /etc/pr-review-proxy/secrets.env' "$proxy_sudo_log" || fail "cross-UID proxy did not default to /etc/pr-review-proxy/secrets.env"
+    grep -Fq -- '--log-file /var/lib/pr-review-proxy/proxy.jsonl' "$proxy_sudo_log" || fail "cross-UID proxy did not default to /var/lib/pr-review-proxy/proxy.jsonl"
+    grep -Fq -- '--cache-dir /var/lib/pr-review-proxy/cache' "$proxy_sudo_log" || fail "cross-UID proxy did not default to /var/lib/pr-review-proxy/cache"
+    grep -Fq -- '--allow-route anthropic' "$proxy_sudo_log" || fail "cross-UID proxy did not restrict allowed model route to anthropic"
+    grep -Fq -- '--exit-on-stdin-eof' "$proxy_sudo_log" || fail "cross-UID proxy did not pass --exit-on-stdin-eof"
+    if grep -Fq -- '--ready-file' "$proxy_sudo_log"; then
+        fail "cross-UID proxy must use stdout readiness pipe instead of --ready-file inside bot run_dir"
+    fi
+
+    # Verify SIGTERM during provider wait terminates cron with 143 and does NOT continue.
+    local slow_provider="$reliability_dir/slow-provider"
+    local slow_started="$reliability_dir/slow-started"
+    local after_marker="$reliability_dir/after-signal"
+    cat >"$slow_provider" <<EOF
+#!/usr/bin/env bash
+printf 'started\n' >"$slow_started"
+sleep 30
+printf 'finished\n' >"$after_marker"
+EOF
+    chmod +x "$slow_provider"
+    rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload" "$slow_started" "$after_marker"
+
+    run_reliability_poll owner/sandboxrepo#21 unused \
+        PR_REVIEW_PROVIDER=claude \
+        PR_REVIEW_GIT_BASE_URL="file://$sb_remotes" \
+        PR_REVIEW_CLAUDE_BIN="$slow_provider" \
+        PR_REVIEW_WRAPPER_SUBMIT=1 \
+        PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
+        PR_REVIEW_SANDBOX_EXEC="$exec_hook" \
+        PR_REVIEW_TEARDOWN_CMD="$teardown_hook" \
+        PR_REVIEW_EGRESS_CHECK_CMD=true \
+        CONFIRM_HEAD_SHA="$sb_head_sha" &
+    local sig_pid=$!
+    for _ in $(seq 1 100); do [[ -s "$slow_started" ]] && break; sleep 0.05; done
+    [[ -s "$slow_started" ]] || fail "slow provider did not start for SIGTERM test"
+    kill -TERM "$sig_pid"
+    local sig_rc=0
+    wait "$sig_pid" || sig_rc=$?
+    [[ "$sig_rc" == 143 ]] || fail "cron did not exit 143 on SIGTERM (got $sig_rc)"
+    [[ ! -e "$after_marker" ]] || fail "provider continued after SIGTERM cleanup"
 
     kill "$stub_pid" 2>/dev/null || true
     wait "$stub_pid" 2>/dev/null || true

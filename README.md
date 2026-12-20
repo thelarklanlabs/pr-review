@@ -122,10 +122,13 @@ The review agents run shell commands as the bot user by default, so they can rea
 This applies to the `gh` token and to both fallback keys.
 Redaction removes the fallback keys from the shell environment, but it is not a security boundary.
 To isolate untrusted pull-request execution, provision the three-UID sandbox with `scripts/setup-sandbox.sh`.
-Then enable `PR_REVIEW_WRAPPER_SUBMIT=1`, `PR_REVIEW_SANDBOX_USER=pr-review-sandbox`, and `PR_REVIEW_PROXY_ENABLED=1` per host.
+Store per-role API keys in `/etc/pr-review-proxy/secrets.env` with mode `600` for `pr-review-proxy`.
+Then enable `PR_REVIEW_WRAPPER_SUBMIT=1`, `PR_REVIEW_SANDBOX_USER=pr-review-sandbox`, `PR_REVIEW_PROXY_ENABLED=1`, and `PR_REVIEW_PROXY_USER=pr-review-proxy`.
+On the `gemini` host, switch `PR_REVIEW_GEMINI_DRIVER=gemini` and set `PR_REVIEW_GEMINI_MODEL` for proxy mode.
 In sandbox mode, each run uses a disposable copy, ephemeral `HOME` and `TMPDIR`, and a stripped environment.
 The sandboxed user reaches only `127.0.0.1` and `bin/pr-review-proxy`, which injects API keys outside the sandbox.
-See [docs/recreate.md](docs/recreate.md) for the staged provisioning and cutover steps.
+Cron requires active egress firewall rules whenever `PR_REVIEW_SANDBOX_USER` is set.
+See [docs/recreate.md](docs/recreate.md) for the staged provisioning, smoke test, and cutover steps.
 To limit the effect of a leaked key, restrict each fallback key to its API and give its project a budget cap.
 
 ## Private review metrics

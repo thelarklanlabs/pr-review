@@ -174,16 +174,33 @@ Keep `hosts/*.env` unchanged until you provision and verify the host.
    ```
 
    The script creates `pr-review-sandbox` and `pr-review-proxy` as locked system accounts.
+   It creates `/var/lib/pr-review-proxy` and `/etc/pr-review-proxy` for the proxy user.
+   It installs `/usr/local/libexec/pr-review-sandbox-check` as a root-owned verifier.
    It installs `/etc/sudoers.d/pr-review-sandbox` with mode `0440` after `visudo` validation.
-   It installs `nftables` rules that restrict `pr-review-sandbox` to `127.0.0.1` and `::1`.
-3. Verify the host provisioning in read-only mode:
+   It loads atomic `nftables` rules that restrict `pr-review-sandbox` to `127.0.0.1` and `::1`.
+
+3. Create `/etc/pr-review-proxy/secrets.env` with the API key for that host role:
+   - `codex`: set `CODEX_API_KEY=<key>`.
+   - `claude`: set `ANTHROPIC_API_KEY=<key>`.
+   - `gemini`: set `GEMINI_API_KEY=<key>`.
+
+   Set ownership and mode `0600` for the proxy user:
 
    ```bash
-   sudo bash ~/projects/repos/pr-review/scripts/setup-sandbox.sh --check
+   sudo chown pr-review-proxy:pr-review-proxy /etc/pr-review-proxy/secrets.env
+   sudo chmod 0600 /etc/pr-review-proxy/secrets.env
+   ```
+
+4. Verify provisioning and run the live three-UID smoke test as the bot user:
+
+   ```bash
+   sudo -n /usr/local/libexec/pr-review-sandbox-check
+   bash ~/projects/repos/pr-review/scripts/smoke-sandbox-3uid.sh
    ```
 
    Continue only when every line starts with `OK`.
-4. Enable wrapper submission, the sandbox user, and the loopback proxy in `hosts/ROLE.env`:
+
+5. Enable wrapper submission, the sandbox user, and the loopback proxy in `hosts/ROLE.env`:
 
    ```bash
    PR_REVIEW_WRAPPER_SUBMIT=1
@@ -192,7 +209,11 @@ Keep `hosts/*.env` unchanged until you provision and verify the host.
    PR_REVIEW_PROXY_USER=pr-review-proxy
    ```
 
-5. Install the updated crontab and verify host health:
+   When `PR_REVIEW_SANDBOX_USER` is set, `PR_REVIEW_EGRESS_REQUIRED` defaults to `1` so cron fails closed without active firewall rules.
+   On the `gemini` host, also switch `PR_REVIEW_GEMINI_DRIVER=gemini` and set `PR_REVIEW_GEMINI_MODEL` to a Gemini API model name.
+   The `agy` driver uses OAuth and cannot use the API-key proxy.
+
+6. Install the updated crontab and verify host health:
 
    ```bash
    bash ~/projects/repos/pr-review/install.sh --role ROLE

@@ -406,11 +406,12 @@ check_tools() {
 }
 
 check_sandbox() {
-    local block crontab_user="" env_user="${PR_REVIEW_SANDBOX_USER:-}"
+    local block crontab_user="" crontab_proxy="" env_user="${PR_REVIEW_SANDBOX_USER:-}"
     block=$(crontab -l 2>/dev/null |
         awk '/^# BEGIN pr-review$/ { on = 1; next } /^# END pr-review$/ { on = 0 } on' |
         grep -v '^[[:space:]]*#' || true)
     crontab_user=$(grep -oE 'PR_REVIEW_SANDBOX_USER=[a-z_][a-z0-9_-]{0,31}' <<<"$block" | head -n 1 | cut -d= -f2 || true)
+    crontab_proxy=$(grep -oE 'PR_REVIEW_PROXY_USER=[a-z_][a-z0-9_-]{0,31}' <<<"$block" | head -n 1 | cut -d= -f2 || true)
 
     if [[ -z "$crontab_user" && -z "$env_user" ]]; then
         if [[ "$check_sandbox_flag" == 1 ]]; then
@@ -424,47 +425,49 @@ check_sandbox() {
         return
     fi
 
-    local sudoers_file="${PR_REVIEW_SANDBOX_SUDOERS_FILE:-/etc/sudoers.d/pr-review-sandbox}"
-    local sandbox_uid="" sudoers_mode="" nft_out="" ipt_out="" fw_ok=0
-    local -a problems=()
+    local sandbox_check_bin="${PR_REVIEW_SANDBOX_CHECK_BIN-/usr/local/libexec/pr-review-sandbox-check}"
+    local sudo_bin="${PR_REVIEW_SUDO_BIN:-sudo}"
+    local check_out="" check_rc=0 fail_summary=""
 
-    if ! sandbox_uid=$(id -u "$crontab_user" 2>/dev/null); then
-        problems+=("sandbox user $crontab_user missing")
+    if [[ "$(id -u)" -ne 0 && -n "$sandbox_check_bin" && -x "$sandbox_check_bin" ]]; then
+        set +e
+        check_out=$("$sudo_bin" -n "$sandbox_check_bin" 2>&1)
+        check_rc=$?
+        set -e
+        if (( check_rc == 0 )); then
+            report OK sandbox "verified via $sandbox_check_bin (user $crontab_user)"
+            return
+        fi
+        if grep -q '^FAIL ' <<<"$check_out"; then
+            fail_summary=$(grep '^FAIL ' <<<"$check_out" | sed 's/^FAIL[[:space:]]\+[a-z]\+[[:space:]]\+//' | paste -sd '; ' -)
+            report FAIL sandbox "${fail_summary}; run sudo scripts/setup-sandbox.sh"
+        else
+            report FAIL sandbox "cannot run root sandbox verifier ($sandbox_check_bin): ${check_out%%$'\n'*}; run sudo scripts/setup-sandbox.sh"
+        fi
+        return
     fi
 
-    if [[ ! -f "$sudoers_file" ]]; then
-        problems+=("sudoers file $sudoers_file missing")
+    local setup_script="$repo_dir/scripts/setup-sandbox.sh"
+    if [[ ! -x "$setup_script" ]]; then
+        report FAIL sandbox "missing $setup_script"
+        return
+    fi
+    local -a check_args=(--check --sandbox-user "$crontab_user")
+    if [[ -n "$crontab_proxy" ]]; then
+        check_args+=(--proxy-user "$crontab_proxy")
+    fi
+    set +e
+    check_out=$("$setup_script" "${check_args[@]}" 2>&1)
+    check_rc=$?
+    set -e
+    if (( check_rc == 0 )); then
+        report OK sandbox "user $crontab_user, sudoers, and dual-stack egress firewall active"
     else
-        sudoers_mode=$(stat -c %a -- "$sudoers_file" 2>/dev/null || printf 'unknown')
-        if [[ "$sudoers_mode" != 440 && "$sudoers_mode" != 0440 ]]; then
-            problems+=("$sudoers_file has mode $sudoers_mode (expected 440)")
+        fail_summary=$(grep '^FAIL ' <<<"$check_out" | sed 's/^FAIL[[:space:]]\+[a-z]\+[[:space:]]\+//' | paste -sd '; ' -)
+        if [[ -z "$fail_summary" ]]; then
+            fail_summary="${check_out%%$'\n'*}"
         fi
-    fi
-
-    if [[ -n "$sandbox_uid" ]]; then
-        if command -v nft >/dev/null 2>&1 && nft_out=$(nft list table inet pr_review_sandbox 2>/dev/null); then
-            if grep -Eq "meta skuid ($sandbox_uid|$crontab_user) .*drop|meta skuid ($sandbox_uid|$crontab_user) drop" <<<"$nft_out" &&
-                grep -Fq '127.0.0.0/8' <<<"$nft_out" &&
-                grep -Fq '::1' <<<"$nft_out"; then
-                fw_ok=1
-            fi
-        fi
-        if (( fw_ok == 0 )) && command -v iptables >/dev/null 2>&1 && ipt_out=$(iptables -S OUTPUT 2>/dev/null); then
-            if grep -Eq -- "--uid-owner ($sandbox_uid|$crontab_user) .*-j DROP" <<<"$ipt_out"; then
-                fw_ok=1
-            fi
-        fi
-    fi
-    if (( fw_ok == 0 )); then
-        problems+=("loopback-only UID egress firewall rule missing for $crontab_user")
-    fi
-
-    if (( ${#problems[@]} > 0 )); then
-        local joined=""
-        printf -v joined '; %s' "${problems[@]}"
-        report FAIL sandbox "${joined#; }; run sudo scripts/setup-sandbox.sh"
-    else
-        report OK sandbox "user $crontab_user (uid $sandbox_uid), sudoers $sudoers_mode, egress firewall active"
+        report FAIL sandbox "${fail_summary}; run sudo scripts/setup-sandbox.sh"
     fi
 }
 

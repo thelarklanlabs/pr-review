@@ -258,6 +258,36 @@ grep -Fq 'QUORUM_CONFIG_FILE="$HOME/.config/pr-review/thelarklanlabs.env"' "$tes
 [[ -f "$services_home/.local/state/pr-review-quorum/thelarklanlabs.scheduled" ]] ||
     fail "an installed job has no schedule file"
 
+# Reject root/overlapping sandbox identities and gemini+agy+proxy; accept gemini driver + proxy + egress.
+sandbox_bad_dir="$test_dir/sandbox-bad-install"
+cp -R -- "$install_dir" "$sandbox_bad_dir"
+for bad_lines in \
+    $'PR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=root' \
+    $'PR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\nPR_REVIEW_PROXY_USER=root' \
+    $'PR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=sameuser\nPR_REVIEW_PROXY_USER=sameuser' \
+    $'PR_REVIEW_EGRESS_REQUIRED=2'; do
+    cp -- "$install_dir/hosts/codex.env" "$sandbox_bad_dir/hosts/codex.env"
+    printf '\n%s\n' "$bad_lines" >>"$sandbox_bad_dir/hosts/codex.env"
+    status=0
+    "$sandbox_bad_dir/install.sh" --role codex --print-crontab >/dev/null 2>&1 || status=$?
+    [[ "$status" == 2 ]] || fail "install.sh accepted invalid sandbox config ($bad_lines) with exit $status"
+done
+
+cp -- "$install_dir/hosts/gemini.env" "$sandbox_bad_dir/hosts/gemini.env"
+printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_PROXY_ENABLED=1\n' >>"$sandbox_bad_dir/hosts/gemini.env"
+status=0
+"$sandbox_bad_dir/install.sh" --role gemini --print-crontab >/dev/null 2>&1 || status=$?
+[[ "$status" == 2 ]] || fail "install.sh must reject gemini+agy with PR_REVIEW_PROXY_ENABLED=1 (exit $status)"
+
+cp -- "$install_dir/hosts/gemini.env" "$sandbox_bad_dir/hosts/gemini.env"
+sed -i 's/^PR_REVIEW_GEMINI_DRIVER=.*/PR_REVIEW_GEMINI_DRIVER=gemini/' "$sandbox_bad_dir/hosts/gemini.env"
+printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\nPR_REVIEW_PROXY_ENABLED=1\nPR_REVIEW_PROXY_USER=pr-review-proxy\nPR_REVIEW_EGRESS_REQUIRED=1\nPR_REVIEW_GEMINI_MODEL=gemini-4-neon\nPR_REVIEW_GEMINI_DELTA_MODEL=gemini-helium\n' >>"$sandbox_bad_dir/hosts/gemini.env"
+gem_proxy_cron=$("$sandbox_bad_dir/install.sh" --role gemini --print-crontab)
+assert_contains "$gem_proxy_cron" 'PR_REVIEW_GEMINI_DRIVER=gemini' "gemini proxy crontab missing driver=gemini"
+assert_contains "$gem_proxy_cron" 'PR_REVIEW_GEMINI_MODEL=gemini-4-neon' "gemini proxy crontab missing PR_REVIEW_GEMINI_MODEL"
+assert_contains "$gem_proxy_cron" 'PR_REVIEW_GEMINI_DELTA_MODEL=gemini-helium' "gemini proxy crontab missing PR_REVIEW_GEMINI_DELTA_MODEL"
+assert_contains "$gem_proxy_cron" 'PR_REVIEW_EGRESS_REQUIRED=1' "gemini proxy crontab missing PR_REVIEW_EGRESS_REQUIRED=1"
+
 if "$install_dir/install.sh" --role unknown >/dev/null 2>&1; then
     fail "invalid role succeeded"
 fi

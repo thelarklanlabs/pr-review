@@ -2,14 +2,127 @@
 set -euo pipefail
 
 usage() {
-    printf 'usage: %s --chdir DIR [--env KEY=VALUE]... -- COMMAND [ARGS...]\n' "$0" >&2
+    cat >&2 <<EOF
+usage:
+  $0 --chdir DIR [--env KEY=VALUE]... -- COMMAND [ARGS...]
+  $0 --prepare DIR [--bundle FILE --number NUM --head SHA] [--gemini-cli-home]
+  $0 --cleanup DIR
+EOF
 }
 
+validate_sandbox_dir() {
+    local dir="$1" base_name
+    if [[ ! "$dir" =~ ^/[A-Za-z0-9._/-]+$ || "$dir" == *".."* ]]; then
+        printf 'pr-review-sandbox-run: unsafe sandbox directory path: %s\n' "$dir" >&2
+        exit 2
+    fi
+    base_name=$(basename -- "$dir")
+    if [[ ! "$base_name" =~ ^sandbox\.[A-Za-z0-9._-]+$ ]]; then
+        printf 'pr-review-sandbox-run: sandbox directory name must match sandbox.*: %s\n' "$dir" >&2
+        exit 2
+    fi
+    if [[ -L "$dir" || ! -d "$dir" ]]; then
+        printf 'pr-review-sandbox-run: sandbox directory does not exist or is a symlink: %s\n' "$dir" >&2
+        exit 2
+    fi
+}
+
+validate_env_pair() {
+    local pair="$1" key value
+    if [[ ! "$pair" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+        printf 'pr-review-sandbox-run: invalid --env pair: %s\n' "$pair" >&2
+        exit 2
+    fi
+    key="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    case "$key" in
+        PATH | HOME | TMPDIR | LC_ALL | LANG | TERM | CI | NO_COLOR | \
+        PIP_INDEX_URL | npm_config_registry | \
+        ANTHROPIC_BASE_URL | GOOGLE_GEMINI_BASE_URL | \
+        GEMINI_CLI_TRUST_WORKSPACE | GEMINI_CLI_HOME | \
+        NODE_EXTRA_CA_CERTS | SSL_CERT_FILE | REQUESTS_CA_BUNDLE)
+            ;;
+        CODEX_API_KEY | ANTHROPIC_API_KEY | GEMINI_API_KEY)
+            if [[ "$value" != "pr-review-proxy-placeholder" ]]; then
+                printf 'pr-review-sandbox-run: %s must use the proxy placeholder value\n' "$key" >&2
+                exit 2
+            fi
+            ;;
+        *)
+            printf 'pr-review-sandbox-run: environment variable not in sandbox allowlist: %s\n' "$key" >&2
+            exit 2
+            ;;
+    esac
+}
+
+write_gemini_cli_settings() {
+    local cli_home="$1"
+    mkdir -p -- "$cli_home" "$cli_home/.gemini"
+    chmod 700 -- "$cli_home" "$cli_home/.gemini"
+    cat >"$cli_home/.gemini/settings.json" <<'JSON'
+{
+  "security": {
+    "folderTrust": {
+      "enabled": false
+    },
+    "environmentVariableRedaction": {
+      "enabled": true,
+      "allowed": [],
+      "blocked": [
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY"
+      ]
+    },
+    "auth": {
+      "selectedType": "gemini-api-key"
+    }
+  }
+}
+JSON
+    chmod 0600 "$cli_home/.gemini/settings.json"
+}
+
+mode="exec"
 target_dir=""
+bundle_file=""
+pr_number=""
+pr_head=""
+gemini_cli_home=0
 declare -a env_pairs=()
 
 while (($# > 0)); do
     case "$1" in
+        --prepare)
+            (($# >= 2)) || { usage; exit 2; }
+            mode="prepare"
+            target_dir="$2"
+            shift 2
+            ;;
+        --cleanup)
+            (($# >= 2)) || { usage; exit 2; }
+            mode="cleanup"
+            target_dir="$2"
+            shift 2
+            ;;
+        --bundle)
+            (($# >= 2)) || { usage; exit 2; }
+            bundle_file="$2"
+            shift 2
+            ;;
+        --number)
+            (($# >= 2)) || { usage; exit 2; }
+            pr_number="$2"
+            shift 2
+            ;;
+        --head)
+            (($# >= 2)) || { usage; exit 2; }
+            pr_head="$2"
+            shift 2
+            ;;
+        --gemini-cli-home)
+            gemini_cli_home=1
+            shift
+            ;;
         --chdir)
             (($# >= 2)) || { usage; exit 2; }
             target_dir="$2"
@@ -17,10 +130,7 @@ while (($# > 0)); do
             ;;
         --env)
             (($# >= 2)) || { usage; exit 2; }
-            if [[ ! "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
-                printf 'pr-review-sandbox-run: invalid --env pair: %s\n' "$2" >&2
-                exit 2
-            fi
+            validate_env_pair "$2"
             env_pairs+=("$2")
             shift 2
             ;;
@@ -39,14 +149,57 @@ while (($# > 0)); do
     esac
 done
 
-if [[ -z "$target_dir" || ! -d "$target_dir" || $# -eq 0 ]]; then
-    usage
-    exit 2
-fi
-if [[ "$1" == *"="* || "$1" == -* ]]; then
-    printf 'pr-review-sandbox-run: command must not start with "-" or contain "="\n' >&2
-    exit 2
-fi
-
-cd -- "$target_dir"
-exec /usr/bin/env -i "${env_pairs[@]}" "$@"
+case "$mode" in
+    prepare)
+        validate_sandbox_dir "$target_dir"
+        mkdir -p -- "$target_dir/home" "$target_dir/tmp"
+        chmod 700 -- "$target_dir/home" "$target_dir/tmp"
+        if [[ -n "$bundle_file" ]]; then
+            if [[ ! -f "$bundle_file" || -L "$bundle_file" ]]; then
+                printf 'pr-review-sandbox-run: invalid bundle file: %s\n' "$bundle_file" >&2
+                exit 2
+            fi
+            if [[ ! "$pr_number" =~ ^[0-9]+$ || ! "$pr_head" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+                printf 'pr-review-sandbox-run: --bundle requires valid --number and --head\n' >&2
+                exit 2
+            fi
+            rm -rf -- "$target_dir/repo"
+            mkdir -m 700 -- "$target_dir/repo"
+            git init --quiet -- "$target_dir/repo"
+            git -C "$target_dir/repo" fetch --quiet --no-tags -- "$bundle_file" \
+                "+refs/pr-review/bases/$pr_number:refs/pr-review/bases/$pr_number" \
+                "+refs/pr-review/heads/$pr_number:refs/pr-review/heads/$pr_number"
+            git -C "$target_dir/repo" checkout --quiet --force --detach "$pr_head"
+        fi
+        if (( gemini_cli_home == 1 )); then
+            write_gemini_cli_settings "$target_dir/home/.gemini-cli-home"
+        fi
+        exit 0
+        ;;
+    cleanup)
+        validate_sandbox_dir "$target_dir"
+        shopt -s dotglob nullglob
+        for entry in "$target_dir"/*; do
+            [[ -e "$entry" || -L "$entry" ]] || continue
+            if [[ ! -L "$entry" && -d "$entry" ]]; then
+                chmod u+rwX -- "$entry" 2>/dev/null || true
+                find "$entry" -type d ! -type l -exec chmod u+rwx -- {} \; 2>/dev/null || true
+            fi
+            rm -rf -- "$entry" 2>/dev/null || true
+        done
+        shopt -u dotglob nullglob
+        exit 0
+        ;;
+    exec)
+        if [[ -z "$target_dir" || ! -d "$target_dir" || $# -eq 0 ]]; then
+            usage
+            exit 2
+        fi
+        if [[ "$1" == *"="* || "$1" == -* ]]; then
+            printf 'pr-review-sandbox-run: command must not start with "-" or contain "="\n' >&2
+            exit 2
+        fi
+        cd -- "$target_dir"
+        exec /usr/bin/env -i "${env_pairs[@]}" "$@"
+        ;;
+esac

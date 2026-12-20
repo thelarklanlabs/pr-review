@@ -63,6 +63,7 @@ PR_REVIEW_WRAPPER_SUBMIT=""
 PR_REVIEW_SANDBOX_USER=""
 PR_REVIEW_PROXY_ENABLED=""
 PR_REVIEW_PROXY_USER=""
+PR_REVIEW_EGRESS_REQUIRED=""
 PR_REVIEW_REVIEWER=""
 PR_REVIEW_COHORT=""
 PR_REVIEW_CODEX_MODEL=""
@@ -71,6 +72,7 @@ PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=""
 PR_REVIEW_CLAUDE_MODEL=""
 PR_REVIEW_CLAUDE_EFFORT=""
 PR_REVIEW_GEMINI_DRIVER=""
+PR_REVIEW_GEMINI_MODEL=""
 PR_REVIEW_ANTIGRAVITY_MODEL=""
 PR_REVIEW_ANTIGRAVITY_EFFORT=""
 PR_REVIEW_GEMINI_FALLBACK_MODEL=""
@@ -82,7 +84,7 @@ QUORUM_CONFIG_FILE=""
 QUORUM_CONFIG_FILES=""
 PR_REVIEW_UPDATE_LOCK=""
 
-for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_DELTA_{MODEL,EFFORT}; do
+for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY,GEMINI}_DELTA_{MODEL,EFFORT}; do
     printf -v "$setting" '%s' ""
 done
 
@@ -90,7 +92,8 @@ done
 source "$host_env"
 
 for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_{MODEL,EFFORT,DELTA_MODEL,DELTA_EFFORT} \
-    PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT PR_REVIEW_GEMINI_FALLBACK_MODEL; do
+    PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT PR_REVIEW_GEMINI_MODEL PR_REVIEW_GEMINI_DELTA_MODEL \
+    PR_REVIEW_GEMINI_DELTA_EFFORT PR_REVIEW_GEMINI_FALLBACK_MODEL; do
     value="${!setting}"
     if [[ -n "$value" && ! "$value" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
         printf 'install.sh: unsafe value for %s\n' "$setting" >&2
@@ -104,8 +107,8 @@ if [[ -n "$PR_REVIEW_WRAPPER_SUBMIT" && ! "$PR_REVIEW_WRAPPER_SUBMIT" =~ ^[01]$ 
 fi
 
 if [[ -n "$PR_REVIEW_SANDBOX_USER" ]]; then
-    if [[ ! "$PR_REVIEW_SANDBOX_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
-        printf 'install.sh: PR_REVIEW_SANDBOX_USER must be a valid Linux username\n' >&2
+    if [[ ! "$PR_REVIEW_SANDBOX_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ || "$PR_REVIEW_SANDBOX_USER" == "root" ]]; then
+        printf 'install.sh: PR_REVIEW_SANDBOX_USER must be a valid non-root Linux username\n' >&2
         exit 2
     fi
     if [[ "$PR_REVIEW_WRAPPER_SUBMIT" != 1 ]]; then
@@ -119,8 +122,25 @@ if [[ -n "$PR_REVIEW_PROXY_ENABLED" && ! "$PR_REVIEW_PROXY_ENABLED" =~ ^[01]$ ]]
     exit 2
 fi
 
-if [[ -n "$PR_REVIEW_PROXY_USER" && ! "$PR_REVIEW_PROXY_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
-    printf 'install.sh: PR_REVIEW_PROXY_USER must be a valid Linux username\n' >&2
+if [[ -n "$PR_REVIEW_PROXY_USER" ]]; then
+    if [[ ! "$PR_REVIEW_PROXY_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ || "$PR_REVIEW_PROXY_USER" == "root" ]]; then
+        printf 'install.sh: PR_REVIEW_PROXY_USER must be a valid non-root Linux username\n' >&2
+        exit 2
+    fi
+fi
+
+if [[ -n "$PR_REVIEW_SANDBOX_USER" && -n "$PR_REVIEW_PROXY_USER" && "$PR_REVIEW_SANDBOX_USER" == "$PR_REVIEW_PROXY_USER" ]]; then
+    printf 'install.sh: PR_REVIEW_SANDBOX_USER and PR_REVIEW_PROXY_USER must be distinct\n' >&2
+    exit 2
+fi
+
+if [[ -n "$PR_REVIEW_EGRESS_REQUIRED" && ! "$PR_REVIEW_EGRESS_REQUIRED" =~ ^[01]$ ]]; then
+    printf 'install.sh: PR_REVIEW_EGRESS_REQUIRED must be 0 or 1\n' >&2
+    exit 2
+fi
+
+if [[ "$PR_REVIEW_PROVIDER" == gemini && "$PR_REVIEW_PROXY_ENABLED" == 1 && "${PR_REVIEW_GEMINI_DRIVER:-agy}" == agy ]]; then
+    printf 'install.sh: PR_REVIEW_PROXY_ENABLED=1 with provider=gemini requires PR_REVIEW_GEMINI_DRIVER=gemini\n' >&2
     exit 2
 fi
 
@@ -179,6 +199,9 @@ render_cron_block() {
         if [[ -n "$PR_REVIEW_PROXY_USER" ]]; then
             env_parts+=("PR_REVIEW_PROXY_USER=$PR_REVIEW_PROXY_USER")
         fi
+        if [[ -n "$PR_REVIEW_EGRESS_REQUIRED" ]]; then
+            env_parts+=("PR_REVIEW_EGRESS_REQUIRED=$PR_REVIEW_EGRESS_REQUIRED")
+        fi
         if [[ -n "$PR_REVIEW_COHORT" ]]; then
             env_parts+=("PR_REVIEW_COHORT=$PR_REVIEW_COHORT")
         fi
@@ -209,11 +232,20 @@ render_cron_block() {
             gemini)
                 env_parts+=(
                     "PR_REVIEW_GEMINI_DRIVER=$PR_REVIEW_GEMINI_DRIVER"
+                )
+                if [[ -n "$PR_REVIEW_GEMINI_MODEL" ]]; then
+                    env_parts+=("PR_REVIEW_GEMINI_MODEL=$PR_REVIEW_GEMINI_MODEL")
+                fi
+                env_parts+=(
                     "PR_REVIEW_ANTIGRAVITY_MODEL=$PR_REVIEW_ANTIGRAVITY_MODEL"
                     "PR_REVIEW_ANTIGRAVITY_EFFORT=\"${PR_REVIEW_ANTIGRAVITY_EFFORT:-}\""
                     "PR_REVIEW_GEMINI_FALLBACK_MODEL=\"${PR_REVIEW_GEMINI_FALLBACK_MODEL:-}\""
                 )
-                delta_prefix=PR_REVIEW_ANTIGRAVITY
+                if [[ "${PR_REVIEW_GEMINI_DRIVER:-agy}" == gemini ]]; then
+                    delta_prefix=PR_REVIEW_GEMINI
+                else
+                    delta_prefix=PR_REVIEW_ANTIGRAVITY
+                fi
                 ;;
         esac
         if [[ -n "$delta_prefix" ]]; then
