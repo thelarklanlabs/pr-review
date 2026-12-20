@@ -294,6 +294,27 @@ assert_contains "$gem_proxy_cron" 'PR_REVIEW_GEMINI_MODEL=gemini-4-neon' "gemini
 assert_contains "$gem_proxy_cron" 'PR_REVIEW_GEMINI_DELTA_MODEL=gemini-helium' "gemini proxy crontab missing PR_REVIEW_GEMINI_DELTA_MODEL"
 assert_contains "$gem_proxy_cron" 'PR_REVIEW_EGRESS_REQUIRED=1' "gemini proxy crontab missing PR_REVIEW_EGRESS_REQUIRED=1"
 
+# Untracked ~/.config/pr-review/host.env overrides work without modifying tracked hosts/*.env.
+override_home="$test_dir/override-home"
+mkdir -p "$override_home/.config/pr-review"
+cat >"$override_home/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_WRAPPER_SUBMIT=1
+PR_REVIEW_SANDBOX_USER=pr-review-sandbox
+PR_REVIEW_PROXY_ENABLED=1
+PR_REVIEW_PROXY_USER=pr-review-proxy
+EOF
+chmod 0600 "$override_home/.config/pr-review/host.env"
+override_cron=$(HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab)
+assert_contains "$override_cron" 'PR_REVIEW_WRAPPER_SUBMIT=1' "host.env override missing wrapper submit"
+assert_contains "$override_cron" 'PR_REVIEW_SANDBOX_USER=pr-review-sandbox' "host.env override missing sandbox user"
+assert_contains "$override_cron" 'PR_REVIEW_PROXY_ENABLED=1' "host.env override missing proxy enabled"
+assert_contains "$override_cron" 'PR_REVIEW_PROXY_USER=pr-review-proxy' "host.env override missing proxy user"
+
+chmod 0666 "$override_home/.config/pr-review/host.env"
+if HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab >/dev/null 2>&1; then
+    fail "install.sh accepted world-writable host.env override"
+fi
+
 if "$install_dir/install.sh" --role unknown >/dev/null 2>&1; then
     fail "invalid role succeeded"
 fi

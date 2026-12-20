@@ -205,17 +205,22 @@ Keep `hosts/*.env` unchanged until you provision and verify the host.
    If the current shell has not refreshed its supplementary groups yet, open a new login session or run via `sg pr-review-sandbox`.
    Continue only when every line starts with `OK`.
 
-5. Enable wrapper submission, the sandbox user, and the loopback proxy in `hosts/ROLE.env`:
+5. Enable wrapper submission, the sandbox user, and the loopback proxy in `~/.config/pr-review/host.env` with mode `600`:
 
    ```bash
+   mkdir -p ~/.config/pr-review
+   cat > ~/.config/pr-review/host.env <<'EOF'
    PR_REVIEW_WRAPPER_SUBMIT=1
    PR_REVIEW_SANDBOX_USER=pr-review-sandbox
    PR_REVIEW_PROXY_ENABLED=1
    PR_REVIEW_PROXY_USER=pr-review-proxy
+   EOF
+   chmod 600 ~/.config/pr-review/host.env
    ```
 
+   Keep these per-host overrides outside the repository clone so `bin/pr-review-update` continues hourly updates.
    When `PR_REVIEW_SANDBOX_USER` is set, `PR_REVIEW_EGRESS_REQUIRED` defaults to `1` so cron fails closed without active firewall rules.
-   On the `gemini` host, also switch `PR_REVIEW_GEMINI_DRIVER=gemini` and set `PR_REVIEW_GEMINI_MODEL` to a Gemini API model name.
+   On the `gemini` host, also add `PR_REVIEW_GEMINI_DRIVER=gemini` and `PR_REVIEW_GEMINI_MODEL=<api-model>` to `~/.config/pr-review/host.env`.
    The `agy` driver uses OAuth and cannot use the API-key proxy.
 
 6. Install the updated crontab and verify host health:
@@ -225,7 +230,7 @@ Keep `hosts/*.env` unchanged until you provision and verify the host.
    bash ~/projects/repos/pr-review/bin/pr-review-health --role ROLE
    ```
 
-   Confirm that the `sandbox` check reports `OK`.
+   Confirm that `clone`, `crontab`, and `sandbox` report `OK`.
 
 ## 4. Move a repository into the organization
 

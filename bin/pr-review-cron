@@ -1047,38 +1047,64 @@ extract_base_instructions() {
 
 extract_pr_context() {
     local target_repo="$1" target_number="$2"
-    local tmp_ctx="" pr_f="" rev_f="" rcom_f="" icom_f=""
+    local tmp_ctx="" pr_f="" rev_f="" rth_f="" icom_f="" thread_query=""
     rm -f -- "$pr_context_file"
     provider_pr_context=""
     (( provider_sandbox_active == 1 || wrapper_submit == 1 )) || return 0
 
     pr_f=$(mktemp "$run_dir/ctx-pr.XXXXXXXX")
     rev_f=$(mktemp "$run_dir/ctx-rev.XXXXXXXX")
-    rcom_f=$(mktemp "$run_dir/ctx-rcom.XXXXXXXX")
+    rth_f=$(mktemp "$run_dir/ctx-rth.XXXXXXXX")
     icom_f=$(mktemp "$run_dir/ctx-icom.XXXXXXXX")
     tmp_ctx=$(mktemp "$run_dir/pr-ctx.XXXXXXXX")
+
+    # Alias inner pageInfo so gh --paginate paginates reviewThreads cleanly.
+    # shellcheck disable=SC2016 # GitHub expands these GraphQL variables.
+    thread_query='query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          reviewThreads(first: 100, after: $endCursor) {
+            nodes {
+              id
+              isResolved
+              isOutdated
+              path
+              line
+              originalLine
+              comments(first: 100) {
+                nodes { databaseId createdAt author { login } body }
+                commentsPageInfo: pageInfo { hasNextPage endCursor }
+              }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    }'
 
     if ! network_call gh api "/repos/$target_repo/pulls/$target_number" >"$pr_f" 2>/dev/null ||
         ! { network_call gh api "/repos/$target_repo/pulls/$target_number/reviews?per_page=100" --paginate 2>/dev/null |
             jq -cs 'add // []' >"$rev_f" 2>/dev/null; } ||
-        ! { network_call gh api "/repos/$target_repo/pulls/$target_number/comments?per_page=100" --paginate 2>/dev/null |
-            jq -cs 'add // []' >"$rcom_f" 2>/dev/null; } ||
+        ! { network_call gh api graphql --paginate -f query="$thread_query" \
+            -F owner="${target_repo%%/*}" -F name="${target_repo#*/}" -F number="$target_number" 2>/dev/null |
+            jq -cse 'if any(.[]; (.errors // []) | length > 0) then error("graphql errors") else [.[].data.repository.pullRequest.reviewThreads.nodes[]?] end' \
+            >"$rth_f" 2>/dev/null; } ||
         ! { network_call gh api "/repos/$target_repo/issues/$target_number/comments?per_page=100" --paginate 2>/dev/null |
             jq -cs 'add // []' >"$icom_f" 2>/dev/null; }; then
-        rm -f -- "$pr_f" "$rev_f" "$rcom_f" "$icom_f" "$tmp_ctx"
+        rm -f -- "$pr_f" "$rev_f" "$rth_f" "$icom_f" "$tmp_ctx"
         printf 'pr-review-cron: failed to fetch pull-request conversation snapshot for %s#%s\n' \
             "$target_repo" "$target_number" >&2
         return 1
     fi
 
-    if ! python3 - "$reviewer" "$prior_review_id" "$tmp_ctx" "$pr_f" "$rev_f" "$rcom_f" "$icom_f" <<'PY'
+    if ! python3 - "$reviewer" "$prior_review_id" "$tmp_ctx" "$pr_f" "$rev_f" "$rth_f" "$icom_f" <<'PY'
 import json, sys
 from pathlib import Path
 
 reviewer = sys.argv[1].lower()
 prior_id = sys.argv[2]
 out_path = Path(sys.argv[3])
-pr_f, rev_f, rcom_f, icom_f = (Path(p) for p in sys.argv[4:8])
+pr_f, rev_f, rth_f, icom_f = (Path(p) for p in sys.argv[4:8])
 
 def parse_json_file(path, expected_type):
     raw = path.read_text(encoding="utf-8")
@@ -1101,13 +1127,16 @@ def pack_section(entries, budget_bytes):
     selected = []
     used = 0
     omitted = 0
-    for block in entries:
+    for idx, block in enumerate(entries):
         bsize = len(block.encode("utf-8"))
         if used + bsize > budget_bytes:
             if not selected:
-                selected.append(clip(block, max(256, budget_bytes - 64)))
+                clipped = clip(block, max(256, budget_bytes - 64))
+                selected.append(clipped)
+                used += len(clipped.encode("utf-8"))
             else:
-                omitted += 1
+                omitted = len(entries) - idx
+                break
             continue
         selected.append(block)
         used += bsize
@@ -1116,9 +1145,54 @@ def pack_section(entries, budget_bytes):
     selected.append("")
     return selected
 
+def format_thread_block(thread, max_bytes=3200):
+    tid = thread.get("id") or "unknown"
+    status = "RESOLVED" if thread.get("isResolved") else "UNRESOLVED"
+    if thread.get("isOutdated"):
+        status += ", OUTDATED"
+    path = thread.get("path") or "unknown"
+    line = thread.get("line") or thread.get("originalLine") or "?"
+    comments = [
+        c for c in ((thread.get("comments") or {}).get("nodes") or [])
+        if isinstance(c, dict)
+    ]
+    header = f"### Thread {tid} [{status}] ({path}:{line})"
+    if not comments:
+        return header + "\n(no comments)\n"
+
+    def fmt_comment(c, label):
+        cid = c.get("databaseId")
+        id_part = f"#{cid}" if cid is not None else "#?"
+        author = (c.get("author") or {}).get("login") or "unknown"
+        created = c.get("createdAt") or ""
+        body = clip(c.get("body", ""), 1200) or "(empty)"
+        return f"- {label} {id_part} @{author} ({created}):\n{body}"
+
+    root_text = fmt_comment(comments[0], "Root")
+    replies = comments[1:]
+    parts = [header, root_text]
+    used = len("\n".join(parts).encode("utf-8"))
+
+    if replies:
+        kept_replies = []
+        omitted_replies = 0
+        for rep in reversed(replies):
+            rtext = fmt_comment(rep, "Reply")
+            rsize = len(rtext.encode("utf-8")) + 1
+            if used + rsize > max_bytes:
+                omitted_replies += 1
+                continue
+            kept_replies.append(rtext)
+            used += rsize
+        kept_replies.reverse()
+        if omitted_replies:
+            parts.append(f"- [... {omitted_replies} middle reply/replies omitted ...]")
+        parts.extend(kept_replies)
+    return "\n".join(parts) + "\n"
+
 pr_obj = parse_json_file(pr_f, dict)
 reviews = parse_json_file(rev_f, list)
-rcomments = parse_json_file(rcom_f, list)
+threads = parse_json_file(rth_f, list)
 icomments = parse_json_file(icom_f, list)
 
 lines = [
@@ -1157,21 +1231,22 @@ for rev in reversed(reviews):
         prior_blocks.append(block)
     else:
         other_blocks.append(block)
-lines.extend(pack_section(prior_blocks + other_blocks, 12288))
+lines.extend(pack_section(prior_blocks + other_blocks, 10240))
 
-lines.append("## Inline review comments (newest first)")
-rcomment_blocks = []
-for c in reversed(rcomments):
-    if not isinstance(c, dict):
-        continue
-    author = (c.get("user") or {}).get("login") or "unknown"
-    path = c.get("path") or "unknown"
-    line = c.get("line") or c.get("original_line") or "?"
-    created = c.get("created_at") or ""
-    rcomment_blocks.append(
-        f"- [{path}:{line}] @{author} ({created}):\n{clip(c.get('body', ''), 2048) or '(empty)'}\n"
-    )
-lines.extend(pack_section(rcomment_blocks, 8192))
+lines.append("## Inline review threads (unresolved reviewer threads first, then unresolved, then resolved)")
+def thread_sort_key(t):
+    nodes = [c for c in ((t.get("comments") or {}).get("nodes") or []) if isinstance(c, dict)]
+    root_author = ((nodes[0].get("author") or {}).get("login") or "").lower() if nodes else ""
+    latest_ts = max((c.get("createdAt") or "" for c in nodes), default="")
+    is_resolved = bool(t.get("isResolved"))
+    is_own_unresolved = (not is_resolved) and (root_author == reviewer)
+    # Sort descending by (is_own_unresolved, not is_resolved, latest_ts)
+    return (1 if is_own_unresolved else 0, 0 if is_resolved else 1, latest_ts)
+
+valid_threads = [t for t in threads if isinstance(t, dict)]
+valid_threads.sort(key=thread_sort_key, reverse=True)
+thread_blocks = [format_thread_block(t) for t in valid_threads]
+lines.extend(pack_section(thread_blocks, 10240))
 
 lines.append("## Issue conversation comments (newest first)")
 icomment_blocks = []
@@ -1191,12 +1266,12 @@ if len(content) > 32768:
 out_path.write_bytes(content)
 PY
     then
-        rm -f -- "$pr_f" "$rev_f" "$rcom_f" "$icom_f" "$tmp_ctx"
+        rm -f -- "$pr_f" "$rev_f" "$rth_f" "$icom_f" "$tmp_ctx"
         printf 'pr-review-cron: failed to format pull-request conversation snapshot for %s#%s\n' \
             "$target_repo" "$target_number" >&2
         return 1
     fi
-    rm -f -- "$pr_f" "$rev_f" "$rcom_f" "$icom_f"
+    rm -f -- "$pr_f" "$rev_f" "$rth_f" "$icom_f"
     chmod 0444 "$tmp_ctx"
     mv -f -- "$tmp_ctx" "$pr_context_file"
 }
@@ -1273,7 +1348,7 @@ prepare_item_sandbox() {
 
     ephemeral_home="$item_sandbox_dir/home"
     ephemeral_tmp="$item_sandbox_dir/tmp"
-    if [[ -f "$ephemeral_tmp/pr-context.md" ]]; then
+    if [[ -n "$ctx_stage" ]]; then
         provider_pr_context="$ephemeral_tmp/pr-context.md"
     fi
     if (( disposable_copy == 1 )); then
@@ -1824,7 +1899,12 @@ is_rate_limit_failure() {
     fi
     if (( status == 0 )); then
         if (( wrapper_submit == 1 )); then
-            last_diag=$(provider_json_error_messages "$out_file" true 2>/dev/null || true)
+            if [[ "$prov" == "codex" ]]; then
+                last_diag=$(codex_error_messages "$out_file" true 2>/dev/null || true)
+            fi
+            if [[ -z "$last_diag" ]]; then
+                last_diag=$(provider_json_error_messages "$out_file" true 2>/dev/null || true)
+            fi
             if [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"; then
                 return 0
             fi
@@ -1931,6 +2011,7 @@ complete_provider_attempt() {
         --review-mode "$review_mode" --marker "_reviewed from: $provider-wsl-cron_" \
         --input "$provider_out" --payload-out "$wrapper_payload" --findings-out "$wrapper_findings"; then
         printf 'pr-review-cron: invalid wrapper verdict for %s\n' "$item"
+        query_after_review "$repo" "$number"
         return
     fi
     if ! metadata=$(network_call gh api "/repos/$repo/pulls/$number" \

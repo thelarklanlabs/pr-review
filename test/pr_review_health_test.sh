@@ -843,4 +843,23 @@ cp -- "$test_dir/crontab.sb.saved" "$FAKE_CRONTAB"
 git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -am "restore codex.env fixture"
 git -C "$clone" push --force -q "$upstream" main
 
+# Sandbox enabled via untracked ~/.config/pr-review/host.env keeps clone clean and passes clone/crontab/sandbox.
+mkdir -p "$home_dir/.config/pr-review"
+cat >"$home_dir/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_WRAPPER_SUBMIT=1
+PR_REVIEW_SANDBOX_USER=pr-review-sandbox
+EOF
+chmod 0600 "$home_dir/.config/pr-review/host.env"
+{
+    printf 'SHELL=/bin/bash\n'
+    HOME="$home_dir" bash "$clone/install.sh" --role codex --print-crontab
+} >"$FAKE_CRONTAB"
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
+    fail "sandbox via ~/.config/pr-review/host.env must pass with clean clone: $output"
+assert_contains "$output" 'OK   clone     ' "host.env override dirtied clone check"
+assert_contains "$output" 'OK   crontab   ' "host.env override failed crontab match"
+assert_contains "$output" 'OK   sandbox   ' "host.env override failed sandbox check"
+rm -f -- "$home_dir/.config/pr-review/host.env"
+cp -- "$test_dir/crontab.sb.saved" "$FAKE_CRONTAB"
+
 printf 'pr_review_health_test.sh: all tests passed\n'

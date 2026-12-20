@@ -123,8 +123,9 @@ This applies to the `gh` token and to both fallback keys.
 Redaction removes the fallback keys from the shell environment, but it is not a security boundary.
 To isolate untrusted pull-request execution, provision the three-UID sandbox with `scripts/setup-sandbox.sh`.
 Store per-role API keys in `/etc/pr-review-proxy/secrets.env` with mode `600` for `pr-review-proxy`.
-Then enable `PR_REVIEW_WRAPPER_SUBMIT=1`, `PR_REVIEW_SANDBOX_USER=pr-review-sandbox`, `PR_REVIEW_PROXY_ENABLED=1`, and `PR_REVIEW_PROXY_USER=pr-review-proxy`.
-On the `gemini` host, switch `PR_REVIEW_GEMINI_DRIVER=gemini` and set `PR_REVIEW_GEMINI_MODEL` for proxy mode.
+Then enable `PR_REVIEW_WRAPPER_SUBMIT=1`, `PR_REVIEW_SANDBOX_USER=pr-review-sandbox`, `PR_REVIEW_PROXY_ENABLED=1`, and `PR_REVIEW_PROXY_USER=pr-review-proxy` in `~/.config/pr-review/host.env`.
+Keeping per-host sandbox overrides in `~/.config/pr-review/host.env` keeps the deployment clone clean for hourly updates.
+On the `gemini` host, set `PR_REVIEW_GEMINI_DRIVER=gemini` and `PR_REVIEW_GEMINI_MODEL` in `~/.config/pr-review/host.env` for proxy mode.
 In sandbox mode, each run uses a disposable copy, ephemeral `HOME` and `TMPDIR`, and a stripped environment.
 The sandboxed user reaches only `127.0.0.1` and `bin/pr-review-proxy`, which injects API keys outside the sandbox.
 Cron requires active egress firewall rules whenever `PR_REVIEW_SANDBOX_USER` is set.

@@ -421,7 +421,7 @@ check_sandbox() {
     fi
 
     if [[ -z "$crontab_user" && -n "$env_user" ]]; then
-        report WARN sandbox "PR_REVIEW_SANDBOX_USER=$env_user is set in hosts/$role.env but not active in crontab; run install.sh --role $role"
+        report WARN sandbox "PR_REVIEW_SANDBOX_USER=$env_user is set in host config but not active in crontab; run install.sh --role $role"
         return
     fi
 
@@ -754,6 +754,12 @@ main() {
     if [[ -f "$host_env" ]]; then
         # shellcheck source=/dev/null
         source "$host_env"
+    fi
+    local host_override="${PR_REVIEW_HOST_OVERRIDE_FILE:-$HOME/.config/pr-review/host.env}"
+    if [[ -f "$host_override" && ! -L "$host_override" ]] &&
+        [[ -z "$(find "$host_override" -maxdepth 0 -perm /022 -print -quit)" ]]; then
+        # shellcheck source=/dev/null
+        source "$host_override"
     fi
 
     printf 'pr-review-health: %s as %s on %s\n' "$role" "$(id -un)" "$(hostname)"

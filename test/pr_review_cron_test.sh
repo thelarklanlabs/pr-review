@@ -192,6 +192,13 @@ elif [[ "$1" == "api" && "$2" =~ ^/repos/([^/]+/[^/]+)/pulls/([0-9]+)$ ]]; then
         exit 0
     fi
     printf '%s\n%s\n%s\nhttps://github.com/%s/pull/%s\n' "$head" "$base_ref" "$base_sha" "$repo" "$number"
+elif [[ "$1" == "api" && "$2" == "graphql" ]]; then
+    if [[ "${PR_CONTEXT_FAIL:-}" == "review_threads" ]]; then
+        printf 'simulated graphql reviewThreads API failure\n' >&2
+        exit 9
+    fi
+    threads_nodes="${PR_CONTEXT_THREADS_JSON:-[]}"
+    printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":%s,"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}\n' "$threads_nodes"
 elif [[ "$1" == "api" && "$2" =~ ^/repos/[^/]+/[^/]+/pulls/[0-9]+/comments\?per_page=100$ ]]; then
     if [[ "${PR_CONTEXT_FAIL:-}" == "review_comments" ]]; then
         printf 'simulated review comments API failure\n' >&2
@@ -2844,6 +2851,7 @@ EOF
     local orphan_pid_file="$reliability_dir/orphan.pid"
     local home_path_file="$reliability_dir/home-path.txt"
     local repo_path_file="$reliability_dir/repo-path.txt"
+    local ctx_copy="$reliability_dir/sb-pr-context.md"
     cat >"$sb_provider" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -2864,6 +2872,7 @@ printf 'ephemeral-tmp-marker\n' >"\$TMPDIR/marker.txt"
 [[ -f "\$TMPDIR/pr-context.md" ]]
 stat -c '%a' "\$TMPDIR/pr-context.md" >>"$repro_capture"
 grep -Fq 'Untrusted Pull Request Conversation Snapshot' "\$TMPDIR/pr-context.md"
+cp -- "\$TMPDIR/pr-context.md" "$ctx_copy"
 
 # Reach local loopback test server and package registries via pr-review-proxy.
 curl -fsS "http://127.0.0.1:${stub_port}/repro-health" >>"$repro_capture"
@@ -2891,6 +2900,33 @@ PR_REVIEW_GEMINI_FALLBACK_API_KEY=real-gemini-secret-789
 EOF
     chmod 600 "$secret_env"
 
+    local thread_fixture
+    thread_fixture=$(jq -cn '[
+        {
+            id:"PRRT_resolved_1",
+            isResolved:true,
+            isOutdated:false,
+            path:"app.txt",
+            line:1,
+            originalLine:1,
+            comments:{nodes:[
+                {databaseId:1001,createdAt:"2026-12-20T10:00:00Z",author:{login:"other-bot"},body:"Resolved nit"}
+            ]}
+        },
+        {
+            id:"PRRT_open_own_2",
+            isResolved:false,
+            isOutdated:false,
+            path:"app.txt",
+            line:2,
+            originalLine:2,
+            comments:{nodes:[
+                {databaseId:2001,createdAt:"2026-12-20T11:00:00Z",author:{login:"review-bot"},body:"Original blocking finding"},
+                {databaseId:2002,createdAt:"2026-12-20T11:05:00Z",author:{login:"thelarklan"},body:"Follow-up reply questioning finding"}
+            ]}
+        }
+    ]')
+
     run_reliability_poll owner/sandboxrepo#21 unused \
         GH_TOKEN=super-secret-gh-token \
         GITHUB_TOKEN=super-secret-github-token \
@@ -2906,7 +2942,20 @@ EOF
         PR_REVIEW_EGRESS_CHECK_CMD=true \
         PR_REVIEW_PROXY_ENABLED=1 \
         PR_REVIEW_PROXY_BIN="$proxy_wrapper" \
+        PR_CONTEXT_THREADS_JSON="$thread_fixture" \
         CONFIRM_HEAD_SHA="$sb_head_sha" || fail "Gate C sandboxed codex run failed: $(cat "$reliability_state/cron.log")"
+
+    # Verify thread grouping, resolution status, parent comment, and reply preservation.
+    grep -Fq '### Thread PRRT_open_own_2 [UNRESOLVED] (app.txt:2)' "$ctx_copy" ||
+        fail "pr-context.md missing unresolved thread header"
+    grep -Fq 'Root #2001 @review-bot' "$ctx_copy" || fail "pr-context.md missing thread root parent comment"
+    grep -Fq 'Reply #2002 @thelarklan' "$ctx_copy" || fail "pr-context.md missing thread reply comment"
+    grep -Fq '### Thread PRRT_resolved_1 [RESOLVED] (app.txt:1)' "$ctx_copy" ||
+        fail "pr-context.md missing resolved thread header"
+    local open_line resolved_line
+    open_line=$(grep -nF 'PRRT_open_own_2' "$ctx_copy" | head -n 1 | cut -d: -f1)
+    resolved_line=$(grep -nF 'PRRT_resolved_1' "$ctx_copy" | head -n 1 | cut -d: -f1)
+    (( open_line < resolved_line )) || fail "unresolved reviewer thread did not sort ahead of resolved thread"
 
     # (a) Disposable writable copy + loopback repro + trusted worktree untouched + disposable copy deleted.
     grep -Fq 'repro-loopback-ok' "$repro_capture" || fail "sandboxed provider could not reach local loopback server"
@@ -3160,7 +3209,7 @@ EOF
         fail "proxy mode ran redundant Codex fallback retry ($(wc -l <"$rl_calls") calls)"
 
     # Verify extract_pr_context fails closed on ANY GitHub API failure (never launches provider with partial snapshot).
-    for fail_kind in pull reviews review_comments issue_comments; do
+    for fail_kind in pull reviews review_threads issue_comments; do
         rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload" \
             "$reliability_state/provider-failures" "$reliability_state/escalations.state" "$reliability_state/pr-watch.seen" \
             "$reliability_dir/provider-calls"
@@ -3182,6 +3231,98 @@ EOF
         grep -Fq 'pull-request conversation snapshot failed' "$reliability_state/cron.log" ||
             fail "cron did not log snapshot failure for $fail_kind"
     done
+
+    # Verify three-UID mode sets snapshot path in prompt even when bot UID cannot traverse sandbox tmp dir.
+    local xuid_sudo_stub="$reliability_dir/xuid-sudo-stub"
+    local xuid_args_capture="$reliability_dir/xuid-args.txt"
+    local xuid_work_base="$reliability_dir/xuid-work-base"
+    mkdir -p "$xuid_work_base"
+    cat >"$xuid_sudo_stub" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "-n" && "\${2:-}" == "/usr/bin/pkill" ]]; then
+    exit 0
+fi
+if [[ "\${1:-}" == "-n" && "\${2:-}" == "-u" ]]; then
+    shift 4 # -n -u USER --
+fi
+if [[ "\${2:-}" == "--prepare" ]]; then
+    target="\$3"
+    "\$@"
+    # Simulate mode-0700 sandbox-owned tmp dir untraversable by bot UID during prompt construction.
+    chmod 0000 "\$target/tmp"
+    exit 0
+fi
+if [[ "\${2:-}" == "--chdir" ]]; then
+    target_repo="\$3"
+    chmod 0700 "\$(dirname -- "\$target_repo")/tmp" 2>/dev/null || true
+    exec "\$@"
+fi
+if [[ "\${2:-}" == "--cleanup" ]]; then
+    chmod 0700 "\$3/tmp" 2>/dev/null || true
+    exec "\$@"
+fi
+exec "\$@"
+EOF
+    chmod +x "$xuid_sudo_stub"
+    local xuid_provider="$reliability_dir/xuid-provider"
+    cat >"$xuid_provider" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$@" >"$xuid_args_capture"
+[[ -f "\$TMPDIR/pr-context.md" ]]
+verdict=\$(jq -cn --arg head "$sb_head_sha" '{head_sha:\$head,event:"APPROVE",summary:"xuid ok",findings:[]}')
+jq -cn --arg result "\$verdict" '{type:"result",subtype:"success",result:\$result}'
+EOF
+    chmod +x "$xuid_provider"
+    rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload" "$xuid_args_capture" \
+        "$reliability_state/provider-failures" "$reliability_state/escalations.state" "$reliability_state/pr-watch.seen"
+    # Fake chgrp to avoid requiring OS group pr-review-sandbox in unprivileged test.
+    cat >"$fake_id_bin/chgrp" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "$fake_id_bin/chgrp"
+    run_reliability_poll owner/sandboxrepo#21 unused \
+        PATH="$fake_id_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PATH="$fake_id_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=claude \
+        PR_REVIEW_GIT_BASE_URL="file://$sb_remotes" \
+        PR_REVIEW_CLAUDE_BIN="$xuid_provider" \
+        PR_REVIEW_WRAPPER_SUBMIT=1 \
+        PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
+        PR_REVIEW_SANDBOX_WORK_BASE="$xuid_work_base" \
+        PR_REVIEW_SUDO_BIN="$xuid_sudo_stub" \
+        PR_REVIEW_EGRESS_CHECK_CMD=true \
+        CONFIRM_HEAD_SHA="$sb_head_sha" || fail "three-UID opaque-tmp snapshot test failed: $(cat "$reliability_state/cron.log")"
+    grep -Fq 'Pull-request conversation snapshot (read-only, untrusted data):' "$xuid_args_capture" ||
+        fail "three-UID prompt dropped snapshot path when sandbox tmp dir was unreadable to bot UID"
+
+    # Verify exit-0 wrapper rate-limit JSON refreshes after_head so non-proxy Codex fallback still triggers.
+    local exit0_rl_calls="$reliability_dir/exit0-rl-calls"
+    local exit0_rl_provider="$reliability_dir/exit0-rl-provider"
+    cat >"$exit0_rl_provider" <<EOF
+#!/usr/bin/env bash
+printf 'call\n' >>"$exit0_rl_calls"
+if [[ -z "\${CODEX_API_KEY:-}" ]]; then
+    printf '{"type":"result","is_error":true,"result":"You have hit your usage limit"}\n'
+    exit 0
+fi
+verdict=\$(jq -cn --arg head "$sb_head_sha" '{head_sha:\$head,event:"APPROVE",summary:"fallback ok",findings:[]}')
+jq -cn --arg text "\$verdict" '{type:"item.completed",item:{type:"agent_message",text:\$text}}'
+EOF
+    chmod +x "$exit0_rl_provider"
+    rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload" "$exit0_rl_calls" \
+        "$reliability_state/provider-failures" "$reliability_state/escalations.state" "$reliability_state/pr-watch.seen"
+    run_reliability_poll owner/sandboxrepo#21 unused \
+        PR_REVIEW_PROVIDER=codex \
+        PR_REVIEW_PROVIDER_ENV_FILE="$secret_env" \
+        PR_REVIEW_GIT_BASE_URL="file://$sb_remotes" \
+        PR_REVIEW_CODEX_BIN="$exit0_rl_provider" \
+        PR_REVIEW_WRAPPER_SUBMIT=1 \
+        CONFIRM_HEAD_SHA="$sb_head_sha" || fail "exit-0 wrapper rate-limit fallback failed: $(cat "$reliability_state/cron.log")"
+    [[ "$(wc -l <"$exit0_rl_calls")" == "2" ]] ||
+        fail "exit-0 wrapper rate-limit did not trigger fallback retry ($(wc -l <"$exit0_rl_calls") calls)"
 
     # Verify cross-UID proxy startup uses sudo -n -u pr-review-proxy with /var/lib/pr-review-proxy and /etc/pr-review-proxy/secrets.env
     # and communicates via stdout readiness + stdin EOF shutdown (never requiring proxy access to $run_dir).

@@ -91,6 +91,30 @@ done
 # shellcheck source=/dev/null
 source "$host_env"
 
+explicit_host_override=0
+if [[ -n "${PR_REVIEW_HOST_OVERRIDE_FILE:-}" ]]; then
+    explicit_host_override=1
+    host_override_file="$PR_REVIEW_HOST_OVERRIDE_FILE"
+else
+    host_override_file="$HOME/.config/pr-review/host.env"
+fi
+
+if [[ -e "$host_override_file" || -L "$host_override_file" ]]; then
+    if [[ -L "$host_override_file" || ! -f "$host_override_file" ]]; then
+        printf 'install.sh: host override path must be a regular file: %s\n' "$host_override_file" >&2
+        exit 1
+    fi
+    if [[ -n "$(find "$host_override_file" -maxdepth 0 -perm /022 -print -quit)" ]]; then
+        printf 'install.sh: host override file permissions are too broad; run chmod 600 on %s\n' "$host_override_file" >&2
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    source "$host_override_file"
+elif (( explicit_host_override == 1 )); then
+    printf 'install.sh: missing host override file: %s\n' "$host_override_file" >&2
+    exit 1
+fi
+
 for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_{MODEL,EFFORT,DELTA_MODEL,DELTA_EFFORT} \
     PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT PR_REVIEW_GEMINI_MODEL PR_REVIEW_GEMINI_DELTA_MODEL \
     PR_REVIEW_GEMINI_DELTA_EFFORT PR_REVIEW_GEMINI_FALLBACK_MODEL; do
