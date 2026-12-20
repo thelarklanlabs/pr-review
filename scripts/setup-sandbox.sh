@@ -658,7 +658,8 @@ if (( dry_run == 1 )); then
     printf 'useradd --system --shell /usr/sbin/nologin --create-home %s\n' "$sandbox_user"
     printf 'useradd --system --shell /usr/sbin/nologin --create-home %s\n' "$proxy_user"
     printf 'usermod -aG %s %s\n' "$sandbox_user" "$bot_user"
-    printf 'install -d -o %s -g %s -m 0750 %s\n' "$bot_user" "$sandbox_user" "$sandbox_work_base"
+    printf 'install -d -o %s -g %s -m 2750 %s\n' "$bot_user" "$sandbox_user" "$sandbox_work_base"
+    printf 'chmod 2750 %s\n' "$sandbox_work_base"
     printf 'install -d -o %s -g %s -m 0700 %s %s/cache\n' "$proxy_user" "$proxy_user" "$proxy_state_dir" "$proxy_state_dir"
     printf 'install -d -o %s -g %s -m 0700 %s\n' "$proxy_user" "$proxy_user" "$proxy_secret_dir"
     printf '\n# %s (mode 0644, root:root)\n' "$sandbox_conf"
@@ -701,7 +702,8 @@ if [[ "$sandbox_uid" == "0" || "$proxy_uid" == "0" ||
 fi
 
 usermod -aG "$sandbox_user" "$bot_user"
-install -d -o "$bot_user" -g "$sandbox_user" -m 0750 "$sandbox_work_base"
+install -d -o "$bot_user" -g "$sandbox_user" -m 2750 "$sandbox_work_base"
+chmod 2750 "$sandbox_work_base"
 install -d -o "$proxy_user" -g "$proxy_user" -m 0700 "$proxy_state_dir" "$proxy_state_dir/cache"
 install -d -o "$proxy_user" -g "$proxy_user" -m 0700 "$proxy_secret_dir"
 

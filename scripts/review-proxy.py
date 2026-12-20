@@ -590,6 +590,7 @@ def make_handler(ctx):
             target = self._build_upstream_target(upstream_parsed, rest, query)
 
             conn = self._open_upstream(upstream_parsed)
+            headers_sent = False
             try:
                 conn.request(self.command, target, body=body if body else None, headers=forward_headers)
                 resp = conn.getresponse()
@@ -604,6 +605,7 @@ def make_handler(ctx):
                             return
                     except ValueError:
                         pass
+                headers_sent = True
                 self.send_response(resp.status, resp.reason)
                 for key, value in resp.getheaders():
                     low = key.lower()
@@ -632,7 +634,10 @@ def make_handler(ctx):
                     cached=False,
                 )
             except (OSError, http.client.HTTPException) as exc:
-                self._send_simple(502, f"upstream error: {exc}", route=route)
+                if not headers_sent:
+                    self._send_simple(502, f"upstream error: {exc}", route=route)
+                else:
+                    ctx.log_request(self.command, route, self.path, 502, cached=False)
             finally:
                 conn.close()
 

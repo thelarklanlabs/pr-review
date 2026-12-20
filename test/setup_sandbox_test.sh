@@ -49,6 +49,8 @@ assert_contains "$plan" 'useradd --system --shell /usr/sbin/nologin --create-hom
     "dry-run missing sandbox user creation"
 assert_contains "$plan" 'useradd --system --shell /usr/sbin/nologin --create-home pr-review-proxy' \
     "dry-run missing proxy user creation"
+assert_contains "$plan" 'install -d -o codex -g pr-review-sandbox -m 2750 /var/tmp/pr-review-sandbox' \
+    "dry-run missing setgid 2750 on sandbox work base"
 assert_contains "$plan" 'install -d -o pr-review-proxy -g pr-review-proxy -m 0700 /var/lib/pr-review-proxy /var/lib/pr-review-proxy/cache' \
     "dry-run missing proxy state/cache dir provisioning"
 assert_contains "$plan" 'install -d -o pr-review-proxy -g pr-review-proxy -m 0700 /etc/pr-review-proxy' \
@@ -376,10 +378,13 @@ sb_item="$test_dir/sandbox.unit123"
 mkdir -p "$sb_item"
 git -C "$seed_repo" bundle create "$sb_item/pr.bundle" refs/pr-review/bases/7 refs/pr-review/heads/7 >/dev/null 2>&1
 
-"$runner_bin" --prepare "$sb_item" --bundle "$sb_item/pr.bundle" --number 7 --head "$seed_sha" --gemini-cli-home
-rm -f -- "$sb_item/pr.bundle"
+printf '# Snapshot\nprior finding\n' >"$sb_item/pr-context.in"
+"$runner_bin" --prepare "$sb_item" --bundle "$sb_item/pr.bundle" --number 7 --head "$seed_sha" --pr-context "$sb_item/pr-context.in" --gemini-cli-home
+rm -f -- "$sb_item/pr.bundle" "$sb_item/pr-context.in"
 assert_eq "$(git -C "$sb_item/repo" rev-parse HEAD)" "$seed_sha" "--prepare did not check out bundle head"
 [[ -f "$sb_item/home/.gemini-cli-home/.gemini/settings.json" ]] || fail "--prepare --gemini-cli-home did not write settings.json"
+[[ -f "$sb_item/tmp/pr-context.md" ]] || fail "--prepare --pr-context did not install tmp/pr-context.md"
+assert_eq "$(stat -c %a -- "$sb_item/tmp/pr-context.md")" "444" "pr-context.md must have read-only mode 444"
 
 mkdir -p "$sb_item/tmp/locked/deep"
 printf 'secret' >"$sb_item/tmp/locked/deep/f"

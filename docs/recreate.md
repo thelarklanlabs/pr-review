@@ -174,6 +174,7 @@ Keep `hosts/*.env` unchanged until you provision and verify the host.
    ```
 
    The script creates `pr-review-sandbox` and `pr-review-proxy` as locked system accounts.
+   It creates `/var/tmp/pr-review-sandbox` with setgid mode `2750` so new run folders inherit group `pr-review-sandbox`.
    It creates `/var/lib/pr-review-proxy` and `/etc/pr-review-proxy` for the proxy user.
    It installs `/usr/local/libexec/pr-review-sandbox-check` as a root-owned verifier.
    It installs `/etc/sudoers.d/pr-review-sandbox` with mode `0440` after `visudo` validation.
@@ -191,13 +192,17 @@ Keep `hosts/*.env` unchanged until you provision and verify the host.
    sudo chmod 0600 /etc/pr-review-proxy/secrets.env
    ```
 
-4. Verify provisioning and run the live three-UID smoke test as the bot user:
+4. Confirm `pr-review-sandbox` and `pr-review-proxy` can traverse the repository path and provider CLI path.
+   On hosts with a `0700` home directory, install the provider CLI under `/usr/local/bin` or grant traversal on parent folders.
+   Then verify provisioning and run the live three-UID smoke test as the bot user:
 
    ```bash
    sudo -n /usr/local/libexec/pr-review-sandbox-check
-   bash ~/projects/repos/pr-review/scripts/smoke-sandbox-3uid.sh
+   bash ~/projects/repos/pr-review/scripts/smoke-sandbox-3uid.sh --provider-bin "$(command -v CLI)"
    ```
 
+   Replace `CLI` with `codex`, `claude`, or `gemini`.
+   If the current shell has not refreshed its supplementary groups yet, open a new login session or run via `sg pr-review-sandbox`.
    Continue only when every line starts with `OK`.
 
 5. Enable wrapper submission, the sandbox user, and the loopback proxy in `hosts/ROLE.env`:

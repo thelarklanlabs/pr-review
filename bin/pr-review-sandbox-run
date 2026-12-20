@@ -5,7 +5,7 @@ usage() {
     cat >&2 <<EOF
 usage:
   $0 --chdir DIR [--env KEY=VALUE]... -- COMMAND [ARGS...]
-  $0 --prepare DIR [--bundle FILE --number NUM --head SHA] [--gemini-cli-home]
+  $0 --prepare DIR [--bundle FILE --number NUM --head SHA] [--pr-context FILE] [--gemini-cli-home]
   $0 --cleanup DIR
 EOF
 }
@@ -85,6 +85,7 @@ JSON
 mode="exec"
 target_dir=""
 bundle_file=""
+pr_context_in=""
 pr_number=""
 pr_head=""
 gemini_cli_home=0
@@ -107,6 +108,11 @@ while (($# > 0)); do
         --bundle)
             (($# >= 2)) || { usage; exit 2; }
             bundle_file="$2"
+            shift 2
+            ;;
+        --pr-context)
+            (($# >= 2)) || { usage; exit 2; }
+            pr_context_in="$2"
             shift 2
             ;;
         --number)
@@ -170,6 +176,14 @@ case "$mode" in
                 "+refs/pr-review/bases/$pr_number:refs/pr-review/bases/$pr_number" \
                 "+refs/pr-review/heads/$pr_number:refs/pr-review/heads/$pr_number"
             git -C "$target_dir/repo" checkout --quiet --force --detach "$pr_head"
+        fi
+        if [[ -n "$pr_context_in" ]]; then
+            if [[ ! -f "$pr_context_in" || -L "$pr_context_in" ]]; then
+                printf 'pr-review-sandbox-run: invalid --pr-context file: %s\n' "$pr_context_in" >&2
+                exit 2
+            fi
+            cp -- "$pr_context_in" "$target_dir/tmp/pr-context.md"
+            chmod 0444 "$target_dir/tmp/pr-context.md"
         fi
         if (( gemini_cli_home == 1 )); then
             write_gemini_cli_settings "$target_dir/home/.gemini-cli-home"

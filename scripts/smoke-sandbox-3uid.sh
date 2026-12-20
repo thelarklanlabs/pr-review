@@ -5,7 +5,7 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_dir=$(cd -- "$script_dir/.." && pwd)
 
 usage() {
-    printf 'usage: %s [--sandbox-user USER] [--proxy-user USER] [--work-base DIR] [--check-bin PATH] [--proxy-secret-file FILE] [--egress-ipv4-target HOST:PORT] [--egress-ipv6-target HOST:PORT] [--skip-egress-probe]\n' "$0" >&2
+    printf 'usage: %s [--sandbox-user USER] [--proxy-user USER] [--work-base DIR] [--check-bin PATH] [--proxy-secret-file FILE] [--provider-bin PATH] [--egress-ipv4-target HOST:PORT] [--egress-ipv6-target HOST:PORT] [--skip-egress-probe]\n' "$0" >&2
 }
 
 sandbox_user="pr-review-sandbox"
@@ -14,6 +14,7 @@ work_base="${PR_REVIEW_SANDBOX_WORK_BASE:-/var/tmp/pr-review-sandbox}"
 check_bin="${PR_REVIEW_SANDBOX_CHECK_BIN:-/usr/local/libexec/pr-review-sandbox-check}"
 proxy_state_dir="${PR_REVIEW_PROXY_STATE_DIR:-/var/lib/pr-review-proxy}"
 proxy_secret_file="${PR_REVIEW_PROXY_SECRET_ENV_FILE:-/etc/pr-review-proxy/secrets.env}"
+provider_bin="${PR_REVIEW_PROVIDER_BIN:-}"
 sudo_bin="${PR_REVIEW_SUDO_BIN:-sudo}"
 egress_ipv4_target="1.1.1.1:443"
 egress_ipv6_target="[2606:4700:4700::1111]:443"
@@ -44,6 +45,11 @@ while (($# > 0)); do
         --proxy-secret-file)
             (($# >= 2)) || { usage; exit 2; }
             proxy_secret_file="$2"
+            shift 2
+            ;;
+        --provider-bin)
+            (($# >= 2)) || { usage; exit 2; }
+            provider_bin="$2"
             shift 2
             ;;
         --egress-ipv4-target)
@@ -196,12 +202,23 @@ head_sha=$(git -C "$seed_repo" rev-parse HEAD)
 git -C "$seed_repo" update-ref refs/pr-review/bases/1 "$head_sha"
 git -C "$seed_repo" update-ref refs/pr-review/heads/1 "$head_sha"
 
+ensure_sandbox_group() {
+    local target="$1" current_grp=""
+    current_grp=$(stat -c %G -- "$target" 2>/dev/null || true)
+    if [[ "$current_grp" == "$sandbox_user" ]]; then
+        return 0
+    fi
+    if ! chgrp "$sandbox_user" "$target" 2>/dev/null; then
+        fail "group: cannot chgrp $target to $sandbox_user (start a new login session, run via 'sg $sandbox_user -c ...', or re-run sudo scripts/setup-sandbox.sh so $work_base has setgid mode 2750)"
+    fi
+}
+
 item_dir=$(mktemp -d "$work_base/sandbox.smoke.XXXXXXXX")
-chgrp "$sandbox_user" "$item_dir"
-chmod 0770 "$item_dir"
+ensure_sandbox_group "$item_dir"
+chmod 2770 "$item_dir"
 bundle_path="$item_dir/pr.bundle"
 git -C "$seed_repo" bundle create "$bundle_path" refs/pr-review/bases/1 refs/pr-review/heads/1 >/dev/null 2>&1
-chgrp "$sandbox_user" "$bundle_path"
+ensure_sandbox_group "$bundle_path"
 chmod 0640 "$bundle_path"
 
 "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" \
@@ -217,6 +234,19 @@ actual_sha=$("$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandb
     git rev-parse HEAD)
 [[ "$actual_sha" == "$head_sha" ]] || fail "git: expected $head_sha, got $actual_sha"
 ok "git       cross-UID checkout owned by $sandbox_user passed git rev-parse HEAD"
+
+if [[ -n "$provider_bin" ]]; then
+    if ! "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" \
+        --chdir "$item_dir/repo" \
+        --env "PATH=$PATH" \
+        --env "HOME=$item_dir/home" \
+        --env "TMPDIR=$item_dir/tmp" \
+        --env "LC_ALL=C" -- \
+        "$provider_bin" --version >/dev/null 2>&1; then
+        fail "provider: $sandbox_user cannot execute $provider_bin --version (ensure parent directories are traversable by $sandbox_user or install CLI in /usr/local/bin)"
+    fi
+    ok "provider  $sandbox_user executed $provider_bin --version"
+fi
 
 # 4. Credential isolation check.
 for secret_path in "$HOME/.config/gh/hosts.yml" "$HOME/.config/pr-review/provider.env" "$proxy_secret_file"; do
@@ -335,7 +365,7 @@ fi
 # 6. Synchronized orphan startup + verified process teardown + mode-0000 cleanup.
 orphan_pid_file="$item_dir/orphan.pid"
 : >"$orphan_pid_file"
-chgrp "$sandbox_user" "$orphan_pid_file"
+ensure_sandbox_group "$orphan_pid_file"
 chmod 0660 "$orphan_pid_file"
 # shellcheck disable=SC2016
 "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" \

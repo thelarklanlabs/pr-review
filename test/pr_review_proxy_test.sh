@@ -226,6 +226,17 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(resp)
             return
+        if self.path == "/gemini/v1beta/models/gemini-drop:streamGenerateContent":
+            # Send headers and partial SSE chunk, then abruptly drop the socket mid-stream.
+            chunk = b"data: {\"partial\":true}\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(chunk)
+            self.wfile.flush()
+            self.close_connection = True
+            return
         if self.path == "/gemini/v1beta/models/gemini-4:streamGenerateContent?alt=sse":
             resp = b"data: {\"candidates\":[]}\n\n"
             self.send_response(200)
@@ -270,7 +281,7 @@ cache_dir="$test_dir/cache"
     --log-file "$log_file" \
     --cache-dir "$cache_dir" \
     --secret-env-file "$secret_env" \
-    --max-requests 25 \
+    --max-requests 26 \
     --max-request-bytes 512 \
     --max-response-bytes 1024 \
     --max-cache-bytes 80 \
@@ -342,6 +353,11 @@ assert_eq "$oversize_req_code" "413" "request exceeding --max-request-bytes must
 # Oversized model response body is rejected with 502.
 oversize_model_resp=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$base/anthropic/v1/messages/count_tokens" -d '{}')
 assert_eq "$oversize_model_resp" "502" "model response exceeding --max-response-bytes must return 502"
+
+# Mid-stream upstream error after headers are sent must NOT write a second HTTP/1.1 502 response into the stream.
+mid_stream_out=$(curl -sS -X POST "$base/gemini/v1beta/models/gemini-drop:streamGenerateContent" -d '{}' 2>/dev/null || true)
+assert_contains "$mid_stream_out" '{"partial":true}' "partial SSE chunk missing before drop"
+assert_not_contains "$mid_stream_out" 'HTTP/1.1 502' "mid-stream error injected second HTTP response into stream"
 
 # 5. Read-only package registry routes: mutable metadata NOT cached, immutable artifacts cached, redirects validated.
 pypi_html=$(curl -fsS "$base/pypi/simple/demo/")
