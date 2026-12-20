@@ -36,6 +36,17 @@ assert_contains "$codex_cron" '19 * * * * ' "codex updater schedule missing"
 assert_contains "$codex_cron" "$install_dir/bin/pr-review-update" "codex updater path mismatch"
 assert_contains "$codex_cron" 'PR_REVIEW_OWNER=thelarklan,thelarklanlabs' "codex owner list missing"
 
+printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\n' >>"$install_dir/hosts/codex.env"
+wrapper_cron=$("$install_dir/install.sh" --role codex --print-crontab)
+assert_contains "$wrapper_cron" 'PR_REVIEW_WRAPPER_SUBMIT=1' "wrapper mode missing from cron"
+printf '\nPR_REVIEW_WRAPPER_SUBMIT=2\n' >>"$install_dir/hosts/codex.env"
+if "$install_dir/install.sh" --role codex --print-crontab >"$test_dir/invalid-wrapper.out" 2>"$test_dir/invalid-wrapper.err"; then
+    fail "installer accepted invalid wrapper mode"
+fi
+grep -Fq PR_REVIEW_WRAPPER_SUBMIT "$test_dir/invalid-wrapper.err" || fail "missing wrapper mode diagnostic"
+[[ ! -s "$test_dir/invalid-wrapper.out" ]] || fail "installer rendered invalid wrapper mode"
+cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env"
+
 claude_cron=$("$install_dir/install.sh" --role claude --print-crontab)
 assert_contains "$claude_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "claude must run each minute"
 assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_MODEL=opus' "claude model mismatch"

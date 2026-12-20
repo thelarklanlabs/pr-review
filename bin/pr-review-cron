@@ -46,6 +46,22 @@ case "$provider" in
         ;;
 esac
 
+wrapper_submit="${PR_REVIEW_WRAPPER_SUBMIT-0}"
+case "$wrapper_submit" in
+    0)
+        submission_mode=agent-gh-api
+        provider_output_format=text
+        ;;
+    1)
+        submission_mode=wrapper-stdout
+        provider_output_format=json
+        ;;
+    *)
+        printf 'pr-review-cron: PR_REVIEW_WRAPPER_SUBMIT must be 0 or 1\n' >&2
+        exit 2
+        ;;
+esac
+
 max_failures="${PR_REVIEW_MAX_FAILURES:-3}"
 if [[ ! "$max_failures" =~ ^[1-9][0-9]*$ ]]; then
     printf 'pr-review-cron: PR_REVIEW_MAX_FAILURES must be a positive integer\n' >&2
@@ -243,6 +259,9 @@ delta_file="$run_dir/state.delta"
 failure_next="$run_dir/provider-failures.next"
 provider_out="$run_dir/provider.out"
 provider_err="$run_dir/provider.err"
+wrapper_payload="$run_dir/review-payload.json"
+wrapper_findings="$run_dir/review-findings.json"
+submit_helper="$script_dir/../scripts/review-submit.py"
 alert_next="$run_dir/last-alert-key.next"
 cleanup_stamp_next="$run_dir/last-cleanup.next"
 gemini_cli_home="$run_dir/gemini-cli-home"
@@ -251,7 +270,7 @@ escalation_next=""
 cleanup() {
     rm -f -- "$work_file" "$error_file" "$candidate_state" "$before_state" \
         "$delta_file" "$failure_next" "$provider_out" "$provider_err" "$alert_next" \
-        "$cleanup_stamp_next" "${candidate_state}.lock"
+        "$cleanup_stamp_next" "${candidate_state}.lock" "$wrapper_payload" "$wrapper_findings"
     if [[ -n "$escalation_next" ]]; then
         rm -f -- "$escalation_next"
     fi
@@ -793,7 +812,7 @@ run_provider() {
             }
             claude_args=(
                 --print --permission-mode bypassPermissions
-                --no-session-persistence --output-format text
+                --no-session-persistence --output-format "$provider_output_format"
                 --model "$model"
             )
             if [[ -n "$effort" ]]; then
@@ -814,7 +833,7 @@ run_provider() {
                     # The CLI starts in pr_scratch. Add the sibling worktree to its workspace,
                     # or the file and shell tools reject paths in the checkout.
                     gemini_args=(
-                        --prompt "$prompt" --approval-mode yolo --output-format text
+                        --prompt "$prompt" --approval-mode yolo --output-format "$provider_output_format"
                         --include-directories "$pr_worktree"
                     )
                     if [[ -n "$model" ]]; then
@@ -837,7 +856,7 @@ run_provider() {
                     }
                     agy_args=(
                         --dangerously-skip-permissions
-                        --output-format text
+                        --output-format "$provider_output_format"
                         --print-timeout "$effective_timeout"
                         --model "$model"
                     )
@@ -1036,9 +1055,61 @@ query_after_review() {
     after_decisive_state="${after_review[8]:-}"
 }
 
+complete_provider_attempt() {
+    if (( wrapper_submit == 0 || provider_status != 0 )); then
+        query_after_review "$repo" "$number"
+        return
+    fi
+
+    local metadata response
+    local -a live=()
+    wrapper_review_id=""
+    after_head=""
+    after_review_id=""
+    after_review_commit=""
+    after_review_state=""
+    after_head_status=0
+    after_review_status=0
+
+    if ! python3 "$submit_helper" --provider "$active_submit_provider" --expected-head "$current_head" \
+        --review-mode "$review_mode" --marker "_reviewed from: $provider-wsl-cron_" \
+        --input "$provider_out" --payload-out "$wrapper_payload" --findings-out "$wrapper_findings"; then
+        printf 'pr-review-cron: invalid wrapper verdict for %s\n' "$item"
+        return
+    fi
+    if ! metadata=$(network_call gh api "/repos/$repo/pulls/$number" \
+        --jq '(.head.sha // ""), (.base.ref // ""), (.state // "")'); then
+        printf 'pr-review-cron: could not recheck pull request before submitting %s\n' "$item"
+        return
+    fi
+    mapfile -t live <<<"$metadata"
+    after_head="${live[0]:-}"
+    if [[ "$after_head" != "$current_head" || "${live[1]:-}" != "$base_ref" || "${live[2]:-}" != "open" ]]; then
+        printf 'pr-review-cron: head, base branch, or state changed before submitting %s\n' "$item"
+        return
+    fi
+    if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" ]] &&
+        has_active_owner_waiver "$repo" "$number" "$current_head"; then
+        waived_in_flight=1
+        return
+    fi
+
+    if ! response=$(network_call gh api --method POST "/repos/$repo/pulls/$number/reviews" \
+        --input "$wrapper_payload"); then
+        printf 'pr-review-cron: could not submit wrapper review for %s\n' "$item"
+        return
+    fi
+    if ! wrapper_review_id=$(jq -er '.id | select(type == "number" and . > 0)' <<<"$response"); then
+        printf 'pr-review-cron: wrapper submission returned no review ID for %s\n' "$item"
+        return
+    fi
+    query_after_review "$repo" "$number"
+}
+
 is_review_confirmed() {
     (( provider_status == 0 && after_head_status == 0 && after_review_status == 0 )) &&
         [[ -n "$after_review_id" ]] &&
+        { (( wrapper_submit == 0 )) || [[ "$after_review_id" == "$wrapper_review_id" ]]; } &&
         [[ "$after_review_id" != "$before_review_id" ]] &&
         [[ "$after_review_commit" == "$current_head" && "$after_head" == "$current_head" ]] &&
         { [[ "$review_mode" == "same-head-followup" ]] ||
@@ -1048,6 +1119,14 @@ is_review_confirmed() {
 log_review_telemetry() {
     local endpoint="/repos/$repo/pulls/$number/reviews/$after_review_id"
     local review_json comments_json
+    local -a telemetry_args=(
+        "$reviews_log_file" "$repo" "$number" "$current_head" "$review_mode" "$((earlier_change_requests + 1))"
+        "$provider" "$selected_model" "$selected_effort" "$after_review_state" "$duration_s" "$used_fallback"
+    )
+    if (( wrapper_submit == 1 )); then
+        python3 "$script_dir/../scripts/review-telemetry.py" "${telemetry_args[@]}" --findings-file "$wrapper_findings"
+        return
+    fi
     if ! review_json=$(network_call gh api "$endpoint" 2>/dev/null) ||
         ! comments_json=$(network_call gh api "$endpoint/comments?per_page=100" --paginate 2>/dev/null | jq -cs 'add // []' 2>/dev/null); then
         printf 'pr-review-cron: could not fetch findings for confirmed review %s\n' "$after_review_id"
@@ -1055,9 +1134,7 @@ log_review_telemetry() {
         comments_json='[]'
     fi
     printf '%s\n%s\n' "$review_json" "$comments_json" |
-        python3 "$script_dir/../scripts/review-telemetry.py" "$reviews_log_file" \
-            "$repo" "$number" "$current_head" "$review_mode" "$((earlier_change_requests + 1))" \
-            "$provider" "$selected_model" "$selected_effort" "$after_review_state" "$duration_s" "$used_fallback"
+        python3 "$script_dir/../scripts/review-telemetry.py" "${telemetry_args[@]}"
 }
 
 can_retry_codex_fallback() {
@@ -1348,6 +1425,7 @@ while IFS= read -r item; do
         "## Run context" \
         "- Pull request: $item (${pr_url:-https://github.com/$repo/pull/$number})" \
         "- Review mode: $review_mode" \
+        "- Submission mode: $submission_mode" \
         "- Base branch: origin/$base_ref (${base_sha:-unknown})" \
         "- Target head SHA: $current_head" \
         "- Prepared git worktree (clean detached HEAD): $pr_worktree" \
@@ -1385,11 +1463,16 @@ while IFS= read -r item; do
     cat -- "$provider_err"
 
     item_auth_alert=0
-    query_after_review "$repo" "$number"
-
     waived_in_flight=0
     fallback_kind=""
-    if ! is_review_confirmed; then
+    wrapper_review_id=""
+    active_submit_provider="$provider"
+    if [[ "$provider" == gemini ]]; then
+        active_submit_provider="${PR_REVIEW_GEMINI_DRIVER:-agy}"
+    fi
+    complete_provider_attempt
+
+    if (( wrapper_submit == 0 || provider_status != 0 )) && ! is_review_confirmed; then
         if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" &&
             "$after_review_state" != "CHANGES_REQUESTED" && "$after_decisive_state" != "CHANGES_REQUESTED" ]] &&
             has_active_owner_waiver "$repo" "$number" "$current_head"; then
@@ -1441,8 +1524,11 @@ while IFS= read -r item; do
         cat -- "$provider_out"
         cat -- "$provider_err"
 
-        query_after_review "$repo" "$number"
-        if ! is_review_confirmed; then
+        if [[ "$fallback_kind" == gemini ]]; then
+            active_submit_provider=gemini
+        fi
+        complete_provider_attempt
+        if (( wrapper_submit == 0 || provider_status != 0 )) && ! is_review_confirmed; then
             if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" &&
                 "$after_review_state" != "CHANGES_REQUESTED" && "$after_decisive_state" != "CHANGES_REQUESTED" ]] &&
                 has_active_owner_waiver "$repo" "$number" "$current_head"; then

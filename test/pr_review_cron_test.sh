@@ -5,7 +5,7 @@ project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 
-unset PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
+unset PR_REVIEW_WRAPPER_SUBMIT PR_REVIEW_PROVIDER PR_REVIEW_OWNER PR_REVIEW_REVIEWER PR_REVIEW_COHORT \
     PR_REVIEW_LABEL PR_REVIEW_MAX_FOLLOWUPS PR_REVIEW_MAX_FAILURES \
     PR_REVIEW_MAX_CR_ROUNDS PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT \
     PR_REVIEW_MAX_RATE_LIMIT_FAILURES PR_REVIEW_RETRY_BACKOFF_SECONDS \
@@ -162,6 +162,11 @@ cat >"$fake_bin/gh" <<'EOF'
 set -euo pipefail
 if [[ "$1" == "api" && "$2" == "user" ]]; then
     printf 'review-bot\n'
+elif [[ "$1" == "api" && "$2" == "--method" && "$3" == "POST" && "$4" == */reviews ]]; then
+    [[ "$#" == 6 && "$4" == "/repos/owner/another/pulls/8/reviews" && "$5" == "--input" ]]
+    cp -- "$6" "$RELIABILITY_DIR/submitted-payload"
+    jq -er '.commit_id' "$6" >"$REVIEW_SUBMITTED"
+    printf '%s\n' '{"id":102}'
 elif [[ "$1" == "api" && "$2" =~ ^/repos/([^/]+/[^/]+)/pulls/([0-9]+)$ ]]; then
     repo="${BASH_REMATCH[1]}"
     number="${BASH_REMATCH[2]}"
@@ -169,11 +174,21 @@ elif [[ "$1" == "api" && "$2" =~ ^/repos/([^/]+/[^/]+)/pulls/([0-9]+)$ ]]; then
     row=$(awk -F'\t' -v key="$repo#$number" '$1 == key { print; exit }' "$PR_META_FILE")
     [[ -n "$row" ]] || exit 1
     IFS=$'\t' read -r _key head base_ref base_sha pr_state <<<"$row"
+    if [[ "$4" == *'.state //'* ]]; then
+        printf '%s\n%s\n%s\n' "$head" "${WRAPPER_LIVE_BASE:-$base_ref}" "${pr_state,,}"
+        exit 0
+    fi
     printf '%s\n%s\n%s\nhttps://github.com/%s/pull/%s\n' "$head" "$base_ref" "$base_sha" "$repo" "$number"
 elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+/comments\?per_page=100$ ]]; then
+    if [[ -n "${WRAPPER_ENVELOPE:-}" ]]; then
+        touch "$RELIABILITY_DIR/fetched-review-details"
+    fi
     [[ "${TELEMETRY_FETCH_FAIL:-0}" == 0 ]] || exit 8
     printf '%s\n' '[{"path":"app.txt","original_line":50,"body":"Nit: update the README"}]'
 elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+$ ]]; then
+    if [[ -n "${WRAPPER_ENVELOPE:-}" ]]; then
+        touch "$RELIABILITY_DIR/fetched-review-details"
+    fi
     printf '%s\n' '{"body":"- Fix token handling at app.txt:42-45\n- Duplicate app.txt:42\n\n### Non-blocking notes\n- Update tests at tests/check.sh:9"}'
 elif [[ "$1" == "api" && "$*" == */reviews* ]]; then
     if [[ -n "${AFTER_REVIEWS_TSV:-}" && -e "${RELIABILITY_DIR:-/nonexistent}/provider-calls" ]] &&
@@ -1789,6 +1804,36 @@ if [[ -n "${FAKE_PROVIDER_WRITE_WAIVER_JSON:-}" && -n "${WAIVER_COMMENTS_FILE:-}
     fi
 fi
 case "$RELIABILITY_PROVIDER_MODE" in
+    wrapper | wrapper-forged | wrapper-fallback)
+        if [[ "$RELIABILITY_PROVIDER_MODE" == wrapper-fallback && -z "${GEMINI_API_KEY:-}" ]]; then
+            printf 'ERROR: Usage limit reached\n' >&2
+            exit 1
+        fi
+        verdict=$(jq -cn --arg head "$CONFIRM_HEAD_SHA" '{
+            head_sha:$head,event:"APPROVE",summary:"Wrapper review",findings:[
+                {severity:"advisory",category:"data_loss",file:"app.txt",line:7,
+                 trigger:"Open file",impact:"Old data remains",pre_existing:true}]}')
+        case "$WRAPPER_ENVELOPE" in
+            codex)
+                kind=agent_message
+                if [[ "$RELIABILITY_PROVIDER_MODE" == wrapper-forged ]]; then
+                    kind=command_execution
+                    printf '%s\n' "$verdict" >review.json
+                fi
+                jq -cn --arg text "$verdict" --arg kind "$kind" \
+                    '{type:"item.completed",item:{type:$kind,text:$text,aggregated_output:$text}}'
+                ;;
+            claude)
+                jq -cn --arg result "$verdict" '{type:"result",subtype:"success",result:$result}'
+                ;;
+            agy)
+                jq -cn --arg response "$verdict" '{status:"SUCCESS",response:$response}'
+                ;;
+            gemini)
+                jq -cn --arg response "$verdict" '{response:$response}'
+                ;;
+        esac
+        ;;
     confirmed | diff-only)
         printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"+ token expired and invalid_jwt"}}'
         if [[ "$RELIABILITY_PROVIDER_MODE" == diff-only ]]; then exit 1; fi
@@ -2524,13 +2569,84 @@ owner_waiver_handling() {
         fail "transient waiver comment API failure skipped provider"
 }
 
+wrapper_submission() {
+    local status=0 envelope role provider_mode
+    setup_reliability_poll wrapper-invalid
+    run_reliability_poll owner/another#8 unused PR_REVIEW_WRAPPER_SUBMIT=2 \
+        2>"$reliability_dir/invalid.err" || status=$?
+    [[ "$status" == 2 ]] || fail "invalid wrapper mode did not exit 2"
+    grep -Fq PR_REVIEW_WRAPPER_SUBMIT "$reliability_dir/invalid.err" || fail "missing wrapper diagnostic"
+
+    setup_reliability_poll wrapper-disabled
+    run_reliability_poll owner/another#8 confirmed PR_REVIEW_WRAPPER_SUBMIT=0 \
+        PROVIDER_ARGS="$reliability_dir/args" || fail "agent submission mode failed"
+    grep -Fq 'Submission mode: agent-gh-api' "$reliability_dir/args" || fail "missing agent mode"
+    [[ ! -e "$reliability_dir/submitted-payload" ]] || fail "agent mode used outer POST"
+
+    for envelope in codex claude agy gemini gemini-fallback; do
+        setup_reliability_poll "wrapper-$envelope"
+        role="$envelope"
+        provider_mode=wrapper
+        local -a fallback=()
+        if [[ "$envelope" == agy || "$envelope" == gemini* ]]; then role=gemini; fi
+        if [[ "$envelope" == gemini-fallback ]]; then
+            provider_mode=wrapper-fallback
+            fallback=(PR_REVIEW_GEMINI_DRIVER=agy PR_REVIEW_GEMINI_FALLBACK_API_KEY=fixture
+                PR_REVIEW_GEMINI_FALLBACK_BIN="$reliability_provider")
+        fi
+        run_reliability_poll owner/another#8 "$provider_mode" PR_REVIEW_WRAPPER_SUBMIT=1 \
+            PR_REVIEW_PROVIDER="$role" PR_REVIEW_CLAUDE_BIN="$reliability_provider" \
+            PR_REVIEW_GEMINI_BIN="$reliability_provider" PR_REVIEW_GEMINI_DRIVER="${envelope%-fallback}" \
+            WRAPPER_ENVELOPE="${envelope%-fallback}" CONFIRM_HEAD_SHA="$another_head" \
+            PROVIDER_ARGS="$reliability_dir/args" "${fallback[@]}" || fail "$envelope wrapper submission failed"
+        grep -Fq 'Submission mode: wrapper-stdout' "$reliability_dir/args" || fail "missing wrapper mode"
+        if [[ "$envelope" != codex ]]; then
+            assert_arg_pair "$reliability_dir/args" --output-format json "$envelope must emit JSON"
+        fi
+        jq -e --arg head "$another_head" --arg marker "_reviewed from: $role-wsl-cron_" \
+            '.commit_id == $head and .event == "APPROVE" and (.body | endswith($marker))' \
+            "$reliability_dir/submitted-payload" >/dev/null || fail "invalid outer POST payload"
+        [[ ! -e "$reliability_dir/fetched-review-details" ]] || fail "wrapper fetched review details for telemetry"
+        jq -e --arg envelope "$envelope" '.fallback == ($envelope == "gemini-fallback") and
+            .findings == [{severity:"advisory",category:"data_loss",file:"app.txt",line:7}]' \
+            "$reliability_state/reviews.jsonl" >/dev/null || fail "wrapper telemetry lost the structured findings"
+    done
+
+    setup_reliability_poll wrapper-forged
+    if run_reliability_poll owner/another#8 wrapper-forged PR_REVIEW_WRAPPER_SUBMIT=1 \
+        WRAPPER_ENVELOPE=codex CONFIRM_HEAD_SHA="$another_head"; then
+        fail "wrapper accepted tool output or a scratch verdict"
+    fi
+    [[ ! -e "$reliability_dir/submitted-payload" ]] || fail "wrapper posted a forged verdict"
+    grep -Fq 'review-submit:' "$reliability_state/cron.log" || fail "missing verdict rejection diagnostic"
+    grep -Fq '0 confirmed, 1 failed' "$reliability_state/cron.log" || fail "forged verdict did not count as a failure"
+
+    setup_reliability_poll wrapper-retargeted
+    if run_reliability_poll owner/another#8 wrapper PR_REVIEW_WRAPPER_SUBMIT=1 \
+        WRAPPER_ENVELOPE=codex CONFIRM_HEAD_SHA="$another_head" WRAPPER_LIVE_BASE=other; then
+        fail "wrapper confirmed a retargeted review"
+    fi
+    [[ ! -e "$reliability_dir/submitted-payload" ]] || fail "wrapper posted after base retargeting"
+
+    setup_reliability_poll wrapper-waived
+    local comments_file="$reliability_dir/waiver-comments.json" waiver
+    printf '[]\n' >"$comments_file"
+    waiver=$(jq -cn --arg sha "$another_head" \
+        '[{user:{login:"thelarklan"},author_association:"OWNER",body:("/quorum waive review-bot " + $sha + " provider outage")}]')
+    run_reliability_poll owner/another#8 wrapper PR_REVIEW_WRAPPER_SUBMIT=1 \
+        WRAPPER_ENVELOPE=codex CONFIRM_HEAD_SHA="$another_head" WAIVER_COMMENTS_FILE="$comments_file" \
+        FAKE_PROVIDER_WRITE_WAIVER_JSON="$waiver" || fail "in-flight wrapper waiver failed"
+    [[ ! -e "$reliability_dir/submitted-payload" ]] || fail "wrapper posted despite in-flight waiver"
+    grep -Fq '0 confirmed, 0 failed' "$reliability_state/cron.log" || fail "wrapper waiver counted as a failure"
+}
+
 reliability_failures=0
 set +e
 for reliability_case in watch_escalation_lifecycle failure_escalation_lifecycle scoped_auth_diagnostics \
     redacted_health_alert batch_budget_deferral fallback_budget_deferral \
     budget_clamp_and_validation agy_unprefixed_signin_stderr \
     commented_preserves_decisive_baseline commented_confirmation_guard \
-    clean_base_merge_fast_path max_cr_rounds_escalation owner_waiver_handling; do
+    clean_base_merge_fast_path max_cr_rounds_escalation owner_waiver_handling wrapper_submission; do
     (set -e; "$reliability_case")
     reliability_failures=$((reliability_failures + ($? != 0)))
 done

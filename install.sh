@@ -59,6 +59,7 @@ host_env="$repo_dir/hosts/${role}.env"
 
 PR_REVIEW_CRON_SCHEDULE=""
 PR_REVIEW_PROVIDER=""
+PR_REVIEW_WRAPPER_SUBMIT=""
 PR_REVIEW_REVIEWER=""
 PR_REVIEW_COHORT=""
 PR_REVIEW_CODEX_MODEL=""
@@ -93,6 +94,11 @@ for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_{MODEL,EFFORT,DELTA_MODEL,DE
         exit 1
     fi
 done
+
+if [[ -n "$PR_REVIEW_WRAPPER_SUBMIT" && ! "$PR_REVIEW_WRAPPER_SUBMIT" =~ ^[01]$ ]]; then
+    printf 'install.sh: PR_REVIEW_WRAPPER_SUBMIT must be 0 or 1\n' >&2
+    exit 2
+fi
 
 render_cron_block() {
     local update_lock="${PR_REVIEW_UPDATE_LOCK:-\$HOME/.cache/pr-review/cron.lock}"
@@ -137,6 +143,9 @@ render_cron_block() {
             "PR_REVIEW_PROVIDER=$PR_REVIEW_PROVIDER"
             "PR_REVIEW_REVIEWER=$PR_REVIEW_REVIEWER"
         )
+        if [[ -n "$PR_REVIEW_WRAPPER_SUBMIT" ]]; then
+            env_parts+=("PR_REVIEW_WRAPPER_SUBMIT=$PR_REVIEW_WRAPPER_SUBMIT")
+        fi
         if [[ -n "$PR_REVIEW_COHORT" ]]; then
             env_parts+=("PR_REVIEW_COHORT=$PR_REVIEW_COHORT")
         fi
