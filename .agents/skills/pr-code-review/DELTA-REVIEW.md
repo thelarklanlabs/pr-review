@@ -9,6 +9,7 @@ Use this branch for a `delta-re-review` after new commits or a `same-head-follow
      If the run context says that the base branch was merged since your prior review, do not review hunks that come from the base branch.
      If the run context reports a clean base-branch merge with empty `git show --remerge-diff`, confirm the clean merge and approve without re-auditing base changes.
    - For `same-head-followup`, read every comment and review thread created after your prior review.
+   - When the run context lists a pull-request conversation snapshot, read prior reviews and comments from that file.
    Done when you read every new hunk or comment since your prior review.
 2. Verify prior concerns and shared boundaries.
    Confirm whether the code resolves every open concern from your prior review and from other reviewers.

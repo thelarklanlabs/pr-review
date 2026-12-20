@@ -5,12 +5,13 @@
 set -uo pipefail
 
 usage() {
-    printf 'usage: pr-review-health [--role codex|claude|gemini|services] [--repo DIR] [--no-latest] [--check-ruleset OWNER/REPO[:APP_ID]]...\n' >&2
+    printf 'usage: pr-review-health [--role codex|claude|gemini|services] [--repo DIR] [--no-latest] [--check-sandbox] [--check-ruleset OWNER/REPO[:APP_ID]]...\n' >&2
 }
 
 repo_dir="${PR_REVIEW_HEALTH_REPO:-$HOME/projects/repos/pr-review}"
 role="${PR_REVIEW_ROLE:-}"
 check_latest=1
+check_sandbox_flag="${PR_REVIEW_HEALTH_CHECK_SANDBOX:-0}"
 state_root="${XDG_STATE_HOME:-$HOME/.local/state}"
 # The runner writes its log each minute, unless a review holds the lock.
 max_idle_minutes="${PR_REVIEW_HEALTH_MAX_IDLE:-10}"
@@ -404,6 +405,95 @@ check_tools() {
     fi
 }
 
+check_sandbox() {
+    local block crontab_user="" crontab_proxy="" env_user="${PR_REVIEW_SANDBOX_USER:-}"
+    block=$(crontab -l 2>/dev/null |
+        awk '/^# BEGIN pr-review$/ { on = 1; next } /^# END pr-review$/ { on = 0 } on' |
+        grep -v '^[[:space:]]*#' || true)
+    crontab_user=$(grep -oE 'PR_REVIEW_SANDBOX_USER=[a-z_][a-z0-9_-]{0,31}' <<<"$block" | head -n 1 | cut -d= -f2 || true)
+    crontab_proxy=$(grep -oE 'PR_REVIEW_PROXY_USER=[a-z_][a-z0-9_-]{0,31}' <<<"$block" | head -n 1 | cut -d= -f2 || true)
+
+    if [[ -z "$crontab_user" && -z "$env_user" ]]; then
+        if [[ "$check_sandbox_flag" == 1 ]]; then
+            report WARN sandbox "sandbox is not enabled yet; run scripts/setup-sandbox.sh and set PR_REVIEW_SANDBOX_USER"
+        fi
+        return
+    fi
+
+    if [[ -z "$crontab_user" && -n "$env_user" ]]; then
+        report WARN sandbox "PR_REVIEW_SANDBOX_USER=$env_user is set in host config but not active in crontab; run install.sh --role $role"
+        return
+    fi
+
+    local sandbox_check_bin="${PR_REVIEW_SANDBOX_CHECK_BIN-/usr/local/libexec/pr-review-sandbox-check}"
+    local sudo_bin="${PR_REVIEW_SUDO_BIN:-sudo}"
+    local check_out="" check_rc=0 fail_summary=""
+    local bot_name="" bot_uid="" expected_sb_uid="" expected_px_uid="" id_line=""
+    bot_name=$(id -un 2>/dev/null || true)
+    bot_uid=$(id -u 2>/dev/null || true)
+    expected_sb_uid=$(id -u "$crontab_user" 2>/dev/null || true)
+    if [[ -n "$crontab_proxy" ]]; then
+        expected_px_uid=$(id -u "$crontab_proxy" 2>/dev/null || true)
+    fi
+
+    if [[ "$(id -u)" -ne 0 && -n "$sandbox_check_bin" && -x "$sandbox_check_bin" ]]; then
+        set +e
+        check_out=$("$sudo_bin" -n "$sandbox_check_bin" 2>&1)
+        check_rc=$?
+        set -e
+        if (( check_rc == 0 )); then
+            id_line=$(grep -E '^OK[[:space:]]+identity[[:space:]]+' <<<"$check_out" | head -n 1 || true)
+            if [[ -z "$expected_sb_uid" || "$expected_sb_uid" == "0" ]]; then
+                report FAIL sandbox "sandbox user $crontab_user missing or resolves to uid 0; run sudo scripts/setup-sandbox.sh"
+                return
+            fi
+            if [[ -n "$crontab_proxy" && ( -z "$expected_px_uid" || "$expected_px_uid" == "0" ) ]]; then
+                report FAIL sandbox "proxy user $crontab_proxy missing or resolves to uid 0; run sudo scripts/setup-sandbox.sh"
+                return
+            fi
+            if [[ -z "$id_line" ]] ||
+                ! grep -Eq "(^|[[:space:]])bot=${bot_name}:${bot_uid}([[:space:]]|$)" <<<"$id_line" ||
+                ! grep -Eq "(^|[[:space:]])sandbox=${crontab_user}:${expected_sb_uid}([[:space:]]|$)" <<<"$id_line" ||
+                { [[ -n "$crontab_proxy" ]] && ! grep -Eq "(^|[[:space:]])proxy=${crontab_proxy}:${expected_px_uid}([[:space:]]|$)" <<<"$id_line"; }; then
+                report FAIL sandbox "root verifier identity mismatch (expected bot=${bot_name}:${bot_uid} sandbox=${crontab_user}:${expected_sb_uid}${crontab_proxy:+ proxy=${crontab_proxy}:${expected_px_uid}}); run sudo scripts/setup-sandbox.sh"
+                return
+            fi
+            report OK sandbox "verified via $sandbox_check_bin (bot=${bot_name}:${bot_uid} sandbox=${crontab_user}:${expected_sb_uid})"
+            return
+        fi
+        if grep -q '^FAIL ' <<<"$check_out"; then
+            fail_summary=$(grep '^FAIL ' <<<"$check_out" | sed 's/^FAIL[[:space:]]\+[a-z]\+[[:space:]]\+//' | paste -sd '; ' -)
+            report FAIL sandbox "${fail_summary}; run sudo scripts/setup-sandbox.sh"
+        else
+            report FAIL sandbox "cannot run root sandbox verifier ($sandbox_check_bin): ${check_out%%$'\n'*}; run sudo scripts/setup-sandbox.sh"
+        fi
+        return
+    fi
+
+    local setup_script="$repo_dir/scripts/setup-sandbox.sh"
+    if [[ ! -x "$setup_script" ]]; then
+        report FAIL sandbox "missing $setup_script"
+        return
+    fi
+    local -a check_args=(--check --bot-user "$bot_name" --sandbox-user "$crontab_user")
+    if [[ -n "$crontab_proxy" ]]; then
+        check_args+=(--proxy-user "$crontab_proxy")
+    fi
+    set +e
+    check_out=$("$setup_script" "${check_args[@]}" 2>&1)
+    check_rc=$?
+    set -e
+    if (( check_rc == 0 )); then
+        report OK sandbox "user $crontab_user (uid $expected_sb_uid), sudoers, and dual-stack egress firewall active"
+    else
+        fail_summary=$(grep '^FAIL ' <<<"$check_out" | sed 's/^FAIL[[:space:]]\+[a-z]\+[[:space:]]\+//' | paste -sd '; ' -)
+        if [[ -z "$fail_summary" ]]; then
+            fail_summary="${check_out%%$'\n'*}"
+        fi
+        report FAIL sandbox "${fail_summary}; run sudo scripts/setup-sandbox.sh"
+    fi
+}
+
 check_quorum() {
     local config_file config_name mode
     local existing=0
@@ -619,6 +709,10 @@ main() {
                 check_latest=0
                 shift
                 ;;
+            --check-sandbox)
+                check_sandbox_flag=1
+                shift
+                ;;
             --check-ruleset)
                 (($# >= 2)) || {
                     usage
@@ -652,6 +746,7 @@ main() {
     PR_REVIEW_PROVIDER=""
     PR_REVIEW_REVIEWER=""
     PR_REVIEW_GEMINI_DRIVER=""
+    PR_REVIEW_SANDBOX_USER=""
     PR_REVIEW_PATH=""
     QUORUM_CONFIG_FILE=""
     QUORUM_CONFIG_FILES=""
@@ -659,6 +754,12 @@ main() {
     if [[ -f "$host_env" ]]; then
         # shellcheck source=/dev/null
         source "$host_env"
+    fi
+    local host_override="${PR_REVIEW_HOST_OVERRIDE_FILE:-$HOME/.config/pr-review/host.env}"
+    if [[ -f "$host_override" && ! -L "$host_override" ]] &&
+        [[ -z "$(find "$host_override" -maxdepth 0 -perm /022 -print -quit)" ]]; then
+        # shellcheck source=/dev/null
+        source "$host_override"
     fi
 
     printf 'pr-review-health: %s as %s on %s\n' "$role" "$(id -un)" "$(hostname)"
@@ -673,6 +774,7 @@ main() {
         check_github
         check_cli
         check_tools
+        check_sandbox
     fi
 
     local spec

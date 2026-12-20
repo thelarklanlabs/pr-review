@@ -11,6 +11,8 @@ unset PR_REVIEW_ROLE PR_REVIEW_HEALTH_REPO PR_REVIEW_HEALTH_UPSTREAM \
     PR_REVIEW_HOST_TRANSPORT PR_REVIEW_SSH_BIN PR_REVIEW_WSL_BIN \
     PR_REVIEW_MAX_FAILURES PR_REVIEW_MAX_RATE_LIMIT_FAILURES \
     PR_REVIEW_PROVIDER PR_REVIEW_REVIEWER PR_REVIEW_GEMINI_DRIVER \
+    PR_REVIEW_SANDBOX_USER PR_REVIEW_SANDBOX_SUDOERS_FILE PR_REVIEW_HEALTH_CHECK_SANDBOX \
+    PR_REVIEW_SANDBOX_CHECK_BIN PR_REVIEW_SUDO_BIN \
     PR_REVIEW_PATH QUORUM_CONFIG_FILE QUORUM_CONFIG_FILES XDG_STATE_HOME
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -73,7 +75,7 @@ upstream="$test_dir/upstream.git"
 clone="$test_dir/clone"
 git init -q --bare "$upstream"
 git init -q -b main "$clone"
-cp -R "$project_dir/install.sh" "$project_dir/hosts" "$project_dir/bin" "$project_dir/github" "$clone/"
+cp -R "$project_dir/install.sh" "$project_dir/hosts" "$project_dir/bin" "$project_dir/github" "$project_dir/scripts" "$clone/"
 sed -i "s|^PR_REVIEW_PATH=.*|PR_REVIEW_PATH='$fake_bin:/usr/bin:/bin'|" "$clone/hosts/codex.env"
 git -C "$clone" add -A
 git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -m fixture
@@ -708,5 +710,156 @@ assert_contains "$output" 'ssh_cmd=bash -s -- --role codex --check-ruleset thela
     "check-hosts.sh did not forward --check-ruleset"
 assert_contains "$output" 'OK   ruleset   thelarklanlabs/pr-review: main protection matches template (app 5877283)' \
     "check-hosts.sh did not run ruleset check"
+
+# 15. Sandbox check reports WARN when unconfigured (--check-sandbox), OK when provisioned, FAIL when enabled in crontab but missing host setup.
+run_health --check-sandbox || fail "--check-sandbox on unconfigured host must only warn: $output"
+assert_contains "$output" 'WARN sandbox   ' "unconfigured host did not warn on --check-sandbox"
+
+sb_bin="$test_dir/sb-health-bin"
+mkdir -p "$sb_bin"
+cat >"$sb_bin/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" && "${2:-}" == "pr-review-sandbox" ]]; then
+    printf '998\n'
+    exit 0
+fi
+if [[ "${1:-}" == "-u" && "${2:-}" == "pr-review-proxy" ]]; then
+    printf '997\n'
+    exit 0
+fi
+exec /usr/bin/id "$@"
+EOF
+cat >"$sb_bin/nft" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${FAKE_NFT_ACTIVE:-1}" == "1" ]]; then
+    cat <<'NFT'
+table inet pr_review_sandbox {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        meta skuid 998 oifname "lo" accept
+        meta skuid 998 ip daddr 127.0.0.0/8 accept
+        meta skuid 998 ip6 daddr ::1 accept
+        meta skuid 998 drop
+    }
+}
+NFT
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$sb_bin"/*
+
+sb_sudoers="$test_dir/health-sudoers"
+printf 'codex ALL=(pr-review-sandbox) NOPASSWD: /home/codex/projects/repos/pr-review/bin/pr-review-sandbox-run\n' >"$sb_sudoers"
+chmod 0440 "$sb_sudoers"
+
+cp -- "$clone/hosts/codex.env" "$test_dir/codex.env.saved"
+cp -- "$FAKE_CRONTAB" "$test_dir/crontab.sb.saved"
+printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\n' >>"$clone/hosts/codex.env"
+
+# Configured in hosts/codex.env but not yet installed in crontab -> WARN sandbox.
+git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -am "enable sandbox in fixture"
+git -C "$clone" push --force -q "$upstream" main
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
+    fail "sandbox in env but not yet in crontab must only warn: $output"
+assert_contains "$output" 'WARN sandbox   ' "env-only sandbox did not warn"
+
+# Enabled in crontab + provisioned host (direct setup-sandbox.sh --check fallback) -> OK sandbox.
+{
+    printf 'SHELL=/bin/bash\n'
+    bash "$clone/install.sh" --role codex --print-crontab
+} >"$FAKE_CRONTAB"
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
+    fail "provisioned sandbox host must pass: $output"
+assert_contains "$output" 'OK   sandbox   ' "provisioned sandbox did not report OK"
+
+# Root-owned verifier path via sudo -n: OK, FAIL (identity drift), FAIL (verifier failure), and FAIL (sudo denied).
+fake_check_bin="$test_dir/pr-review-sandbox-check"
+cat >"$fake_check_bin" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cur_bot_name=$(id -un)
+cur_bot_uid=$(id -u)
+fake_sudo_bin="$test_dir/fake-sudo"
+cat >"$fake_sudo_bin" <<EOF
+#!/usr/bin/env bash
+case "\${FAKE_SUDO_VERIFIER_MODE:-ok}" in
+    ok)
+        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=pr-review-sandbox:998 proxy=pr-review-proxy:997\n'
+        printf 'OK   firewall  nftables active\n'
+        exit 0
+        ;;
+    drift)
+        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=pr-review-sandbox:9980 proxy=pr-review-proxy:997\n'
+        printf 'OK   firewall  nftables active\n'
+        exit 0
+        ;;
+    fail)
+        printf 'FAIL firewall  effective dual-stack rule missing\n'
+        exit 1
+        ;;
+    denied)
+        printf 'sudo: a password is required\n' >&2
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$fake_check_bin" "$fake_sudo_bin"
+
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=ok run_health ||
+    fail "root sandbox verifier OK must pass health check: $output"
+assert_contains "$output" 'OK   sandbox   verified via' "root verifier OK message missing"
+
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=drift run_health; then
+    fail "root sandbox verifier identity drift must fail health check"
+fi
+assert_contains "$output" 'identity mismatch' "root verifier identity drift diagnostic missing"
+
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=fail run_health; then
+    fail "root sandbox verifier FAIL must fail health check"
+fi
+assert_contains "$output" 'effective dual-stack rule missing' "root verifier failure details missing"
+
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=denied run_health; then
+    fail "sudo permission denied on root sandbox verifier must fail health check"
+fi
+assert_contains "$output" 'cannot run root sandbox verifier' "sudo permission denied diagnostic missing"
+
+# Enabled in crontab + missing firewall rule -> FAIL sandbox.
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" FAKE_NFT_ACTIVE=0 PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health; then
+    fail "missing sandbox firewall rule must fail health check"
+fi
+assert_contains "$output" 'FAIL sandbox   ' "missing firewall rule did not report FAIL sandbox"
+
+# Enabled in crontab + missing sudoers -> FAIL sandbox.
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$test_dir/nonexistent-sudoers" run_health; then
+    fail "missing sandbox sudoers must fail health check"
+fi
+assert_contains "$output" 'FAIL sandbox   ' "missing sudoers did not report FAIL sandbox"
+
+cp -- "$test_dir/codex.env.saved" "$clone/hosts/codex.env"
+cp -- "$test_dir/crontab.sb.saved" "$FAKE_CRONTAB"
+git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -am "restore codex.env fixture"
+git -C "$clone" push --force -q "$upstream" main
+
+# Sandbox enabled via untracked ~/.config/pr-review/host.env keeps clone clean and passes clone/crontab/sandbox.
+mkdir -p "$home_dir/.config/pr-review"
+cat >"$home_dir/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_WRAPPER_SUBMIT=1
+PR_REVIEW_SANDBOX_USER=pr-review-sandbox
+EOF
+chmod 0600 "$home_dir/.config/pr-review/host.env"
+{
+    printf 'SHELL=/bin/bash\n'
+    HOME="$home_dir" bash "$clone/install.sh" --role codex --print-crontab
+} >"$FAKE_CRONTAB"
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
+    fail "sandbox via ~/.config/pr-review/host.env must pass with clean clone: $output"
+assert_contains "$output" 'OK   clone     ' "host.env override dirtied clone check"
+assert_contains "$output" 'OK   crontab   ' "host.env override failed crontab match"
+assert_contains "$output" 'OK   sandbox   ' "host.env override failed sandbox check"
+rm -f -- "$home_dir/.config/pr-review/host.env"
+cp -- "$test_dir/crontab.sb.saved" "$FAKE_CRONTAB"
 
 printf 'pr_review_health_test.sh: all tests passed\n'

@@ -151,6 +151,87 @@ Run these steps on `codex`, `claude`, and `gemini`.
 5. Run `bash ~/projects/repos/pr-review/bin/pr-review-health --role ROLE`.
    Continue only when no line starts with `FAIL`.
 
+## 3a. Provision the three-UID sandbox (staged cutover)
+
+Enable the sandbox one bot host at a time.
+Keep `hosts/*.env` unchanged until you provision and verify the host.
+
+1. Preview the host changes with `--dry-run`:
+
+   ```bash
+   bash ~/projects/repos/pr-review/scripts/setup-sandbox.sh \
+     --bot-user "$(id -un)" \
+     --repo-dir "$HOME/projects/repos/pr-review" \
+     --dry-run
+   ```
+
+2. Run the provisioning script as root:
+
+   ```bash
+   sudo bash ~/projects/repos/pr-review/scripts/setup-sandbox.sh \
+     --bot-user "$(id -un)" \
+     --repo-dir "$HOME/projects/repos/pr-review"
+   ```
+
+   The script creates `pr-review-sandbox` and `pr-review-proxy` as locked system accounts.
+   It creates `/var/tmp/pr-review-sandbox` with setgid mode `2750` so new run folders inherit group `pr-review-sandbox`.
+   It creates `/var/lib/pr-review-proxy` and `/etc/pr-review-proxy` for the proxy user.
+   It installs `/usr/local/libexec/pr-review-sandbox-check` as a root-owned verifier.
+   It installs `/etc/sudoers.d/pr-review-sandbox` with mode `0440` after `visudo` validation.
+   It loads atomic `nftables` rules that restrict `pr-review-sandbox` to `127.0.0.1` and `::1`.
+
+3. Create `/etc/pr-review-proxy/secrets.env` with the API key for that host role:
+   - `codex`: set `CODEX_API_KEY=<key>`.
+   - `claude`: set `ANTHROPIC_API_KEY=<key>`.
+   - `gemini`: set `GEMINI_API_KEY=<key>`.
+
+   Set ownership and mode `0600` for the proxy user:
+
+   ```bash
+   sudo chown pr-review-proxy:pr-review-proxy /etc/pr-review-proxy/secrets.env
+   sudo chmod 0600 /etc/pr-review-proxy/secrets.env
+   ```
+
+4. Confirm `pr-review-sandbox` and `pr-review-proxy` can traverse the repository path and provider CLI path.
+   On hosts with a `0700` home directory, install the provider CLI under `/usr/local/bin` or grant traversal on parent folders.
+   Then verify provisioning and run the live three-UID smoke test as the bot user:
+
+   ```bash
+   sudo -n /usr/local/libexec/pr-review-sandbox-check
+   bash ~/projects/repos/pr-review/scripts/smoke-sandbox-3uid.sh --provider-bin "$(command -v CLI)"
+   ```
+
+   Replace `CLI` with `codex`, `claude`, or `gemini`.
+   If the current shell has not refreshed its supplementary groups yet, open a new login session or run via `sg pr-review-sandbox`.
+   Continue only when every line starts with `OK`.
+
+5. Enable wrapper submission, the sandbox user, and the loopback proxy in `~/.config/pr-review/host.env` with mode `600`:
+
+   ```bash
+   mkdir -p ~/.config/pr-review
+   cat > ~/.config/pr-review/host.env <<'EOF'
+   PR_REVIEW_WRAPPER_SUBMIT=1
+   PR_REVIEW_SANDBOX_USER=pr-review-sandbox
+   PR_REVIEW_PROXY_ENABLED=1
+   PR_REVIEW_PROXY_USER=pr-review-proxy
+   EOF
+   chmod 600 ~/.config/pr-review/host.env
+   ```
+
+   Keep these per-host overrides outside the repository clone so `bin/pr-review-update` continues hourly updates.
+   When `PR_REVIEW_SANDBOX_USER` is set, `PR_REVIEW_EGRESS_REQUIRED` defaults to `1` so cron fails closed without active firewall rules.
+   On the `gemini` host, also add `PR_REVIEW_GEMINI_DRIVER=gemini` and `PR_REVIEW_GEMINI_MODEL=<api-model>` to `~/.config/pr-review/host.env`.
+   The `agy` driver uses OAuth and cannot use the API-key proxy.
+
+6. Install the updated crontab and verify host health:
+
+   ```bash
+   bash ~/projects/repos/pr-review/install.sh --role ROLE
+   bash ~/projects/repos/pr-review/bin/pr-review-health --role ROLE
+   ```
+
+   Confirm that `clone`, `crontab`, and `sandbox` report `OK`.
+
 ## 4. Move a repository into the organization
 
 Do these steps without a pause.
