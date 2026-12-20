@@ -184,6 +184,15 @@ missing_head_evaluation=$(evaluate_quorum "$pull_file" "$reviews_file" main "$bo
     assert_waiver failure 'waiver counted for a different head'
     waiver "$owner" '/quorum waive larkbot-gemini abcdef0     '
     assert_waiver failure 'waiver with a blank reason counted'
+
+    # Custom QUORUM_BOT_LOGINS must be accepted by the waiver matcher.
+    write_pull "$owner"
+    write_reviews "[$codex,$claude]"
+    waiver "$owner" '/quorum waive custom-gemini abcdef0 custom bot outage'
+    custom_eval=$(evaluate_quorum "$pull_file" "$reviews_file" main "$bots" "$owner" "$comments" \
+        '["custom-codex","custom-claude","custom-gemini"]')
+    jq -e '.conclusion == "success" and .waived == true and .waiver_bot == "custom-gemini"' \
+        >/dev/null <<<"$custom_eval" || fail 'custom QUORUM_BOT_LOGINS waiver was rejected'
 )
 
 repo_policy='{"thelarklan/example":{"auto_merge":true}}'

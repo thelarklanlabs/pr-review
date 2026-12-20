@@ -263,7 +263,7 @@ evaluate_quorum() {
                  (.updated_at // .created_at) <= $cutoff)))
             | (.body // "" | split("\n")[])
             | sub("\r$"; "")
-            | capture("^[ \t]*/quorum[ \t]+waive[ \t]+(?<bot>larkbot-codex|larkbot-claude|larkbot-gemini)[ \t]+(?<sha>[0-9a-fA-F]{7,40})[ \t]+(?<reason>.+)$"; "i")
+            | capture("^[ \t]*/quorum[ \t]+waive[ \t]+(?<bot>[A-Za-z0-9-]+)[ \t]+(?<sha>[0-9a-fA-F]{7,40})[ \t]+(?<reason>.+)$"; "i")
             | .bot |= ascii_downcase
             | .reason |= gsub("^[[:space:]]+|[[:space:]]+$"; "")
             | (.sha | ascii_downcase) as $prefix

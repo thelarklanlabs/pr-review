@@ -263,19 +263,26 @@ trap cleanup EXIT HUP INT TERM
 sort -u -- "$state_file" >"$before_state"
 cp -- "$before_state" "$candidate_state"
 
+watch_env=(
+    "PR_WATCH_STATE=$candidate_state"
+    "DEV_TOOLS_PR_WATCH_STATE=$candidate_state"
+    "PR_WATCH_OWNER=$owner"
+    "PR_WATCH_COHORT=$cohort"
+    "PR_WATCH_LABEL=$review_label"
+    "PR_WATCH_REVIEWER=$reviewer"
+    "PR_WATCH_TRUSTED_AUTHORS=${PR_REVIEW_TRUSTED_AUTHORS:-}"
+    "PR_REVIEW_NETWORK_TIMEOUT=$network_timeout"
+    "PR_WATCH_MAX_FOLLOWUPS=${PR_REVIEW_MAX_FOLLOWUPS:-2}"
+    "PR_WATCH_VERBOSE=1"
+)
+if (( waiver_owner_set == 1 )); then
+    watch_env+=("PR_WATCH_WAIVER_OWNER=$waiver_owner")
+else
+    watch_env=(-u PR_WATCH_WAIVER_OWNER "${watch_env[@]}")
+fi
+
 set +e
-PR_WATCH_STATE="$candidate_state" \
-DEV_TOOLS_PR_WATCH_STATE="$candidate_state" \
-PR_WATCH_OWNER="$owner" \
-PR_WATCH_WAIVER_OWNER="$waiver_owner" \
-PR_WATCH_COHORT="$cohort" \
-PR_WATCH_LABEL="$review_label" \
-PR_WATCH_REVIEWER="$reviewer" \
-PR_WATCH_TRUSTED_AUTHORS="${PR_REVIEW_TRUSTED_AUTHORS:-}" \
-PR_REVIEW_NETWORK_TIMEOUT="$network_timeout" \
-PR_WATCH_MAX_FOLLOWUPS="${PR_REVIEW_MAX_FOLLOWUPS:-2}" \
-PR_WATCH_VERBOSE=1 \
-"$pr_watch_bin" >"$work_file" 2>"$error_file"
+env "${watch_env[@]}" "$pr_watch_bin" >"$work_file" 2>"$error_file"
 watch_status=$?
 set -e
 
@@ -1436,7 +1443,8 @@ while IFS= read -r item; do
 
         query_after_review "$repo" "$number"
         if ! is_review_confirmed; then
-            if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" && "$after_review_state" != "CHANGES_REQUESTED" ]] &&
+            if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" &&
+                "$after_review_state" != "CHANGES_REQUESTED" && "$after_decisive_state" != "CHANGES_REQUESTED" ]] &&
                 has_active_owner_waiver "$repo" "$number" "$current_head"; then
                 waived_in_flight=1
             else

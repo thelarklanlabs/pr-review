@@ -123,11 +123,16 @@ cat >"$fake_bin/pr-watch" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 state_target="${PR_WATCH_STATE:-$DEV_TOOLS_PR_WATCH_STATE}"
+if [[ -n "${PR_WATCH_WAIVER_OWNER+x}" && -z "${PR_WATCH_WAIVER_OWNER}" ]]; then
+    printf 'pr-watch: FATAL: PR_WATCH_WAIVER_OWNER must be a GitHub login or a comma-separated list of logins\n' >&2
+    exit 2
+fi
 if [[ -n "${WATCH_ENV_CAPTURE:-}" ]]; then
     printf 'COHORT=%s\n' "${PR_WATCH_COHORT:-}" >"$WATCH_ENV_CAPTURE"
     printf 'TRUSTED_AUTHORS=%s\n' "${PR_WATCH_TRUSTED_AUTHORS:-}" >>"$WATCH_ENV_CAPTURE"
     printf 'NETWORK_TIMEOUT=%s\n' "${PR_REVIEW_NETWORK_TIMEOUT:-}" >>"$WATCH_ENV_CAPTURE"
     printf 'WAIVER_OWNER=%s\n' "${PR_WATCH_WAIVER_OWNER:-}" >>"$WATCH_ENV_CAPTURE"
+    printf 'WAIVER_OWNER_SET=%s\n' "${PR_WATCH_WAIVER_OWNER+1}" >>"$WATCH_ENV_CAPTURE"
 fi
 if [[ "${PR_WATCH_RECORD_STATE:-1}" == "1" ]]; then
     printf '%s conversation head thread 42\n' "$PR_WATCH_ITEM" >>"$state_target"
@@ -171,7 +176,8 @@ elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+/comments\?per_page=100$ ]]; the
 elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+$ ]]; then
     printf '%s\n' '{"body":"- Fix token handling at app.txt:42-45\n- Duplicate app.txt:42\n\n### Non-blocking notes\n- Update tests at tests/check.sh:9"}'
 elif [[ "$1" == "api" && "$*" == */reviews* ]]; then
-    if [[ -n "${AFTER_REVIEWS_TSV:-}" && -e "${RELIABILITY_DIR:-/nonexistent}/provider-calls" ]]; then
+    if [[ -n "${AFTER_REVIEWS_TSV:-}" && -e "${RELIABILITY_DIR:-/nonexistent}/provider-calls" ]] &&
+        { [[ -z "${AFTER_REVIEWS_ON_CALL:-}" ]] || (( $(wc -l <"$RELIABILITY_DIR/provider-calls") >= AFTER_REVIEWS_ON_CALL )); }; then
         printf '%s\n' "$AFTER_REVIEWS_TSV"
     elif [[ -n "${BEFORE_REVIEWS_TSV:-}" && ! -e "${REVIEW_SUBMITTED:-/nonexistent}" ]]; then
         printf '%s\n' "$BEFORE_REVIEWS_TSV"
@@ -1777,7 +1783,10 @@ if [[ -n "${FAKE_PROVIDER_END_EPOCH:-}" ]]; then
     printf '%s\n' "$FAKE_PROVIDER_END_EPOCH" >"$RELIABILITY_DIR/clock"
 fi
 if [[ -n "${FAKE_PROVIDER_WRITE_WAIVER_JSON:-}" && -n "${WAIVER_COMMENTS_FILE:-}" ]]; then
-    printf '%s\n' "$FAKE_PROVIDER_WRITE_WAIVER_JSON" >"$WAIVER_COMMENTS_FILE"
+    calls_now=$(wc -l <"$RELIABILITY_DIR/provider-calls")
+    if [[ -z "${FAKE_PROVIDER_WRITE_WAIVER_ON_CALL:-}" || "$calls_now" -ge "$FAKE_PROVIDER_WRITE_WAIVER_ON_CALL" ]]; then
+        printf '%s\n' "$FAKE_PROVIDER_WRITE_WAIVER_JSON" >"$WAIVER_COMMENTS_FILE"
+    fi
 fi
 case "$RELIABILITY_PROVIDER_MODE" in
     confirmed | diff-only)
@@ -2460,6 +2469,16 @@ owner_waiver_handling() {
     [[ "$(<"$reliability_dir/provider-calls")" == primary ]] ||
         fail "waiver skipped provider despite active CHANGES_REQUESTED"
 
+    # Default (unset waiver owner) must leave PR_WATCH_WAIVER_OWNER unset in watcher env.
+    setup_reliability_poll waiver-unset-env
+    local unset_capture="$reliability_dir/watch-unset-env"
+    run_reliability_poll owner/another#8 confirmed \
+        WATCH_ENV_CAPTURE="$unset_capture" \
+        WAIVER_COMMENTS_JSON="$valid_waiver_json" ||
+        fail "default unset PR_REVIEW_WAIVER_OWNER failed watcher validation"
+    grep -Fqx 'WAIVER_OWNER_SET=' "$unset_capture" ||
+        fail "PR_WATCH_WAIVER_OWNER was exported when PR_REVIEW_WAIVER_OWNER was unset"
+
     # Post-run in-flight CR shadowed by a later COMMENTED review must NOT be cleared as waived.
     setup_reliability_poll waiver-inflight-cr-commented
     comments_file="$reliability_dir/waiver-comments.json"
@@ -2477,6 +2496,25 @@ owner_waiver_handling() {
     fi
     [[ -s "$reliability_state/provider-failures" ]] ||
         fail "in-flight CR shadowed by COMMENTED did not record failure state"
+
+    # Post-fallback in-flight CR shadowed by a later COMMENTED review must NOT be cleared as waived either.
+    setup_reliability_poll waiver-fallback-cr-commented
+    comments_file="$reliability_dir/waiver-comments.json"
+    printf '[]\n' >"$comments_file"
+    if run_reliability_poll owner/another#8 quota \
+        PR_WATCH_RECORD_STATE=1 \
+        PR_REVIEW_CODEX_FALLBACK_API_KEY=test-fallback-key \
+        WAIVER_COMMENTS_FILE="$comments_file" \
+        FAKE_PROVIDER_WRITE_WAIVER_ON_CALL=2 \
+        FAKE_PROVIDER_WRITE_WAIVER_JSON="$valid_waiver_json" \
+        AFTER_REVIEWS_ON_CALL=2 \
+        AFTER_REVIEWS_TSV="$after_cr_then_comment"; then
+        fail "post-fallback CR shadowed by COMMENTED was wrongly cleared as waived"
+    fi
+    [[ "$(wc -l <"$reliability_dir/provider-calls")" == 2 ]] ||
+        fail "post-fallback waiver guard test did not run fallback attempt"
+    [[ -s "$reliability_state/provider-failures" ]] ||
+        fail "post-fallback CR shadowed by COMMENTED did not record failure state"
 
     # Transient comment API failure fails open and still launches provider.
     setup_reliability_poll waiver-api-fail
