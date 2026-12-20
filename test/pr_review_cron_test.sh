@@ -2983,8 +2983,64 @@ EOF
         fail "default egress check did not log egress containment failure"
 
     # Verify cross-UID sandbox fails explicitly when PR_REVIEW_SANDBOX_WORK_BASE is missing (never falls back to $run_dir).
+    local fake_id_bin="$reliability_dir/fake-id-bin"
+    mkdir -p "$fake_id_bin"
+    cat >"$fake_id_bin/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" && "${2:-}" == "pr-review-sandbox" ]]; then
+    printf '%s\n' "${FAKE_SB_UID:-998}"
+    exit 0
+fi
+if [[ "${1:-}" == "-u" && "${2:-}" == "pr-review-proxy" ]]; then
+    printf '%s\n' "${FAKE_PX_UID:-997}"
+    exit 0
+fi
+exec /usr/bin/id "$@"
+EOF
+    chmod +x "$fake_id_bin/id"
+
+    # Numeric UID collision between distinct usernames must exit 2.
+    status=0
+    PATH="$fake_id_bin:$PATH" FAKE_SB_UID=998 FAKE_PX_UID=998 \
+        env HOME="$home_dir" PR_REVIEW_PROVIDER=codex PR_REVIEW_WRAPPER_SUBMIT=1 \
+        PR_REVIEW_SANDBOX_USER=pr-review-sandbox PR_REVIEW_PROXY_USER=pr-review-proxy \
+        "$project_dir/bin/pr-review-cron" 2>/dev/null || status=$?
+    [[ "$status" == 2 ]] || fail "distinct usernames sharing numeric UID exited $status instead of 2"
+
+    # Root verifier identity mismatch must fail closed even when helper exits 0.
+    local drift_check_bin="$reliability_dir/drift-sandbox-check"
+    local drift_sudo_bin="$reliability_dir/drift-sudo"
+    cat >"$drift_check_bin" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    cat >"$drift_sudo_bin" <<'EOF'
+#!/usr/bin/env bash
+printf 'OK   identity  bot=wrong:1234 sandbox=other:999 proxy=pr-review-proxy:997\n'
+exit 0
+EOF
+    chmod +x "$drift_check_bin" "$drift_sudo_bin"
+    rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload"
+    if PATH="$fake_id_bin:$PATH" run_reliability_poll owner/sandboxrepo#21 unused \
+        PR_REVIEW_PATH="$fake_id_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PROVIDER=claude \
+        PR_REVIEW_GIT_BASE_URL="file://$sb_remotes" \
+        PR_REVIEW_CLAUDE_BIN="$claude_provider" \
+        PR_REVIEW_WRAPPER_SUBMIT=1 \
+        PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
+        PR_REVIEW_SANDBOX_EXEC="$exec_hook" \
+        PR_REVIEW_SANDBOX_CHECK_BIN="$drift_check_bin" \
+        PR_REVIEW_SUDO_BIN="$drift_sudo_bin" \
+        CONFIRM_HEAD_SHA="$sb_head_sha"; then
+        fail "cron accepted root verifier with mismatched sandbox identity"
+    fi
+    grep -Fq 'identity mismatch' "$reliability_state/cron.log" ||
+        fail "cron did not log verifier identity mismatch"
+
     rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload"
     if run_reliability_poll owner/sandboxrepo#21 unused \
+        PATH="$fake_id_bin:/usr/local/bin:/usr/bin:/bin" \
+        PR_REVIEW_PATH="$fake_id_bin:/usr/local/bin:/usr/bin:/bin" \
         PR_REVIEW_PROVIDER=claude \
         PR_REVIEW_GIT_BASE_URL="file://$sb_remotes" \
         PR_REVIEW_CLAUDE_BIN="$claude_provider" \
@@ -2997,6 +3053,25 @@ EOF
     fi
     grep -Fq 'missing or unwritable sandbox work directory' "$reliability_state/cron.log" ||
         fail "cross-UID sandbox did not report missing sandbox work directory"
+
+    # Verify teardown failure refuses wrapper submission and halts poll cleanly.
+    rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload"
+    if run_reliability_poll owner/sandboxrepo#21 unused \
+        PR_REVIEW_PROVIDER=claude \
+        PR_REVIEW_GIT_BASE_URL="file://$sb_remotes" \
+        PR_REVIEW_CLAUDE_BIN="$claude_provider" \
+        PR_REVIEW_WRAPPER_SUBMIT=1 \
+        PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
+        PR_REVIEW_SANDBOX_EXEC="$exec_hook" \
+        PR_REVIEW_TEARDOWN_CMD=false \
+        PR_REVIEW_EGRESS_CHECK_CMD=true \
+        CONFIRM_HEAD_SHA="$sb_head_sha"; then
+        fail "cron succeeded despite failed sandbox teardown"
+    fi
+    [[ ! -e "$reliability_dir/submitted-payload" ]] ||
+        fail "cron submitted a wrapper review verdict after failed sandbox teardown"
+    grep -Fq 'halting poll after failed sandbox teardown' "$reliability_state/cron.log" ||
+        fail "cron did not halt poll after failed sandbox teardown"
 
     # Verify cross-UID proxy startup uses sudo -n -u pr-review-proxy with /var/lib/pr-review-proxy and /etc/pr-review-proxy/secrets.env
     # and communicates via stdout readiness + stdin EOF shutdown (never requiring proxy access to $run_dir).

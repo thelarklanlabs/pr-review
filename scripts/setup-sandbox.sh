@@ -118,7 +118,7 @@ Defaults:$bot_user !requiretty, !use_pty
 $bot_user ALL=($sandbox_user) NOPASSWD: $repo_dir/bin/pr-review-sandbox-run
 $bot_user ALL=($proxy_user) NOPASSWD: $repo_dir/bin/pr-review-proxy
 $bot_user ALL=(root) NOPASSWD: /usr/bin/pkill -9 -u $sandbox_user
-$bot_user ALL=(root) NOPASSWD: $sandbox_check_bin
+$bot_user ALL=(root) NOPASSWD: $sandbox_check_bin ""
 EOF
 }
 
@@ -155,32 +155,39 @@ EOF
 verify_nft_ruleset_text() {
     local uid="$1" user="$2" text="$3"
     awk -v uid="$uid" -v user="$user" '
-        function is_skuid_line(line) {
-            return (line ~ ("meta[[:space:]]+skuid[[:space:]]+(" uid "|" user ")([[:space:]]|$)"))
+        function trim(s) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+            gsub(/[[:space:]]+/, " ", s)
+            return s
         }
-        function is_loopback_accept(line) {
-            return (line ~ /oifname[[:space:]]+"lo"[[:space:]]+accept/ ||
-                    line ~ /ip[[:space:]]+daddr[[:space:]]+127\.0\.0\.0\/8[[:space:]]+accept/ ||
-                    line ~ /ip6[[:space:]]+daddr[[:space:]]+::1[[:space:]]+accept/)
+        function is_exact_lo_accept(line, pat) {
+            pat = "^meta skuid (" uid "|" user ") (oifname \"lo\"|ip daddr 127\\.0\\.0\\.0/8|ip6 daddr ::1) accept$"
+            return (line ~ pat)
+        }
+        function is_exact_drop(line, pat) {
+            pat = "^meta skuid (" uid "|" user ")( oifname != \"lo\")? drop$"
+            return (line ~ pat)
         }
         BEGIN {
             in_table = 0; in_chain = 0; depth = 0
             has_hook = 0; seen_drop = 0; bad_rule = 0
-            has_v4_lo = 0; has_v6_lo = 0
+            has_v4_lo = 0; has_v6_lo = 0; ok = 0
         }
         {
             line = $0
             sub(/#.*/, "", line)
-            if (line ~ /table[[:space:]]+inet[[:space:]]+pr_review_sandbox[[:space:]]*\{/) {
+            line = trim(line)
+            if (line == "") next
+            if (line ~ /^table inet pr_review_sandbox \{$/) {
                 in_table = 1; depth = 1; next
             }
             if (!in_table) next
-            if (line ~ /chain[[:space:]]+[A-Za-z0-9_-]+[[:space:]]*\{/) {
+            if (line ~ /^chain [A-Za-z0-9_-]+ \{$/) {
                 in_chain = 1; depth++
                 has_hook = 0; seen_drop = 0; bad_rule = 0; has_v4_lo = 0; has_v6_lo = 0
                 next
             }
-            if (line ~ /\}/) {
+            if (line == "}") {
                 if (in_chain) {
                     if (has_hook && seen_drop && !bad_rule && has_v4_lo && has_v6_lo) {
                         ok = 1
@@ -192,26 +199,21 @@ verify_nft_ruleset_text() {
                 next
             }
             if (!in_chain) next
-            if (line ~ /type[[:space:]]+filter[[:space:]]+hook[[:space:]]+output[[:space:]]/) {
+            if (line ~ /^type filter hook output priority -?[0-9]+; policy (accept|drop);$/) {
                 has_hook = 1
                 next
             }
             if (seen_drop) next
-            if (is_skuid_line(line)) {
-                if (line ~ /[[:space:]]drop([[:space:]]|$)/) {
-                    if (line ~ /oifname[[:space:]]+!=[[:space:]]+"lo"/) {
-                        has_v4_lo = 1; has_v6_lo = 1
-                    }
-                    seen_drop = 1
-                } else if (line ~ /[[:space:]]accept([[:space:]]|$)/) {
-                    if (!is_loopback_accept(line)) {
-                        bad_rule = 1
-                    }
-                    if (line ~ /oifname[[:space:]]+"lo"/) { has_v4_lo = 1; has_v6_lo = 1 }
-                    if (line ~ /127\.0\.0\.0\/8/) has_v4_lo = 1
-                    if (line ~ /::1/) has_v6_lo = 1
+            if (is_exact_drop(line)) {
+                if (line ~ /oifname != "lo"/) {
+                    has_v4_lo = 1; has_v6_lo = 1
                 }
-            } else if (line ~ /(^|[[:space:]])accept([[:space:]]|$)/ && !is_loopback_accept(line)) {
+                seen_drop = 1
+            } else if (is_exact_lo_accept(line)) {
+                if (line ~ /oifname "lo"/) { has_v4_lo = 1; has_v6_lo = 1 }
+                if (line ~ /127\.0\.0\.0\/8/) has_v4_lo = 1
+                if (line ~ /::1/) has_v6_lo = 1
+            } else {
                 bad_rule = 1
             }
         }
@@ -222,20 +224,29 @@ verify_nft_ruleset_text() {
 verify_iptables_output_text() {
     local uid="$1" user="$2" text="$3"
     awk -v uid="$uid" -v user="$user" '
+        function trim(s) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+            gsub(/[[:space:]]+/, " ", s)
+            return s
+        }
         BEGIN { seen_drop = 0; bad_rule = 0 }
-        /^-A[[:space:]]+OUTPUT[[:space:]]/ {
+        {
+            line = trim($0)
+            if (line !~ /^-A OUTPUT /) next
             if (seen_drop) next
-            if ($0 ~ ("--uid-owner[[:space:]]+(" uid "|" user ")([[:space:]]|$)")) {
-                if ($0 ~ /![[:space:]]*-o[[:space:]]+lo([[:space:]]|$)/ && $0 ~ /-j[[:space:]]+DROP([[:space:]]|$)/) {
-                    seen_drop = 1
-                    next
-                }
-                if ($0 ~ /-j[[:space:]]+ACCEPT([[:space:]]|$)/ && $0 !~ /-o[[:space:]]+lo([[:space:]]|$)/) {
-                    bad_rule = 1
-                }
-            } else if ($0 ~ /-j[[:space:]]+ACCEPT([[:space:]]|$)/ && $0 !~ /-o[[:space:]]+lo([[:space:]]|$)/ && $0 !~ /--uid-owner[[:space:]]/) {
-                bad_rule = 1
+            if (line ~ ("^-A OUTPUT ! -o lo -m owner --uid-owner (" uid "|" user ") -j DROP$") ||
+                line ~ ("^-A OUTPUT -m owner --uid-owner (" uid "|" user ") ! -o lo -j DROP$")) {
+                seen_drop = 1
+                next
             }
+            # Allow earlier rules only if strictly loopback-only or explicitly scoped to another UID.
+            if (line ~ /(^| )-o lo( |$)/ && line !~ /! -o lo/) {
+                next
+            }
+            if (line ~ /--uid-owner / && line !~ ("--uid-owner (" uid "|" user ")( |$)")) {
+                next
+            }
+            bad_rule = 1
         }
         END { exit((seen_drop && !bad_rule) ? 0 : 1) }
     ' <<<"$text"
@@ -347,32 +358,39 @@ done <"$conf_file"
 verify_nft_ruleset_text() {
     local uid="$1" user="$2" text="$3"
     awk -v uid="$uid" -v user="$user" '
-        function is_skuid_line(line) {
-            return (line ~ ("meta[[:space:]]+skuid[[:space:]]+(" uid "|" user ")([[:space:]]|$)"))
+        function trim(s) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+            gsub(/[[:space:]]+/, " ", s)
+            return s
         }
-        function is_loopback_accept(line) {
-            return (line ~ /oifname[[:space:]]+"lo"[[:space:]]+accept/ ||
-                    line ~ /ip[[:space:]]+daddr[[:space:]]+127\.0\.0\.0\/8[[:space:]]+accept/ ||
-                    line ~ /ip6[[:space:]]+daddr[[:space:]]+::1[[:space:]]+accept/)
+        function is_exact_lo_accept(line, pat) {
+            pat = "^meta skuid (" uid "|" user ") (oifname \"lo\"|ip daddr 127\\.0\\.0\\.0/8|ip6 daddr ::1) accept$"
+            return (line ~ pat)
+        }
+        function is_exact_drop(line, pat) {
+            pat = "^meta skuid (" uid "|" user ")( oifname != \"lo\")? drop$"
+            return (line ~ pat)
         }
         BEGIN {
             in_table = 0; in_chain = 0; depth = 0
             has_hook = 0; seen_drop = 0; bad_rule = 0
-            has_v4_lo = 0; has_v6_lo = 0
+            has_v4_lo = 0; has_v6_lo = 0; ok = 0
         }
         {
             line = $0
             sub(/#.*/, "", line)
-            if (line ~ /table[[:space:]]+inet[[:space:]]+pr_review_sandbox[[:space:]]*\{/) {
+            line = trim(line)
+            if (line == "") next
+            if (line ~ /^table inet pr_review_sandbox \{$/) {
                 in_table = 1; depth = 1; next
             }
             if (!in_table) next
-            if (line ~ /chain[[:space:]]+[A-Za-z0-9_-]+[[:space:]]*\{/) {
+            if (line ~ /^chain [A-Za-z0-9_-]+ \{$/) {
                 in_chain = 1; depth++
                 has_hook = 0; seen_drop = 0; bad_rule = 0; has_v4_lo = 0; has_v6_lo = 0
                 next
             }
-            if (line ~ /\}/) {
+            if (line == "}") {
                 if (in_chain) {
                     if (has_hook && seen_drop && !bad_rule && has_v4_lo && has_v6_lo) {
                         ok = 1
@@ -384,26 +402,21 @@ verify_nft_ruleset_text() {
                 next
             }
             if (!in_chain) next
-            if (line ~ /type[[:space:]]+filter[[:space:]]+hook[[:space:]]+output[[:space:]]/) {
+            if (line ~ /^type filter hook output priority -?[0-9]+; policy (accept|drop);$/) {
                 has_hook = 1
                 next
             }
             if (seen_drop) next
-            if (is_skuid_line(line)) {
-                if (line ~ /[[:space:]]drop([[:space:]]|$)/) {
-                    if (line ~ /oifname[[:space:]]+!=[[:space:]]+"lo"/) {
-                        has_v4_lo = 1; has_v6_lo = 1
-                    }
-                    seen_drop = 1
-                } else if (line ~ /[[:space:]]accept([[:space:]]|$)/) {
-                    if (!is_loopback_accept(line)) {
-                        bad_rule = 1
-                    }
-                    if (line ~ /oifname[[:space:]]+"lo"/) { has_v4_lo = 1; has_v6_lo = 1 }
-                    if (line ~ /127\.0\.0\.0\/8/) has_v4_lo = 1
-                    if (line ~ /::1/) has_v6_lo = 1
+            if (is_exact_drop(line)) {
+                if (line ~ /oifname != "lo"/) {
+                    has_v4_lo = 1; has_v6_lo = 1
                 }
-            } else if (line ~ /(^|[[:space:]])accept([[:space:]]|$)/ && !is_loopback_accept(line)) {
+                seen_drop = 1
+            } else if (is_exact_lo_accept(line)) {
+                if (line ~ /oifname "lo"/) { has_v4_lo = 1; has_v6_lo = 1 }
+                if (line ~ /127\.0\.0\.0\/8/) has_v4_lo = 1
+                if (line ~ /::1/) has_v6_lo = 1
+            } else {
                 bad_rule = 1
             }
         }
@@ -414,23 +427,36 @@ verify_nft_ruleset_text() {
 verify_iptables_output_text() {
     local uid="$1" user="$2" text="$3"
     awk -v uid="$uid" -v user="$user" '
+        function trim(s) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+            gsub(/[[:space:]]+/, " ", s)
+            return s
+        }
         BEGIN { seen_drop = 0; bad_rule = 0 }
-        /^-A[[:space:]]+OUTPUT[[:space:]]/ {
+        {
+            line = trim($0)
+            if (line !~ /^-A OUTPUT /) next
             if (seen_drop) next
-            if ($0 ~ ("--uid-owner[[:space:]]+(" uid "|" user ")([[:space:]]|$)")) {
-                if ($0 ~ /![[:space:]]*-o[[:space:]]+lo([[:space:]]|$)/ && $0 ~ /-j[[:space:]]+DROP([[:space:]]|$)/) {
-                    seen_drop = 1
-                    next
-                }
-                if ($0 ~ /-j[[:space:]]+ACCEPT([[:space:]]|$)/ && $0 !~ /-o[[:space:]]+lo([[:space:]]|$)/) {
-                    bad_rule = 1
-                }
-            } else if ($0 ~ /-j[[:space:]]+ACCEPT([[:space:]]|$)/ && $0 !~ /-o[[:space:]]+lo([[:space:]]|$)/ && $0 !~ /--uid-owner[[:space:]]/) {
-                bad_rule = 1
+            if (line ~ ("^-A OUTPUT ! -o lo -m owner --uid-owner (" uid "|" user ") -j DROP$") ||
+                line ~ ("^-A OUTPUT -m owner --uid-owner (" uid "|" user ") ! -o lo -j DROP$")) {
+                seen_drop = 1
+                next
             }
+            # Allow earlier rules only if strictly loopback-only or explicitly scoped to another UID.
+            if (line ~ /(^| )-o lo( |$)/ && line !~ /! -o lo/) {
+                next
+            }
+            if (line ~ /--uid-owner / && line !~ ("--uid-owner (" uid "|" user ")( |$)")) {
+                next
+            }
+            bad_rule = 1
         }
         END { exit((seen_drop && !bad_rule) ? 0 : 1) }
     ' <<<"$text"
+}
+
+is_perm_error() {
+    grep -Eiq 'Operation not permitted|Permission denied|must be root|EPERM' <<<"$1"
 }
 
 failures=0
@@ -445,7 +471,8 @@ elif [[ "$bot_uid" == "$sandbox_uid" || "$bot_uid" == "$proxy_uid" || "$sandbox_
     printf 'FAIL user      overlapping UIDs among bot=%s sandbox=%s proxy=%s\n' "$bot_uid" "$sandbox_uid" "$proxy_uid"
     failures=$((failures + 1))
 else
-    printf 'OK   user      distinct nonzero UIDs (bot=%s, sandbox=%s, proxy=%s)\n' "$bot_uid" "$sandbox_uid" "$proxy_uid"
+    printf 'OK   identity  bot=%s:%s sandbox=%s:%s proxy=%s:%s\n' \
+        "$BOT_USER" "$bot_uid" "$SANDBOX_USER" "$sandbox_uid" "$PROXY_USER" "$proxy_uid"
 fi
 
 if [[ -n "$bot_uid" && -n "$sandbox_uid" ]]; then
@@ -481,32 +508,55 @@ else
 fi
 
 fw_ok=0
+fw_perm_denied=0
+fw_err_tmp=$(mktemp)
+trap 'rm -f -- "$fw_err_tmp"' EXIT
 if [[ -n "$sandbox_uid" && "$sandbox_uid" != "0" ]]; then
     if command -v nft >/dev/null 2>&1; then
-        nft_out=$(nft list table inet pr_review_sandbox 2>/dev/null || true)
-        if [[ -n "$nft_out" ]] && verify_nft_ruleset_text "$sandbox_uid" "$SANDBOX_USER" "$nft_out"; then
-            printf 'OK   firewall  nftables table inet pr_review_sandbox active for uid %s\n' "$sandbox_uid"
-            fw_ok=1
+        nft_rc=0
+        nft_out=$(nft list table inet pr_review_sandbox 2>"$fw_err_tmp") || nft_rc=$?
+        nft_err=$(<"$fw_err_tmp")
+        if (( nft_rc == 0 )); then
+            if verify_nft_ruleset_text "$sandbox_uid" "$SANDBOX_USER" "$nft_out"; then
+                printf 'OK   firewall  nftables table inet pr_review_sandbox active for uid %s\n' "$sandbox_uid"
+                fw_ok=1
+            fi
+        elif is_perm_error "$nft_err"; then
+            fw_perm_denied=1
         fi
     fi
     if (( fw_ok == 0 )) && command -v iptables >/dev/null 2>&1; then
-        ipt_out=$(iptables -S OUTPUT 2>/dev/null || true)
-        if [[ -n "$ipt_out" ]] && verify_iptables_output_text "$sandbox_uid" "$SANDBOX_USER" "$ipt_out"; then
+        ipt_rc=0
+        ipt_out=$(iptables -S OUTPUT 2>"$fw_err_tmp") || ipt_rc=$?
+        ipt_err=$(<"$fw_err_tmp")
+        if (( ipt_rc == 0 )) && verify_iptables_output_text "$sandbox_uid" "$SANDBOX_USER" "$ipt_out"; then
             if [[ -f "$IPV6_PROC" ]]; then
-                ip6_out=$(ip6tables -S OUTPUT 2>/dev/null || true)
-                if [[ -n "$ip6_out" ]] && verify_iptables_output_text "$sandbox_uid" "$SANDBOX_USER" "$ip6_out"; then
-                    printf 'OK   firewall  iptables + ip6tables OUTPUT owner rules active for uid %s\n' "$sandbox_uid"
-                    fw_ok=1
+                if command -v ip6tables >/dev/null 2>&1; then
+                    ip6_rc=0
+                    ip6_out=$(ip6tables -S OUTPUT 2>"$fw_err_tmp") || ip6_rc=$?
+                    ip6_err=$(<"$fw_err_tmp")
+                    if (( ip6_rc == 0 )) && verify_iptables_output_text "$sandbox_uid" "$SANDBOX_USER" "$ip6_out"; then
+                        printf 'OK   firewall  iptables + ip6tables OUTPUT owner rules active for uid %s\n' "$sandbox_uid"
+                        fw_ok=1
+                    elif (( ip6_rc != 0 )) && is_perm_error "$ip6_err"; then
+                        fw_perm_denied=1
+                    fi
                 fi
             else
                 printf 'OK   firewall  iptables OUTPUT owner rule active for uid %s (IPv6 disabled)\n' "$sandbox_uid"
                 fw_ok=1
             fi
+        elif (( ipt_rc != 0 )) && is_perm_error "$ipt_err"; then
+            fw_perm_denied=1
         fi
     fi
 fi
 if (( fw_ok == 0 )); then
-    printf 'FAIL firewall  effective dual-stack loopback-only UID egress rule missing for %s\n' "$SANDBOX_USER"
+    if (( fw_perm_denied == 1 )); then
+        printf 'FAIL firewall  permission denied querying firewall rules for %s\n' "$SANDBOX_USER"
+    else
+        printf 'FAIL firewall  effective dual-stack loopback-only UID egress rule missing for %s\n' "$SANDBOX_USER"
+    fi
     failures=$((failures + 1))
 fi
 

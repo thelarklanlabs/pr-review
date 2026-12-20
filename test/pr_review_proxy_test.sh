@@ -218,6 +218,14 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(resp)
             return
+        if self.path == "/anthropic/v1/messages/count_tokens":
+            resp = b"Z" * 2048
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+            return
         if self.path == "/gemini/v1beta/models/gemini-4:streamGenerateContent?alt=sse":
             resp = b"data: {\"candidates\":[]}\n\n"
             self.send_response(200)
@@ -262,7 +270,7 @@ cache_dir="$test_dir/cache"
     --log-file "$log_file" \
     --cache-dir "$cache_dir" \
     --secret-env-file "$secret_env" \
-    --max-requests 24 \
+    --max-requests 25 \
     --max-request-bytes 512 \
     --max-response-bytes 1024 \
     --max-cache-bytes 80 \
@@ -330,6 +338,10 @@ assert_eq "$model_redir_code" "502" "3xx redirect on model route must be blocked
 big_body=$(python3 -c 'print("a" * 600)')
 oversize_req_code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$base/openai/v1/responses" -d "$big_body")
 assert_eq "$oversize_req_code" "413" "request exceeding --max-request-bytes must return 413"
+
+# Oversized model response body is rejected with 502.
+oversize_model_resp=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$base/anthropic/v1/messages/count_tokens" -d '{}')
+assert_eq "$oversize_model_resp" "502" "model response exceeding --max-response-bytes must return 502"
 
 # 5. Read-only package registry routes: mutable metadata NOT cached, immutable artifacts cached, redirects validated.
 pypi_html=$(curl -fsS "$base/pypi/simple/demo/")
@@ -475,7 +487,48 @@ fi
 wait "$proxy_pid" || fail "proxy with --exit-on-stdin-eof exited non-zero"
 proxy_pid=""
 
-# 10. Missing key returns 503 for that route.
+# 10. Pre-thread concurrency limit (--max-concurrency 1) rejects second connection with 503 BEFORE parsing headers.
+conc_ready="$test_dir/conc.ready"
+"$proxy_bin" \
+    --host 127.0.0.1 \
+    --port 0 \
+    --ready-file "$conc_ready" \
+    --max-concurrency 1 \
+    --client-timeout 5 \
+    --secret-env-file "$secret_env" \
+    --upstream-override "openai=http://127.0.0.1:${stub_port}/openai" \
+    >"$test_dir/conc.out" 2>"$test_dir/conc.err" &
+proxy_pid=$!
+
+for _ in $(seq 1 100); do
+    [[ -s "$conc_ready" ]] && break
+    sleep 0.05
+done
+[[ -s "$conc_ready" ]] || fail "concurrency proxy did not start"
+conc_port=$(sed -n 's/^PORT=//p' "$conc_ready")
+
+conc_status=$(python3 - "$conc_port" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+# Hold the single worker slot open BEFORE sending headers (slowloris simulation).
+s1 = socket.create_connection(("127.0.0.1", port), timeout=5)
+s1.sendall(b"GET /")
+time.sleep(0.1)
+try:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s2:
+        data = s2.recv(4096).decode("ascii", errors="replace")
+        first = data.split("\r\n", 1)[0]
+        print(first.split()[1] if len(first.split()) >= 2 else first)
+finally:
+    s1.close()
+PY
+)
+assert_eq "$conc_status" "503" "second concurrent connection while slot is held before headers must get 503"
+kill "$proxy_pid" 2>/dev/null || true
+wait "$proxy_pid" 2>/dev/null || true
+proxy_pid=""
+
+# 11. Missing key returns 503 for that route.
 ready_nokey="$test_dir/proxy-nokey.ready"
 env -i PATH="$PATH" "$proxy_bin" \
     --host 127.0.0.1 \

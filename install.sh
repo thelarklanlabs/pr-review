@@ -134,6 +134,32 @@ if [[ -n "$PR_REVIEW_SANDBOX_USER" && -n "$PR_REVIEW_PROXY_USER" && "$PR_REVIEW_
     exit 2
 fi
 
+if [[ -n "$PR_REVIEW_SANDBOX_USER" || -n "$PR_REVIEW_PROXY_USER" ]]; then
+    caller_uid=$(id -u)
+    if [[ "$caller_uid" == "0" ]]; then
+        printf 'install.sh: do not install sandbox/proxy role crontabs as uid 0\n' >&2
+        exit 2
+    fi
+    sb_uid=""
+    px_uid=""
+    if [[ -n "$PR_REVIEW_SANDBOX_USER" ]] && sb_uid=$(id -u "$PR_REVIEW_SANDBOX_USER" 2>/dev/null); then
+        if [[ "$sb_uid" == "0" || "$sb_uid" == "$caller_uid" ]]; then
+            printf 'install.sh: PR_REVIEW_SANDBOX_USER (%s) must resolve to a distinct nonzero UID\n' "$PR_REVIEW_SANDBOX_USER" >&2
+            exit 2
+        fi
+    fi
+    if [[ -n "$PR_REVIEW_PROXY_USER" ]] && px_uid=$(id -u "$PR_REVIEW_PROXY_USER" 2>/dev/null); then
+        if [[ "$px_uid" == "0" || "$px_uid" == "$caller_uid" ]]; then
+            printf 'install.sh: PR_REVIEW_PROXY_USER (%s) must resolve to a distinct nonzero UID\n' "$PR_REVIEW_PROXY_USER" >&2
+            exit 2
+        fi
+    fi
+    if [[ -n "$sb_uid" && -n "$px_uid" && "$sb_uid" == "$px_uid" ]]; then
+        printf 'install.sh: PR_REVIEW_SANDBOX_USER and PR_REVIEW_PROXY_USER share uid %s\n' "$sb_uid" >&2
+        exit 2
+    fi
+fi
+
 if [[ -n "$PR_REVIEW_EGRESS_REQUIRED" && ! "$PR_REVIEW_EGRESS_REQUIRED" =~ ^[01]$ ]]; then
     printf 'install.sh: PR_REVIEW_EGRESS_REQUIRED must be 0 or 1\n' >&2
     exit 2

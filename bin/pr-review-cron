@@ -159,6 +159,54 @@ if [[ -n "$proxy_user" && "$(id -un)" != "$proxy_user" ]]; then
     proxy_cross_uid=1
 fi
 
+bot_uid=$(id -u)
+bot_name=$(id -un)
+sandbox_uid=""
+proxy_uid=""
+if [[ -n "$sandbox_user" || -n "$proxy_user" ]]; then
+    if [[ "$bot_uid" == "0" ]]; then
+        printf 'pr-review-cron: do not run sandboxed reviews as uid 0\n' >&2
+        exit 2
+    fi
+    if [[ -n "$sandbox_user" ]]; then
+        if sandbox_uid=$(id -u "$sandbox_user" 2>/dev/null); then
+            if [[ "$sandbox_uid" == "0" ]]; then
+                printf 'pr-review-cron: PR_REVIEW_SANDBOX_USER (%s) must not resolve to uid 0\n' "$sandbox_user" >&2
+                exit 2
+            fi
+            if [[ -z "$sandbox_exec" && "$sandbox_uid" == "$bot_uid" ]]; then
+                printf 'pr-review-cron: PR_REVIEW_SANDBOX_USER (%s) shares uid %s with bot user %s\n' \
+                    "$sandbox_user" "$sandbox_uid" "$bot_name" >&2
+                exit 2
+            fi
+        elif (( sandbox_cross_uid == 1 )); then
+            printf 'pr-review-cron: PR_REVIEW_SANDBOX_USER (%s) does not exist\n' "$sandbox_user" >&2
+            exit 2
+        fi
+    fi
+    if [[ -n "$proxy_user" ]]; then
+        if proxy_uid=$(id -u "$proxy_user" 2>/dev/null); then
+            if [[ "$proxy_uid" == "0" ]]; then
+                printf 'pr-review-cron: PR_REVIEW_PROXY_USER (%s) must not resolve to uid 0\n' "$proxy_user" >&2
+                exit 2
+            fi
+            if [[ "$proxy_uid" == "$bot_uid" ]]; then
+                printf 'pr-review-cron: PR_REVIEW_PROXY_USER (%s) shares uid %s with bot user %s\n' \
+                    "$proxy_user" "$proxy_uid" "$bot_name" >&2
+                exit 2
+            fi
+        elif (( proxy_cross_uid == 1 )) && [[ "$sudo_bin" == "sudo" ]]; then
+            printf 'pr-review-cron: PR_REVIEW_PROXY_USER (%s) does not exist\n' "$proxy_user" >&2
+            exit 2
+        fi
+    fi
+    if [[ -n "$sandbox_uid" && -n "$proxy_uid" && "$sandbox_uid" == "$proxy_uid" ]]; then
+        printf 'pr-review-cron: PR_REVIEW_SANDBOX_USER (%s) and PR_REVIEW_PROXY_USER (%s) share uid %s\n' \
+            "$sandbox_user" "$proxy_user" "$sandbox_uid" >&2
+        exit 2
+    fi
+fi
+
 provider_sandbox_active=0
 if (( disposable_copy == 1 || proxy_enabled == 1 )) || [[ -n "$sandbox_user" ]]; then
     provider_sandbox_active=1
@@ -380,6 +428,7 @@ active_provider_pgid=""
 proxy_pid=""
 proxy_port=""
 proxy_ctl_fd=""
+sandbox_teardown_failed=0
 
 teardown_sandbox_processes() {
     local -a teardown_argv=()
@@ -452,32 +501,45 @@ stop_item_proxy() {
 
 cleanup_item_sandbox() {
     local -a cleanup_prefix=()
+    local cleanup_rc=0
     if [[ -n "$item_sandbox_dir" ]]; then
         if ! teardown_sandbox_processes; then
-            printf 'pr-review-cron: warning: proceeding with sandbox directory cleanup after incomplete process teardown\n' >&2
+            printf 'pr-review-cron: error: sandbox process teardown failed before removing %s\n' "$item_sandbox_dir" >&2
+            sandbox_teardown_failed=1
+            cleanup_rc=1
         fi
         if [[ -n "$sandbox_exec" ]]; then
             read -r -a cleanup_prefix <<<"$sandbox_exec"
-            "${cleanup_prefix[@]}" "$sandbox_run_bin" --cleanup "$item_sandbox_dir" >/dev/null 2>&1 || true
+            if ! "${cleanup_prefix[@]}" "$sandbox_run_bin" --cleanup "$item_sandbox_dir" >/dev/null 2>&1; then
+                cleanup_rc=1
+            fi
         elif (( sandbox_cross_uid == 1 )); then
-            "$sudo_bin" -n -u "$sandbox_user" -- "$sandbox_run_bin" --cleanup "$item_sandbox_dir" >/dev/null 2>&1 || true
+            if ! "$sudo_bin" -n -u "$sandbox_user" -- "$sandbox_run_bin" --cleanup "$item_sandbox_dir" >/dev/null 2>&1; then
+                cleanup_rc=1
+            fi
         else
-            "$sandbox_run_bin" --cleanup "$item_sandbox_dir" >/dev/null 2>&1 || true
+            if ! "$sandbox_run_bin" --cleanup "$item_sandbox_dir" >/dev/null 2>&1; then
+                cleanup_rc=1
+            fi
         fi
-        if ! rm -rf -- "$item_sandbox_dir" 2>/dev/null; then
-            printf 'pr-review-cron: warning: could not remove sandbox directory %s\n' "$item_sandbox_dir" >&2
+        if ! rm -rf -- "$item_sandbox_dir" 2>/dev/null || [[ -e "$item_sandbox_dir" ]]; then
+            printf 'pr-review-cron: error: could not remove sandbox directory %s\n' "$item_sandbox_dir" >&2
+            sandbox_teardown_failed=1
+            cleanup_rc=1
+        else
+            item_sandbox_dir=""
         fi
-        item_sandbox_dir=""
     fi
     disposable_repo=""
     ephemeral_home=""
     ephemeral_tmp=""
+    return "$cleanup_rc"
 }
 
 cleanup() {
     teardown_sandbox_processes || true
     stop_item_proxy
-    cleanup_item_sandbox
+    cleanup_item_sandbox || true
     rm -f -- "$work_file" "$error_file" "$candidate_state" "$before_state" \
         "$delta_file" "$failure_next" "$provider_out" "$provider_err" "$alert_next" \
         "$cleanup_stamp_next" "${candidate_state}.lock" "$wrapper_payload" "$wrapper_findings" \
@@ -886,14 +948,31 @@ prepare_pr_worktree() {
 
 check_egress_required() {
     local -a check_argv=()
-    local check_out="" check_rc=0
+    local check_out="" check_rc=0 id_line=""
+    local expected_sb_user="${sandbox_user:-pr-review-sandbox}"
+    local expected_sb_uid="${sandbox_uid:-}"
+    local expected_px_uid="${proxy_uid:-}"
     (( egress_required == 1 )) || return 0
     if [[ -n "$egress_check_cmd" ]]; then
         read -r -a check_argv <<<"$egress_check_cmd"
         "${check_argv[@]}" >/dev/null 2>&1
         return $?
     fi
-    if [[ "$(id -u)" -ne 0 && -n "$sandbox_check_bin" && -x "$sandbox_check_bin" ]]; then
+    if [[ -z "$expected_sb_uid" ]]; then
+        expected_sb_uid=$(id -u "$expected_sb_user" 2>/dev/null || true)
+    fi
+    if [[ -n "$proxy_user" && -z "$expected_px_uid" ]]; then
+        expected_px_uid=$(id -u "$proxy_user" 2>/dev/null || true)
+    fi
+    if [[ -z "$expected_sb_uid" || "$expected_sb_uid" == "0" ]]; then
+        printf 'pr-review-cron: cannot verify egress without valid nonzero UID for %s\n' "$expected_sb_user" >&2
+        return 1
+    fi
+    if [[ -n "$proxy_user" && ( -z "$expected_px_uid" || "$expected_px_uid" == "0" ) ]]; then
+        printf 'pr-review-cron: cannot verify egress without valid nonzero UID for %s\n' "$proxy_user" >&2
+        return 1
+    fi
+    if [[ -n "$sandbox_check_bin" && -x "$sandbox_check_bin" ]]; then
         set +e
         check_out=$("$sudo_bin" -n "$sandbox_check_bin" 2>&1)
         check_rc=$?
@@ -901,12 +980,24 @@ check_egress_required() {
         if (( check_rc != 0 )); then
             printf 'pr-review-cron: root sandbox verifier failed (%s): %s\n' \
                 "$sandbox_check_bin" "${check_out//$'\n'/; }" >&2
+            return "$check_rc"
         fi
-        return "$check_rc"
+        id_line=$(grep -E '^OK[[:space:]]+identity[[:space:]]+' <<<"$check_out" | head -n 1 || true)
+        if [[ -z "$id_line" ]] ||
+            ! grep -Fq "bot=${bot_name}:${bot_uid}" <<<"$id_line" ||
+            ! grep -Fq "sandbox=${expected_sb_user}:${expected_sb_uid}" <<<"$id_line" ||
+            { [[ -n "$proxy_user" ]] && ! grep -Fq "proxy=${proxy_user}:${expected_px_uid}" <<<"$id_line"; }; then
+            printf 'pr-review-cron: root sandbox verifier identity mismatch (expected bot=%s:%s sandbox=%s:%s%s; got: %s)\n' \
+                "$bot_name" "$bot_uid" "$expected_sb_user" "$expected_sb_uid" \
+                "${proxy_user:+ proxy=$proxy_user:$expected_px_uid}" "${id_line:-missing}" >&2
+            return 1
+        fi
+        return 0
     fi
     set +e
     check_out=$("$script_dir/../scripts/setup-sandbox.sh" --check \
-        --sandbox-user "${sandbox_user:-pr-review-sandbox}" \
+        --bot-user "$bot_name" \
+        --sandbox-user "$expected_sb_user" \
         --proxy-user "${proxy_user:-pr-review-proxy}" 2>&1)
     check_rc=$?
     set -e
@@ -1246,7 +1337,12 @@ run_isolated_provider() {
     setsid timeout "${timeout_args[@]}" "${full_cmd[@]}" &
     active_provider_pgid=$!
     wait "$active_provider_pgid" || rc=$?
-    teardown_sandbox_processes || true
+    if ! teardown_sandbox_processes; then
+        sandbox_teardown_failed=1
+        if (( rc == 0 )); then
+            rc=125
+        fi
+    fi
     return "$rc"
 }
 
@@ -1989,13 +2085,18 @@ while IFS= read -r item; do
     base_instructions_prompt=""
     extract_base_instructions "$pr_worktree" "$number" "$base_ref"
 
+    sandbox_teardown_failed=0
     provider_repo="$pr_worktree"
     provider_scratch="$pr_scratch"
     if (( provider_sandbox_active == 1 )); then
         if ! prepare_item_sandbox "$pr_bare_repo" "$number" "$current_head"; then
-            cleanup_item_sandbox
+            cleanup_item_sandbox || true
             failed=$((failed + 1))
             printf 'pr-review-cron: disposable sandbox preparation failed for %s; provider not started\n' "$item"
+            if (( sandbox_teardown_failed == 1 )); then
+                printf 'pr-review-cron: halting poll after failed sandbox teardown or cleanup\n'
+                break
+            fi
             continue
         fi
         if (( disposable_copy == 1 )) && [[ -n "$disposable_repo" ]]; then
@@ -2005,9 +2106,13 @@ while IFS= read -r item; do
     fi
     if (( proxy_enabled == 1 )); then
         if ! start_item_proxy; then
-            cleanup_item_sandbox
+            cleanup_item_sandbox || true
             failed=$((failed + 1))
             printf 'pr-review-cron: localhost proxy startup failed for %s; provider not started\n' "$item"
+            if (( sandbox_teardown_failed == 1 )); then
+                printf 'pr-review-cron: halting poll after failed sandbox teardown or cleanup\n'
+                break
+            fi
             continue
         fi
     fi
@@ -2061,7 +2166,7 @@ while IFS= read -r item; do
     fi
     complete_provider_attempt
 
-    if (( wrapper_submit == 0 || provider_status != 0 )) && ! is_review_confirmed; then
+    if (( sandbox_teardown_failed == 0 )) && (( wrapper_submit == 0 || provider_status != 0 )) && ! is_review_confirmed; then
         if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" &&
             "$after_review_state" != "CHANGES_REQUESTED" && "$after_decisive_state" != "CHANGES_REQUESTED" ]] &&
             has_active_owner_waiver "$repo" "$number" "$current_head"; then
@@ -2117,7 +2222,7 @@ while IFS= read -r item; do
             active_submit_provider=gemini
         fi
         complete_provider_attempt
-        if (( wrapper_submit == 0 || provider_status != 0 )) && ! is_review_confirmed; then
+        if (( sandbox_teardown_failed == 0 )) && (( wrapper_submit == 0 || provider_status != 0 )) && ! is_review_confirmed; then
             if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" &&
                 "$after_review_state" != "CHANGES_REQUESTED" && "$after_decisive_state" != "CHANGES_REQUESTED" ]] &&
                 has_active_owner_waiver "$repo" "$number" "$current_head"; then
@@ -2129,7 +2234,15 @@ while IFS= read -r item; do
     fi
 
     stop_item_proxy
-    cleanup_item_sandbox
+    if ! cleanup_item_sandbox; then
+        sandbox_teardown_failed=1
+    fi
+
+    if (( sandbox_teardown_failed == 1 )); then
+        failed=$((failed + 1))
+        printf 'pr-review-cron: halting poll after failed sandbox teardown or cleanup for %s\n' "$item"
+        break
+    fi
 
     if is_review_confirmed; then
         if [[ "$after_review_state" == "APPROVED" || "$after_review_state" == "CHANGES_REQUESTED" ]]; then

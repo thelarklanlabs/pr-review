@@ -773,17 +773,25 @@ PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FI
     fail "provisioned sandbox host must pass: $output"
 assert_contains "$output" 'OK   sandbox   ' "provisioned sandbox did not report OK"
 
-# Root-owned verifier path via sudo -n: OK, FAIL (verifier failure), and FAIL (sudo permission denied).
+# Root-owned verifier path via sudo -n: OK, FAIL (identity drift), FAIL (verifier failure), and FAIL (sudo denied).
 fake_check_bin="$test_dir/pr-review-sandbox-check"
 cat >"$fake_check_bin" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
+cur_bot_name=$(id -un)
+cur_bot_uid=$(id -u)
 fake_sudo_bin="$test_dir/fake-sudo"
-cat >"$fake_sudo_bin" <<'EOF'
+cat >"$fake_sudo_bin" <<EOF
 #!/usr/bin/env bash
-case "${FAKE_SUDO_VERIFIER_MODE:-ok}" in
+case "\${FAKE_SUDO_VERIFIER_MODE:-ok}" in
     ok)
+        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=pr-review-sandbox:998 proxy=pr-review-proxy:997\n'
+        printf 'OK   firewall  nftables active\n'
+        exit 0
+        ;;
+    drift)
+        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=other-sandbox:999 proxy=pr-review-proxy:997\n'
         printf 'OK   firewall  nftables active\n'
         exit 0
         ;;
@@ -799,16 +807,21 @@ esac
 EOF
 chmod +x "$fake_check_bin" "$fake_sudo_bin"
 
-PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=ok run_health ||
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=ok run_health ||
     fail "root sandbox verifier OK must pass health check: $output"
 assert_contains "$output" 'OK   sandbox   verified via' "root verifier OK message missing"
 
-if PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=fail run_health; then
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=drift run_health; then
+    fail "root sandbox verifier identity drift must fail health check"
+fi
+assert_contains "$output" 'identity mismatch' "root verifier identity drift diagnostic missing"
+
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=fail run_health; then
     fail "root sandbox verifier FAIL must fail health check"
 fi
 assert_contains "$output" 'effective dual-stack rule missing' "root verifier failure details missing"
 
-if PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=denied run_health; then
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=denied run_health; then
     fail "sudo permission denied on root sandbox verifier must fail health check"
 fi
 assert_contains "$output" 'cannot run root sandbox verifier' "sudo permission denied diagnostic missing"

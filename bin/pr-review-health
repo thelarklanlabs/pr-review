@@ -428,6 +428,13 @@ check_sandbox() {
     local sandbox_check_bin="${PR_REVIEW_SANDBOX_CHECK_BIN-/usr/local/libexec/pr-review-sandbox-check}"
     local sudo_bin="${PR_REVIEW_SUDO_BIN:-sudo}"
     local check_out="" check_rc=0 fail_summary=""
+    local bot_name="" bot_uid="" expected_sb_uid="" expected_px_uid="" id_line=""
+    bot_name=$(id -un 2>/dev/null || true)
+    bot_uid=$(id -u 2>/dev/null || true)
+    expected_sb_uid=$(id -u "$crontab_user" 2>/dev/null || true)
+    if [[ -n "$crontab_proxy" ]]; then
+        expected_px_uid=$(id -u "$crontab_proxy" 2>/dev/null || true)
+    fi
 
     if [[ "$(id -u)" -ne 0 && -n "$sandbox_check_bin" && -x "$sandbox_check_bin" ]]; then
         set +e
@@ -435,7 +442,23 @@ check_sandbox() {
         check_rc=$?
         set -e
         if (( check_rc == 0 )); then
-            report OK sandbox "verified via $sandbox_check_bin (user $crontab_user)"
+            id_line=$(grep -E '^OK[[:space:]]+identity[[:space:]]+' <<<"$check_out" | head -n 1 || true)
+            if [[ -z "$expected_sb_uid" || "$expected_sb_uid" == "0" ]]; then
+                report FAIL sandbox "sandbox user $crontab_user missing or resolves to uid 0; run sudo scripts/setup-sandbox.sh"
+                return
+            fi
+            if [[ -n "$crontab_proxy" && ( -z "$expected_px_uid" || "$expected_px_uid" == "0" ) ]]; then
+                report FAIL sandbox "proxy user $crontab_proxy missing or resolves to uid 0; run sudo scripts/setup-sandbox.sh"
+                return
+            fi
+            if [[ -z "$id_line" ]] ||
+                ! grep -Fq "bot=${bot_name}:${bot_uid}" <<<"$id_line" ||
+                ! grep -Fq "sandbox=${crontab_user}:${expected_sb_uid}" <<<"$id_line" ||
+                { [[ -n "$crontab_proxy" ]] && ! grep -Fq "proxy=${crontab_proxy}:${expected_px_uid}" <<<"$id_line"; }; then
+                report FAIL sandbox "root verifier identity mismatch (expected bot=${bot_name}:${bot_uid} sandbox=${crontab_user}:${expected_sb_uid}${crontab_proxy:+ proxy=${crontab_proxy}:${expected_px_uid}}); run sudo scripts/setup-sandbox.sh"
+                return
+            fi
+            report OK sandbox "verified via $sandbox_check_bin (bot=${bot_name}:${bot_uid} sandbox=${crontab_user}:${expected_sb_uid})"
             return
         fi
         if grep -q '^FAIL ' <<<"$check_out"; then
@@ -452,7 +475,7 @@ check_sandbox() {
         report FAIL sandbox "missing $setup_script"
         return
     fi
-    local -a check_args=(--check --sandbox-user "$crontab_user")
+    local -a check_args=(--check --bot-user "$bot_name" --sandbox-user "$crontab_user")
     if [[ -n "$crontab_proxy" ]]; then
         check_args+=(--proxy-user "$crontab_proxy")
     fi
@@ -461,7 +484,7 @@ check_sandbox() {
     check_rc=$?
     set -e
     if (( check_rc == 0 )); then
-        report OK sandbox "user $crontab_user, sudoers, and dual-stack egress firewall active"
+        report OK sandbox "user $crontab_user (uid $expected_sb_uid), sudoers, and dual-stack egress firewall active"
     else
         fail_summary=$(grep '^FAIL ' <<<"$check_out" | sed 's/^FAIL[[:space:]]\+[a-z]\+[[:space:]]\+//' | paste -sd '; ' -)
         if [[ -z "$fail_summary" ]]; then

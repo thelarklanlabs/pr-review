@@ -5,7 +5,7 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_dir=$(cd -- "$script_dir/.." && pwd)
 
 usage() {
-    printf 'usage: %s [--sandbox-user USER] [--proxy-user USER] [--work-base DIR] [--check-bin PATH] [--proxy-secret-file FILE] [--skip-egress-probe]\n' "$0" >&2
+    printf 'usage: %s [--sandbox-user USER] [--proxy-user USER] [--work-base DIR] [--check-bin PATH] [--proxy-secret-file FILE] [--egress-ipv4-target HOST:PORT] [--egress-ipv6-target HOST:PORT] [--skip-egress-probe]\n' "$0" >&2
 }
 
 sandbox_user="pr-review-sandbox"
@@ -15,6 +15,8 @@ check_bin="${PR_REVIEW_SANDBOX_CHECK_BIN:-/usr/local/libexec/pr-review-sandbox-c
 proxy_state_dir="${PR_REVIEW_PROXY_STATE_DIR:-/var/lib/pr-review-proxy}"
 proxy_secret_file="${PR_REVIEW_PROXY_SECRET_ENV_FILE:-/etc/pr-review-proxy/secrets.env}"
 sudo_bin="${PR_REVIEW_SUDO_BIN:-sudo}"
+egress_ipv4_target="1.1.1.1:443"
+egress_ipv6_target="[2606:4700:4700::1111]:443"
 skip_egress_probe=0
 
 while (($# > 0)); do
@@ -42,6 +44,16 @@ while (($# > 0)); do
         --proxy-secret-file)
             (($# >= 2)) || { usage; exit 2; }
             proxy_secret_file="$2"
+            shift 2
+            ;;
+        --egress-ipv4-target)
+            (($# >= 2)) || { usage; exit 2; }
+            egress_ipv4_target="$2"
+            shift 2
+            ;;
+        --egress-ipv6-target)
+            (($# >= 2)) || { usage; exit 2; }
+            egress_ipv6_target="$2"
             shift 2
             ;;
         --skip-egress-probe)
@@ -72,8 +84,14 @@ tmp_dir=$(mktemp -d)
 item_dir=""
 proxy_pid=""
 proxy_ctl_fd=""
+ctrl_pid=""
 
 cleanup() {
+    if [[ -n "$ctrl_pid" ]]; then
+        kill "$ctrl_pid" 2>/dev/null || true
+        wait "$ctrl_pid" 2>/dev/null || true
+        ctrl_pid=""
+    fi
     if [[ -n "$proxy_ctl_fd" ]]; then
         exec {proxy_ctl_fd}>&- 2>/dev/null || true
         proxy_ctl_fd=""
@@ -91,11 +109,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Root-owned sandbox verifier via sudo -n.
+bot_name=$(id -un)
+bot_uid=$(id -u)
+[[ "$bot_uid" != "0" ]] || fail "identity: run smoke-sandbox-3uid.sh as the non-root bot user"
+sandbox_uid=$(id -u "$sandbox_user" 2>/dev/null) || fail "identity: missing sandbox user $sandbox_user"
+proxy_uid=$(id -u "$proxy_user" 2>/dev/null) || fail "identity: missing proxy user $proxy_user"
+if [[ "$sandbox_uid" == "0" || "$proxy_uid" == "0" ||
+    "$bot_uid" == "$sandbox_uid" || "$bot_uid" == "$proxy_uid" || "$sandbox_uid" == "$proxy_uid" ]]; then
+    fail "identity: bot ($bot_uid), sandbox ($sandbox_uid), and proxy ($proxy_uid) must be distinct nonzero UIDs"
+fi
+
+# 1. Root-owned sandbox verifier via sudo -n with runtime identity binding.
 if ! verify_out=$("$sudo_bin" -n "$check_bin" 2>&1); then
     fail "verifier: $check_bin failed: $verify_out"
 fi
-ok "verifier  root verifier passed via sudo -n"
+id_line=$(grep -E '^OK[[:space:]]+identity[[:space:]]+' <<<"$verify_out" | head -n 1 || true)
+if [[ -z "$id_line" ]] ||
+    ! grep -Fq "bot=${bot_name}:${bot_uid}" <<<"$id_line" ||
+    ! grep -Fq "sandbox=${sandbox_user}:${sandbox_uid}" <<<"$id_line" ||
+    ! grep -Fq "proxy=${proxy_user}:${proxy_uid}" <<<"$id_line"; then
+    fail "verifier: identity mismatch (got: ${id_line:-missing})"
+fi
+ok "verifier  root verifier passed via sudo -n (bot=${bot_name}:${bot_uid} sandbox=${sandbox_user}:${sandbox_uid} proxy=${proxy_user}:${proxy_uid})"
 
 # 2. Cross-UID proxy startup, stdout readiness, and stdin-EOF shutdown.
 proxy_ctl="$tmp_dir/proxy.ctl"
@@ -193,38 +228,141 @@ for secret_path in "$HOME/.config/gh/hosts.yml" "$HOME/.config/pr-review/provide
 done
 ok "isolation $sandbox_user cannot read gh config, provider.env, or proxy secrets"
 
-# 5. Direct non-loopback egress probe.
-if (( skip_egress_probe == 0 )); then
-    if "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" \
-        --chdir "$item_dir/tmp" --env "PATH=$PATH" --env "HOME=$item_dir/home" --env "TMPDIR=$item_dir/tmp" -- \
-        python3 -c 'import socket; s = socket.create_connection(("1.1.1.1", 443), timeout=2); s.close()' >/dev/null 2>&1; then
-        fail "egress: $sandbox_user reached 1.1.1.1:443 directly"
-    fi
-    ok "egress    direct non-loopback connection from $sandbox_user blocked"
-fi
+# 5. Positive loopback control + dual-stack external egress containment probe.
+probe_target_py='
+import socket, sys
+family = socket.AF_INET6 if sys.argv[1] == "ipv6" else socket.AF_INET
+host = sys.argv[2]
+port = int(sys.argv[3])
+s = socket.socket(family, socket.SOCK_STREAM)
+s.settimeout(2.0)
+try:
+    s.connect((host, port))
+except OSError:
+    sys.exit(10)
+finally:
+    s.close()
+sys.exit(0)
+'
 
-# 6. Process teardown + restrictive-file cleanup.
+parse_host_port() {
+    python3 - "$1" <<'PY'
+import sys
+raw = sys.argv[1]
+if raw.startswith("["):
+    host, rest = raw[1:].split("]:", 1)
+    port = int(rest)
+else:
+    host, port_s = raw.rsplit(":", 1)
+    port = int(port_s)
+print(host)
+print(port)
+PY
+}
+
+# Positive loopback control: sandbox MUST be able to reach 127.0.0.1.
+ctrl_ready="$tmp_dir/ctrl.ready"
+python3 - "$ctrl_ready" <<'PY' &
+import socket, sys
+from pathlib import Path
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+s.listen(5)
+Path(sys.argv[1]).write_text(f"{s.getsockname()[1]}\n", encoding="utf-8")
+while True:
+    conn, _ = s.accept()
+    conn.close()
+PY
+ctrl_pid=$!
+for _ in $(seq 1 100); do [[ -s "$ctrl_ready" ]] && break; sleep 0.05; done
+[[ -s "$ctrl_ready" ]] || fail "egress: local loopback control listener failed to start"
+ctrl_port=$(<"$ctrl_ready")
+
+lo_rc=0
 "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" \
     --chdir "$item_dir/tmp" --env "PATH=$PATH" --env "HOME=$item_dir/home" --env "TMPDIR=$item_dir/tmp" -- \
-    bash -c 'mkdir -p locked && printf x > locked/f && chmod 0000 locked/f locked && sleep 60 </dev/null >/dev/null 2>&1 &'
+    python3 -c "$probe_target_py" ipv4 127.0.0.1 "$ctrl_port" >/dev/null 2>&1 || lo_rc=$?
+kill "$ctrl_pid" 2>/dev/null || true
+wait "$ctrl_pid" 2>/dev/null || true
+ctrl_pid=""
+[[ "$lo_rc" == "0" ]] || fail "egress: sandbox failed positive loopback control probe (exit $lo_rc)"
+
+if (( skip_egress_probe == 0 )); then
+    mapfile -t v4_parts < <(parse_host_port "$egress_ipv4_target")
+    v4_host="${v4_parts[0]}"
+    v4_port="${v4_parts[1]}"
+
+    bot_v4_rc=0
+    python3 -c "$probe_target_py" ipv4 "$v4_host" "$v4_port" >/dev/null 2>&1 || bot_v4_rc=$?
+    [[ "$bot_v4_rc" == "0" ]] || fail "egress: IPv4 control endpoint $egress_ipv4_target is unreachable from bot user (exit $bot_v4_rc)"
+
+    sb_v4_rc=0
+    "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" \
+        --chdir "$item_dir/tmp" --env "PATH=$PATH" --env "HOME=$item_dir/home" --env "TMPDIR=$item_dir/tmp" -- \
+        python3 -c "$probe_target_py" ipv4 "$v4_host" "$v4_port" >/dev/null 2>&1 || sb_v4_rc=$?
+    if [[ "$sb_v4_rc" == "0" ]]; then
+        fail "egress: $sandbox_user reached IPv4 $egress_ipv4_target directly"
+    elif [[ "$sb_v4_rc" != "10" ]]; then
+        fail "egress: IPv4 sandbox probe failed unexpectedly (exit $sb_v4_rc instead of 10)"
+    fi
+
+    v6_checked="skipped (no IPv6 default route)"
+    if [[ -f /proc/net/if_inet6 ]] && command -v ip >/dev/null 2>&1 && [[ -n "$(ip -6 route show default 2>/dev/null || true)" ]]; then
+        mapfile -t v6_parts < <(parse_host_port "$egress_ipv6_target")
+        v6_host="${v6_parts[0]}"
+        v6_port="${v6_parts[1]}"
+
+        bot_v6_rc=0
+        python3 -c "$probe_target_py" ipv6 "$v6_host" "$v6_port" >/dev/null 2>&1 || bot_v6_rc=$?
+        [[ "$bot_v6_rc" == "0" ]] || fail "egress: IPv6 control endpoint $egress_ipv6_target is unreachable from bot user (exit $bot_v6_rc)"
+
+        sb_v6_rc=0
+        "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" \
+            --chdir "$item_dir/tmp" --env "PATH=$PATH" --env "HOME=$item_dir/home" --env "TMPDIR=$item_dir/tmp" -- \
+            python3 -c "$probe_target_py" ipv6 "$v6_host" "$v6_port" >/dev/null 2>&1 || sb_v6_rc=$?
+        if [[ "$sb_v6_rc" == "0" ]]; then
+            fail "egress: $sandbox_user reached IPv6 $egress_ipv6_target directly"
+        elif [[ "$sb_v6_rc" != "10" ]]; then
+            fail "egress: IPv6 sandbox probe failed unexpectedly (exit $sb_v6_rc instead of 10)"
+        fi
+        v6_checked="blocked ($egress_ipv6_target)"
+    fi
+    ok "egress    loopback ok; IPv4 blocked ($egress_ipv4_target); IPv6 $v6_checked"
+else
+    ok "egress    loopback ok (external probe skipped)"
+fi
+
+# 6. Synchronized orphan startup + verified process teardown + mode-0000 cleanup.
+# shellcheck disable=SC2016
+"$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" \
+    --chdir "$item_dir/tmp" --env "PATH=$PATH" --env "HOME=$item_dir/home" --env "TMPDIR=$item_dir/tmp" -- \
+    bash -c '
+        mkdir -p locked && printf x > locked/f && chmod 0000 locked/f locked
+        sleep 60 </dev/null >/dev/null 2>&1 &
+        pid=$!
+        kill -0 "$pid"
+        printf "%s\n" "$pid" > orphan.pid
+    '
+
+if ! pgrep -u "$sandbox_user" >/dev/null 2>&1; then
+    fail "teardown: expected live orphan process owned by $sandbox_user before pkill"
+fi
 
 pkill_rc=0
 "$sudo_bin" -n /usr/bin/pkill -9 -u "$sandbox_user" >/dev/null 2>&1 || pkill_rc=$?
 (( pkill_rc == 0 || pkill_rc == 1 )) || fail "teardown: pkill exited $pkill_rc"
-if command -v pgrep >/dev/null 2>&1; then
-    for _ in $(seq 1 20); do
-        pgrep -u "$sandbox_user" >/dev/null 2>&1 || break
-        sleep 0.1
-    done
-    if pgrep -u "$sandbox_user" >/dev/null 2>&1; then
-        fail "teardown: processes owned by $sandbox_user survived pkill -9"
-    fi
+for _ in $(seq 1 20); do
+    pgrep -u "$sandbox_user" >/dev/null 2>&1 || break
+    sleep 0.1
+done
+if pgrep -u "$sandbox_user" >/dev/null 2>&1; then
+    fail "teardown: processes owned by $sandbox_user survived pkill -9"
 fi
 
 "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" --cleanup "$item_dir"
 rm -rf -- "$item_dir"
 [[ ! -e "$item_dir" ]] || fail "cleanup: $item_dir still exists after cleanup"
 item_dir=""
-ok "teardown  orphan killed and mode-0000 sandbox directory removed cleanly"
+ok "teardown  verified live orphan killed and mode-0000 sandbox directory removed cleanly"
 
 printf 'smoke-sandbox-3uid.sh: all three-UID boundary checks passed\n'

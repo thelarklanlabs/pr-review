@@ -61,8 +61,8 @@ assert_contains "$plan" 'codex ALL=(pr-review-proxy) NOPASSWD: /home/codex/proje
     "dry-run missing narrow proxy sudoers entry"
 assert_contains "$plan" 'codex ALL=(root) NOPASSWD: /usr/bin/pkill -9 -u pr-review-sandbox' \
     "dry-run missing narrow pkill teardown sudoers entry"
-assert_contains "$plan" 'codex ALL=(root) NOPASSWD: /usr/local/libexec/pr-review-sandbox-check' \
-    "dry-run missing root verifier sudoers entry"
+assert_contains "$plan" 'codex ALL=(root) NOPASSWD: /usr/local/libexec/pr-review-sandbox-check ""' \
+    "dry-run missing argument-restricted root verifier sudoers entry"
 assert_not_contains "$plan" 'NOPASSWD: ALL' "sudoers must never grant NOPASSWD: ALL"
 assert_not_contains "$plan" 'ALL=(ALL)' "sudoers must never grant ALL=(ALL)"
 assert_contains "$plan" 'flush table inet pr_review_sandbox' "dry-run missing atomic nftables flush"
@@ -192,6 +192,20 @@ table inet pr_review_sandbox {
 NFT
         exit 0
         ;;
+    predicated-drop)
+        cat <<'NFT'
+table inet pr_review_sandbox {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        meta skuid 998 oifname "lo" accept
+        meta skuid 998 ip daddr 127.0.0.0/8 accept
+        meta skuid 998 ip6 daddr ::1 accept
+        meta skuid 998 tcp dport 80 drop
+    }
+}
+NFT
+        exit 0
+        ;;
     eperm)
         printf 'Error: Operation not permitted\n' >&2
         exit 1
@@ -215,8 +229,8 @@ assert_eq "$status" 0 "--check with valid fixtures must exit 0: $check_ok"
 assert_contains "$check_ok" 'OK ' "--check success output missing OK lines"
 assert_not_contains "$check_ok" 'FAIL' "--check success output must not contain FAIL"
 
-# Missing output hook and broad accept before drop must both fail --check.
-for bad_nft_mode in no-hook broad-accept; do
+# Missing output hook, broad accept, and predicated drop must all fail --check.
+for bad_nft_mode in no-hook broad-accept predicated-drop; do
     status=0
     bad_out=$(PATH="$fake_bin_ok:/usr/bin:/bin" FAKE_NFT_MODE="$bad_nft_mode" \
         PR_REVIEW_SANDBOX_SUDOERS_FILE="$sudoers_ok" \
@@ -250,7 +264,11 @@ exit 1
 EOF
 cat >"$fake_ipt_bin/iptables" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT ! -o lo -m owner --uid-owner 998 -j DROP'
+if [[ "${FAKE_IPT_PRIOR_JUMP:-0}" == "1" ]]; then
+    printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT -j CUSTOM_ALLOW' '-A OUTPUT ! -o lo -m owner --uid-owner 998 -j DROP'
+else
+    printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT ! -o lo -m owner --uid-owner 998 -j DROP'
+fi
 EOF
 cat >"$fake_ipt_bin/ip6tables" <<'EOF'
 #!/usr/bin/env bash
@@ -270,6 +288,13 @@ ipt_v4_only=$(PATH="$fake_ipt_bin:/usr/bin:/bin" FAKE_IP6_RULE=0 \
     PR_REVIEW_SANDBOX_SUDOERS_FILE="$sudoers_ok" \
     "$setup_bin" --check --sandbox-user pr-review-sandbox --proxy-user pr-review-proxy 2>&1) || status=$?
 assert_eq "$status" 1 "--check must fail when IPv6 is active but ip6tables rule is missing: $ipt_v4_only"
+
+status=0
+ipt_jump=$(PATH="$fake_ipt_bin:/usr/bin:/bin" FAKE_IP6_RULE=1 FAKE_IPT_PRIOR_JUMP=1 \
+    PR_REVIEW_SANDBOX_IPV6_PROC="$fake_ipv6_proc" \
+    PR_REVIEW_SANDBOX_SUDOERS_FILE="$sudoers_ok" \
+    "$setup_bin" --check --sandbox-user pr-review-sandbox --proxy-user pr-review-proxy 2>&1) || status=$?
+assert_eq "$status" 1 "--check must reject iptables OUTPUT with earlier jump before DROP: $ipt_jump"
 
 status=0
 ipt_dual=$(PATH="$fake_ipt_bin:/usr/bin:/bin" FAKE_IP6_RULE=1 \

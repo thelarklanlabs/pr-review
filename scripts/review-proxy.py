@@ -232,7 +232,6 @@ class ProxyContext:
         self.port = 0
         self._count = 0
         self._count_lock = threading.Lock()
-        self._concurrency = threading.BoundedSemaphore(max_concurrency)
         self._log_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._secret_values = tuple(v for v in secrets.values() if v)
@@ -247,12 +246,6 @@ class ProxyContext:
                 os.fchmod(fd, 0o600)
             finally:
                 os.close(fd)
-
-    def acquire_concurrency(self):
-        return self._concurrency.acquire(blocking=False)
-
-    def release_concurrency(self):
-        self._concurrency.release()
 
     def acquire_request_slot(self):
         with self._count_lock:
@@ -397,6 +390,46 @@ class ProxyContext:
         return None
 
 
+class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_class, max_concurrency):
+        self._worker_sem = threading.BoundedSemaphore(max_concurrency)
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        if not self._worker_sem.acquire(blocking=False):
+            try:
+                request.settimeout(2.0)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Content-Length: 32\r\n"
+                    b"Connection: close\r\n"
+                    b"\r\n"
+                    b"proxy concurrency limit reached\n"
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+
+        def _worker():
+            try:
+                self.process_request_thread(request, client_address)
+            finally:
+                self._worker_sem.release()
+
+        thread = threading.Thread(target=_worker, daemon=self.daemon_threads)
+        try:
+            thread.start()
+        except Exception:
+            self._worker_sem.release()
+            self.shutdown_request(request)
+            raise
+
+
 def make_handler(ctx):
     class ReverseProxyHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -448,50 +481,44 @@ def make_handler(ctx):
 
         def _handle_request(self):
             self.close_connection = True
-            if not ctx.acquire_concurrency():
-                self._send_simple(503, "proxy concurrency limit reached", route="limit")
+            if not ctx.acquire_request_slot():
+                self._send_simple(429, "request limit exceeded", route="limit")
                 return
-            try:
-                if not ctx.acquire_request_slot():
-                    self._send_simple(429, "request limit exceeded", route="limit")
-                    return
 
-                raw_path = self.path
-                if CONTROL_RE.search(raw_path):
-                    self._send_simple(400, "invalid request path", route="invalid")
-                    return
-                if not raw_path.startswith("/") or raw_path.startswith("//"):
-                    self._send_simple(403, "absolute proxy URI forbidden", route="invalid")
-                    return
-                if has_unsafe_path(raw_path):
-                    self._send_simple(403, "unsafe path forbidden", route="invalid")
-                    return
+            raw_path = self.path
+            if CONTROL_RE.search(raw_path):
+                self._send_simple(400, "invalid request path", route="invalid")
+                return
+            if not raw_path.startswith("/") or raw_path.startswith("//"):
+                self._send_simple(403, "absolute proxy URI forbidden", route="invalid")
+                return
+            if has_unsafe_path(raw_path):
+                self._send_simple(403, "unsafe path forbidden", route="invalid")
+                return
 
-                parsed = urllib.parse.urlsplit(raw_path)
-                trimmed = parsed.path.lstrip("/")
-                if "/" in trimmed:
-                    route, rest = trimmed.split("/", 1)
-                else:
-                    route, rest = trimmed, ""
+            parsed = urllib.parse.urlsplit(raw_path)
+            trimmed = parsed.path.lstrip("/")
+            if "/" in trimmed:
+                route, rest = trimmed.split("/", 1)
+            else:
+                route, rest = trimmed, ""
 
-                if route not in DEFAULT_UPSTREAMS:
-                    self._send_simple(404, "route not allowed", route="invalid")
-                    return
-                if route not in ctx.allowed_routes:
-                    self._send_simple(
-                        403,
-                        "route disabled for this host",
-                        route=route,
-                        log_path=f"/{route}/_disabled_",
-                    )
-                    return
+            if route not in DEFAULT_UPSTREAMS:
+                self._send_simple(404, "route not allowed", route="invalid")
+                return
+            if route not in ctx.allowed_routes:
+                self._send_simple(
+                    403,
+                    "route disabled for this host",
+                    route=route,
+                    log_path=f"/{route}/_disabled_",
+                )
+                return
 
-                if route in MODEL_ROUTES:
-                    self._handle_model_route(route, rest, parsed.query)
-                else:
-                    self._handle_registry_route(route, rest, parsed.query)
-            finally:
-                ctx.release_concurrency()
+            if route in MODEL_ROUTES:
+                self._handle_model_route(route, rest, parsed.query)
+            else:
+                self._handle_registry_route(route, rest, parsed.query)
 
         def _handle_model_route(self, route, rest, query):
             if self.command != "POST":
@@ -569,6 +596,14 @@ def make_handler(ctx):
                 if 300 <= resp.status < 400:
                     self._send_simple(502, "upstream redirect blocked on model route", route=route)
                     return
+                upstream_cl = resp.getheader("Content-Length")
+                if upstream_cl is not None:
+                    try:
+                        if int(upstream_cl) > ctx.max_response_bytes:
+                            self._send_simple(502, "upstream model response exceeded max-response-bytes", route=route)
+                            return
+                    except ValueError:
+                        pass
                 self.send_response(resp.status, resp.reason)
                 for key, value in resp.getheaders():
                     low = key.lower()
@@ -577,13 +612,25 @@ def make_handler(ctx):
                     self.send_header(key, value)
                 self.send_header("Connection", "close")
                 self.end_headers()
+                streamed = 0
+                truncated = False
                 while True:
                     chunk = resp.read1(8192)
                     if not chunk:
                         break
+                    streamed += len(chunk)
+                    if streamed > ctx.max_response_bytes:
+                        truncated = True
+                        break
                     self.wfile.write(chunk)
                     self.wfile.flush()
-                ctx.log_request(self.command, route, self.path, resp.status, cached=False)
+                ctx.log_request(
+                    self.command,
+                    route,
+                    self.path,
+                    502 if truncated else resp.status,
+                    cached=False,
+                )
             except (OSError, http.client.HTTPException) as exc:
                 self._send_simple(502, f"upstream error: {exc}", route=route)
             finally:
@@ -787,8 +834,11 @@ def main(argv=None):
         cache_dir=args.cache_dir,
     )
 
-    server = http.server.ThreadingHTTPServer((args.host, args.port), make_handler(ctx))
-    server.daemon_threads = True
+    server = BoundedThreadingHTTPServer(
+        (args.host, args.port),
+        make_handler(ctx),
+        max_concurrency=args.max_concurrency,
+    )
     ctx.port = server.server_address[1]
 
     def _trigger_shutdown():
