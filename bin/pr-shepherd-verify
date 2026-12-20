@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+default_repo_dir=$(cd -- "$script_dir/.." && pwd)
+
+usage() {
+    printf 'usage: %s --worktree DIR --base REF --number NUM [--repo-dir DIR] [--sandbox-user USER] [--work-base DIR] [--check-bin PATH] [--timeout DUR] -- COMMAND [ARGS...]\n' "$0" >&2
+}
+
+worktree=""
+base_ref=""
+pr_number=""
+repo_dir="${PR_SHEPHERD_REPO_DIR:-$default_repo_dir}"
+sandbox_user="${PR_SHEPHERD_SANDBOX_USER:-pr-review-sandbox}"
+work_base="${PR_REVIEW_SANDBOX_WORK_BASE:-/var/tmp/pr-review-sandbox}"
+check_bin="${PR_REVIEW_SANDBOX_CHECK_BIN:-/usr/local/libexec/pr-review-sandbox-check}"
+verify_timeout="${PR_SHEPHERD_VERIFY_TIMEOUT:-15m}"
+sudo_bin="${PR_REVIEW_SUDO_BIN:-sudo}"
+pkill_bin="${PR_REVIEW_PKILL_BIN:-/usr/bin/pkill}"
+safe_path="${PR_SHEPHERD_VERIFY_PATH:-/usr/local/bin:/usr/bin:/bin}"
+declare -a cmd=()
+
+while (($# > 0)); do
+    case "$1" in
+        --worktree)
+            (($# >= 2)) || { usage; exit 2; }
+            worktree="$2"
+            shift 2
+            ;;
+        --base)
+            (($# >= 2)) || { usage; exit 2; }
+            base_ref="$2"
+            shift 2
+            ;;
+        --number)
+            (($# >= 2)) || { usage; exit 2; }
+            pr_number="$2"
+            shift 2
+            ;;
+        --repo-dir)
+            (($# >= 2)) || { usage; exit 2; }
+            repo_dir="$2"
+            shift 2
+            ;;
+        --sandbox-user)
+            (($# >= 2)) || { usage; exit 2; }
+            sandbox_user="$2"
+            shift 2
+            ;;
+        --work-base)
+            (($# >= 2)) || { usage; exit 2; }
+            work_base="$2"
+            shift 2
+            ;;
+        --check-bin)
+            (($# >= 2)) || { usage; exit 2; }
+            check_bin="$2"
+            shift 2
+            ;;
+        --timeout)
+            (($# >= 2)) || { usage; exit 2; }
+            verify_timeout="$2"
+            shift 2
+            ;;
+        --)
+            shift
+            cmd=("$@")
+            break
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage
+            exit 2
+            ;;
+    esac
+done
+
+if [[ -z "$worktree" || ! -d "$worktree" ]]; then
+    printf 'pr-shepherd-verify: --worktree must be an existing directory\n' >&2
+    exit 2
+fi
+if [[ -z "$base_ref" ]]; then
+    printf 'pr-shepherd-verify: --base is required\n' >&2
+    exit 2
+fi
+if [[ ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'pr-shepherd-verify: --number must be a positive integer\n' >&2
+    exit 2
+fi
+if [[ ! "$sandbox_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ || "$sandbox_user" == "root" ]]; then
+    printf 'pr-shepherd-verify: invalid --sandbox-user: %s\n' "$sandbox_user" >&2
+    exit 2
+fi
+if [[ ! "$verify_timeout" =~ ^[1-9][0-9]*[smhd]?$ ]]; then
+    printf 'pr-shepherd-verify: invalid --timeout: %s\n' "$verify_timeout" >&2
+    exit 2
+fi
+if (( ${#cmd[@]} == 0 )); then
+    printf 'pr-shepherd-verify: verification command is required after --\n' >&2
+    exit 2
+fi
+
+repo_dir=$(cd -- "$repo_dir" && pwd)
+sandbox_run_bin="$repo_dir/bin/pr-review-sandbox-run"
+if [[ ! -x "$sandbox_run_bin" ]]; then
+    printf 'pr-shepherd-verify: missing executable sandbox runner %s\n' "$sandbox_run_bin" >&2
+    exit 1
+fi
+
+# Step 1: Fail closed if host sandbox verifier fails.
+if ! verify_out=$("$sudo_bin" -n "$check_bin" 2>&1); then
+    printf 'pr-shepherd-verify: sandbox verifier failed closed (%s): %s\n' "$check_bin" "$verify_out" >&2
+    exit 1
+fi
+if ! grep -Eq "^OK[[:space:]]+identity[[:space:]].*sandbox=${sandbox_user}:" <<<"$verify_out"; then
+    printf 'pr-shepherd-verify: sandbox verifier identity mismatch for %s\n' "$sandbox_user" >&2
+    exit 1
+fi
+if ! grep -Eq '^OK[[:space:]]+firewall[[:space:]]+' <<<"$verify_out"; then
+    printf 'pr-shepherd-verify: sandbox verifier did not confirm active firewall\n' >&2
+    exit 1
+fi
+
+if [[ ! -d "$work_base" || ! -w "$work_base" ]]; then
+    printf 'pr-shepherd-verify: sandbox work base missing or unwritable: %s\n' "$work_base" >&2
+    exit 1
+fi
+
+tmp_dir=$(mktemp -d)
+item_dir=""
+base_tmp_ref="refs/pr-review/bases/${pr_number}"
+head_tmp_ref="refs/pr-review/heads/${pr_number}"
+refs_created=0
+
+remove_temp_refs() {
+    if (( refs_created == 1 )); then
+        git -C "$worktree" update-ref -d "$base_tmp_ref" 2>/dev/null || true
+        git -C "$worktree" update-ref -d "$head_tmp_ref" 2>/dev/null || true
+        refs_created=0
+    fi
+}
+
+# shellcheck disable=SC2329 # Invoked via trap EXIT.
+cleanup() {
+    remove_temp_refs
+    if [[ -n "$item_dir" && -d "$item_dir" ]]; then
+        "$sudo_bin" -n "$pkill_bin" -9 -u "$sandbox_user" >/dev/null 2>&1 || true
+        "$sudo_bin" -n -u "$sandbox_user" -- "$sandbox_run_bin" --cleanup "$item_dir" >/dev/null 2>&1 || true
+        rm -rf -- "$item_dir" 2>/dev/null || true
+    fi
+    rm -rf -- "$tmp_dir"
+}
+trap cleanup EXIT
+
+ensure_sandbox_group() {
+    local target="$1" current_grp=""
+    current_grp=$(stat -c %G -- "$target" 2>/dev/null || true)
+    if [[ "$current_grp" == "$sandbox_user" ]]; then
+        return 0
+    fi
+    if ! chgrp "$sandbox_user" "$target" 2>/dev/null; then
+        printf 'pr-shepherd-verify: cannot chgrp %s to %s\n' "$target" "$sandbox_user" >&2
+        exit 1
+    fi
+}
+
+# Step 2: Snapshot full working tree via a temporary index without mutating HEAD or real index.
+base_sha=$(git -C "$worktree" rev-parse --verify "${base_ref}^{commit}")
+head_sha=$(git -C "$worktree" rev-parse --verify HEAD)
+
+src_index=$(git -C "$worktree" rev-parse --git-path index)
+if [[ "$src_index" != /* ]]; then
+    src_index="$worktree/$src_index"
+fi
+tmp_index="$tmp_dir/index"
+if [[ -f "$src_index" ]]; then
+    cp -p -- "$src_index" "$tmp_index"
+fi
+
+GIT_INDEX_FILE="$tmp_index" git -C "$worktree" add -A
+tree_sha=$(GIT_INDEX_FILE="$tmp_index" git -C "$worktree" write-tree)
+snapshot_sha=$(
+    GIT_AUTHOR_NAME="pr-shepherd" \
+    GIT_AUTHOR_EMAIL="pr-shepherd@example.invalid" \
+    GIT_COMMITTER_NAME="pr-shepherd" \
+    GIT_COMMITTER_EMAIL="pr-shepherd@example.invalid" \
+    git -C "$worktree" commit-tree "$tree_sha" -p "$head_sha" -m "pr-shepherd verify snapshot"
+)
+
+git -C "$worktree" update-ref "$base_tmp_ref" "$base_sha"
+git -C "$worktree" update-ref "$head_tmp_ref" "$snapshot_sha"
+refs_created=1
+
+item_dir=$(mktemp -d "$work_base/sandbox.verify.XXXXXXXX")
+ensure_sandbox_group "$item_dir"
+chmod 2770 "$item_dir"
+
+bundle_path="$item_dir/pr.bundle"
+git -C "$worktree" bundle create "$bundle_path" "$base_tmp_ref" "$head_tmp_ref" >/dev/null 2>&1
+ensure_sandbox_group "$bundle_path"
+chmod 0640 "$bundle_path"
+
+remove_temp_refs
+
+"$sudo_bin" -n -u "$sandbox_user" -- "$sandbox_run_bin" \
+    --prepare "$item_dir" \
+    --bundle "$bundle_path" \
+    --number "$pr_number" \
+    --head "$snapshot_sha"
+rm -f -- "$bundle_path"
+
+# Step 3: Execute verification strictly as sandbox user with scrubbed environment.
+rc=0
+timeout --kill-after=15s "$verify_timeout" \
+    "$sudo_bin" -n -u "$sandbox_user" -- "$sandbox_run_bin" \
+    --chdir "$item_dir/repo" \
+    --env "PATH=$safe_path" \
+    --env "HOME=$item_dir/home" \
+    --env "TMPDIR=$item_dir/tmp" \
+    --env "LC_ALL=C" -- \
+    "${cmd[@]}" || rc=$?
+
+# Step 4: Orphan teardown and disposable cleanup run in EXIT trap.
+exit "$rc"
