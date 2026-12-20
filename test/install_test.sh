@@ -323,6 +323,13 @@ if [[ "$shepherd_cron" == *"CHANGE_ME"* ]]; then
     fail "shepherd crontab contains placeholder"
 fi
 
+# Shepherd updater lock always matches preflight flock even if an explicit host override sets PR_REVIEW_UPDATE_LOCK.
+shepherd_override="$test_dir/shepherd-override.env"
+printf 'PR_REVIEW_UPDATE_LOCK=/tmp/other-shepherd.lock\n' >"$shepherd_override"
+chmod 0600 "$shepherd_override"
+shepherd_override_cron=$(PR_REVIEW_HOST_OVERRIDE_FILE="$shepherd_override" "$install_dir/install.sh" --role shepherd --print-crontab)
+assert_contains "$shepherd_override_cron" 'PR_REVIEW_UPDATE_LOCK="$HOME/.cache/pr-shepherd/preflight.lock"' "shepherd override must not decouple updater lock from preflight flock"
+
 shepherd_home="$test_dir/shepherd-home"
 mkdir -p "$shepherd_home"
 HOME="$shepherd_home" "$install_dir/install.sh" --role shepherd --no-crontab >/dev/null

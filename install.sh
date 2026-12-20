@@ -245,7 +245,7 @@ render_cron_block() {
             printf 'install.sh: unsafe or empty PR_SHEPHERD_CONFIG_FILE\n' >&2
             return 1
         fi
-        update_lock="${PR_REVIEW_UPDATE_LOCK:-\$HOME/.cache/pr-shepherd/preflight.lock}"
+        update_lock='$HOME/.cache/pr-shepherd/preflight.lock'
         runner_cmd=$(printf '%s /usr/bin/flock -n "$HOME/.cache/pr-shepherd/preflight.lock" /usr/bin/env PATH="%s" PR_REVIEW_ROLE=shepherd PR_SHEPHERD_CONFIG_FILE="%s" "%s/bin/pr-shepherd-preflight" >>"$HOME/.local/state/pr-shepherd/preflight.log" 2>&1' \
             "$PR_SHEPHERD_CRON_SCHEDULE" "$PR_REVIEW_PATH" "$PR_SHEPHERD_CONFIG_FILE" "$repo_dir")
     else
@@ -309,19 +309,7 @@ render_cron_block() {
                 )
                 if [[ "${PR_REVIEW_GEMINI_DRIVER:-agy}" == gemini ]]; then
                     delta_prefix=PR_REVIEW_GEMINI
-                elif [[ "$role" == "shepherd" ]]; then
-        if [[ -z "$PR_SHEPHERD_CRON_SCHEDULE" || "$PR_SHEPHERD_CRON_SCHEDULE" == *$'\n'* || "$PR_SHEPHERD_CRON_SCHEDULE" == *';'* ]]; then
-            printf 'install.sh: unsafe or empty PR_SHEPHERD_CRON_SCHEDULE\n' >&2
-            return 1
-        fi
-        if [[ -z "$PR_SHEPHERD_CONFIG_FILE" || ! "$PR_SHEPHERD_CONFIG_FILE" =~ ^[A-Za-z0-9._/\$~-]+$ || "$PR_SHEPHERD_CONFIG_FILE" == *".."* ]]; then
-            printf 'install.sh: unsafe or empty PR_SHEPHERD_CONFIG_FILE\n' >&2
-            return 1
-        fi
-        update_lock="${PR_REVIEW_UPDATE_LOCK:-\$HOME/.cache/pr-shepherd/preflight.lock}"
-        runner_cmd=$(printf '%s /usr/bin/flock -n "$HOME/.cache/pr-shepherd/preflight.lock" /usr/bin/env PATH="%s" PR_REVIEW_ROLE=shepherd PR_SHEPHERD_CONFIG_FILE="%s" "%s/bin/pr-shepherd-preflight" >>"$HOME/.local/state/pr-shepherd/preflight.log" 2>&1' \
-            "$PR_SHEPHERD_CRON_SCHEDULE" "$PR_REVIEW_PATH" "$PR_SHEPHERD_CONFIG_FILE" "$repo_dir")
-    else
+                else
                     delta_prefix=PR_REVIEW_ANTIGRAVITY
                 fi
                 ;;

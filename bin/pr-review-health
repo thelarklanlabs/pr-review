@@ -346,10 +346,8 @@ check_shepherd_sandbox() {
         return
     fi
 
-    set +e
-    check_out=$("$sudo_bin" -n "$sandbox_check_bin" 2>&1)
-    check_rc=$?
-    set -e
+    check_rc=0
+    check_out=$("$sudo_bin" -n "$sandbox_check_bin" 2>&1) || check_rc=$?
     if (( check_rc != 0 )); then
         if grep -q '^FAIL ' <<<"$check_out"; then
             fail_summary=$(grep '^FAIL ' <<<"$check_out" | sed 's/^FAIL[[:space:]]\+[a-z]\+[[:space:]]\+//' | paste -sd '; ' -)
@@ -381,15 +379,14 @@ check_shepherd_sandbox() {
     report OK sandbox "verified via $sandbox_check_bin (bot=${bot_name}:${bot_uid} sandbox=${sb_user}:${expected_sb_uid})"
 }
 
+shepherd_state_dir_path() {
+    local raw="${PR_SHEPHERD_STATE_DIR:-\$HOME/.local/state/pr-shepherd}"
+    printf '%s\n' "${raw//\$HOME/$HOME}"
+}
+
 check_shepherd_preflight() {
-    local shepherd_state_dir=""
-    if [[ -n "${XDG_STATE_HOME:-}" ]]; then
-        shepherd_state_dir="$state_root/pr-shepherd"
-    elif [[ -n "${PR_SHEPHERD_STATE_DIR:-}" ]]; then
-        shepherd_state_dir="${PR_SHEPHERD_STATE_DIR//\$HOME/$HOME}"
-    else
-        shepherd_state_dir="$state_root/pr-shepherd"
-    fi
+    local shepherd_state_dir
+    shepherd_state_dir=$(shepherd_state_dir_path)
     local status_file="$shepherd_state_dir/preflight.status"
     local max_age="${PR_SHEPHERD_HEALTH_MAX_AGE:-15}"
     if [[ ! -f "$status_file" ]]; then
@@ -441,14 +438,8 @@ check_shepherd_preflight() {
 }
 
 check_shepherd_locks() {
-    local shepherd_state_dir=""
-    if [[ -n "${XDG_STATE_HOME:-}" ]]; then
-        shepherd_state_dir="$state_root/pr-shepherd"
-    elif [[ -n "${PR_SHEPHERD_STATE_DIR:-}" ]]; then
-        shepherd_state_dir="${PR_SHEPHERD_STATE_DIR//\$HOME/$HOME}"
-    else
-        shepherd_state_dir="$state_root/pr-shepherd"
-    fi
+    local shepherd_state_dir
+    shepherd_state_dir=$(shepherd_state_dir_path)
     local locks_dir="$shepherd_state_dir/locks"
     local max_lock_min="${PR_SHEPHERD_HEALTH_LOCK_MAX_MINUTES:-60}"
     if [[ ! -d "$locks_dir" ]]; then
@@ -945,7 +936,7 @@ main() {
         # shellcheck source=/dev/null
         source "$host_env"
     fi
-    if [[ "$role" != "shepherd" ]]; then
+    if [[ "$role" != "shepherd" || -n "${PR_REVIEW_HOST_OVERRIDE_FILE:-}" ]]; then
         local host_override="${PR_REVIEW_HOST_OVERRIDE_FILE:-$HOME/.config/pr-review/host.env}"
         if [[ -f "$host_override" && ! -L "$host_override" ]] &&
             [[ -z "$(find "$host_override" -maxdepth 0 -perm /022 -print -quit)" ]]; then

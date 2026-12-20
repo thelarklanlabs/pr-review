@@ -895,7 +895,7 @@ run_shepherd_health() {
         HOME="$sh_home" \
         XDG_STATE_HOME="$sh_state" \
         PATH="$sb_bin:$fake_bin:/usr/bin:/bin" \
-        FAKE_CRONTAB="$sh_crontab" \
+        FAKE_CRONTAB="${SH_CRONTAB:-$sh_crontab}" \
         FAKE_GH_LOGIN="${SH_GH_LOGIN:-thelarklan}" \
         PR_REVIEW_HEALTH_UPSTREAM="$upstream" \
         PR_REVIEW_SANDBOX_CHECK_BIN="${SH_CHECK_BIN-$fake_check_bin}" \
@@ -964,7 +964,48 @@ old_lock_iso=$(date -u -d '90 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
 printf '{"tick_id":"t1","started_at":"%s","ttl_seconds":2700}\n' "$old_lock_iso" >"$sh_state/pr-shepherd/locks/thelarklanlabs__pr-review__50.lock.d/meta.json"
 run_shepherd_health --role shepherd || fail "stale lock should warn, not fail: $output"
 assert_contains "$output" 'WARN locks     stale lock(s) older than 60m: thelarklanlabs__pr-review__50.lock.d' "stale lock warning missing"
+
+# Shepherd preflight/locks ignore XDG_STATE_HOME and read $HOME/.local/state/pr-shepherd (matching preflight).
+sh_other_xdg="$test_dir/shepherd-other-xdg"
+mkdir -p "$sh_other_xdg/pr-review-update"
+cp "$sh_state/pr-review-update/cron.log" "$sh_other_xdg/pr-review-update/cron.log"
+output=$(env -u PR_REVIEW_HEALTH_REPO \
+    HOME="$sh_home" \
+    XDG_STATE_HOME="$sh_other_xdg" \
+    PATH="$sb_bin:$fake_bin:/usr/bin:/bin" \
+    FAKE_CRONTAB="$sh_crontab" \
+    FAKE_GH_LOGIN=thelarklan \
+    PR_REVIEW_HEALTH_UPSTREAM="$upstream" \
+    PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" \
+    PR_REVIEW_SUDO_BIN="$fake_sudo_bin" \
+    FAKE_SUDO_VERIFIER_MODE=ok \
+    bash "$sh_repo/bin/pr-review-health" --role shepherd 2>&1) || fail "shepherd health with alternate XDG_STATE_HOME must still read default preflight state: $output"
+assert_contains "$output" 'OK   preflight state=OK' "shepherd preflight followed XDG_STATE_HOME instead of PR_SHEPHERD_STATE_DIR"
+assert_contains "$output" 'WARN locks     stale lock(s) older than 60m: thelarklanlabs__pr-review__50.lock.d' "shepherd locks missed stale lock under alternate XDG_STATE_HOME"
 rm -rf "$sh_state/pr-shepherd/locks/thelarklanlabs__pr-review__50.lock.d"
+
+# Explicit PR_REVIEW_HOST_OVERRIDE_FILE with alternate PR_SHEPHERD_CONFIG_FILE is honored by both crontab and config checks.
+sh_alt_cfg="$sh_home/.config/pr-shepherd/alt-shepherd.env"
+printf 'PR_SHEPHERD_WEBHOOK_URL="https://example.invalid"\n' >"$sh_alt_cfg"
+chmod 0644 "$sh_alt_cfg"
+sh_override_file="$test_dir/shepherd-health-override.env"
+printf 'PR_SHEPHERD_CONFIG_FILE="%s"\n' "$sh_alt_cfg" >"$sh_override_file"
+chmod 0600 "$sh_override_file"
+sh_alt_crontab="$test_dir/shepherd-alt-crontab.txt"
+{
+    printf 'SHELL=/bin/bash\n'
+    HOME="$sh_home" PR_REVIEW_HOST_OVERRIDE_FILE="$sh_override_file" bash "$sh_repo/install.sh" --role shepherd --print-crontab
+} >"$sh_alt_crontab"
+if SH_CRONTAB="$sh_alt_crontab" PR_REVIEW_HOST_OVERRIDE_FILE="$sh_override_file" \
+    run_shepherd_health --role shepherd; then
+    fail "permissive alternate PR_SHEPHERD_CONFIG_FILE via override must fail config check"
+fi
+assert_contains "$output" 'FAIL config    '"$sh_alt_cfg"' has mode 644' "health check did not inspect overridden PR_SHEPHERD_CONFIG_FILE"
+chmod 0600 "$sh_alt_cfg"
+SH_CRONTAB="$sh_alt_crontab" PR_REVIEW_HOST_OVERRIDE_FILE="$sh_override_file" \
+    run_shepherd_health --role shepherd || fail "valid alternate PR_SHEPHERD_CONFIG_FILE via override must pass: $output"
+assert_contains "$output" 'OK   crontab   pr-review block matches install.sh --role shepherd' "overridden shepherd crontab did not match"
+assert_contains "$output" 'OK   config    alt-shepherd.env exists with mode 600' "overridden shepherd config did not report OK"
 
 # scripts/check-hosts.sh maps explicit shepherd target to SSH host garage-t3 (not in default targets).
 ssh_log="$test_dir/check-hosts-ssh.log"
@@ -977,10 +1018,10 @@ exit 0
 EOF
 chmod +x "$fake_ssh"
 : >"$ssh_log"
-FAKE_GH_ISSUES="" PR_REVIEW_SSH_BIN="$fake_ssh" bash "$project_dir/scripts/check-hosts.sh" >/dev/null
+FAKE_GH_ISSUES="" PR_REVIEW_SSH_BIN="$fake_ssh" bash "$project_dir/scripts/check-hosts.sh" </dev/null >/dev/null
 assert_not_contains "$(<"$ssh_log")" "garage-t3" "shepherd must not be in default check-hosts.sh targets"
 : >"$ssh_log"
-FAKE_GH_ISSUES="" PR_REVIEW_SSH_BIN="$fake_ssh" bash "$project_dir/scripts/check-hosts.sh" shepherd >/dev/null
+FAKE_GH_ISSUES="" PR_REVIEW_SSH_BIN="$fake_ssh" bash "$project_dir/scripts/check-hosts.sh" shepherd </dev/null >/dev/null
 assert_contains "$(<"$ssh_log")" "garage-t3 bash -s -- --role shepherd" "check-hosts.sh shepherd did not route to garage-t3"
 
 printf 'pr_review_health_test.sh: all tests passed\n'
