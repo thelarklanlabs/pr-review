@@ -13,7 +13,9 @@ unset PR_REVIEW_ROLE PR_REVIEW_HEALTH_REPO PR_REVIEW_HEALTH_UPSTREAM \
     PR_REVIEW_PROVIDER PR_REVIEW_REVIEWER PR_REVIEW_GEMINI_DRIVER \
     PR_REVIEW_SANDBOX_USER PR_REVIEW_SANDBOX_SUDOERS_FILE PR_REVIEW_HEALTH_CHECK_SANDBOX \
     PR_REVIEW_SANDBOX_CHECK_BIN PR_REVIEW_SUDO_BIN \
-    PR_REVIEW_PATH QUORUM_CONFIG_FILE QUORUM_CONFIG_FILES XDG_STATE_HOME
+    PR_REVIEW_PATH QUORUM_CONFIG_FILE QUORUM_CONFIG_FILES XDG_STATE_HOME \
+    PR_SHEPHERD_ACCOUNT PR_SHEPHERD_CONFIG_FILE PR_SHEPHERD_STATE_DIR \
+    PR_SHEPHERD_SANDBOX_USER PR_SHEPHERD_HEALTH_MAX_AGE PR_SHEPHERD_HEALTH_LOCK_MAX_MINUTES
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 test_dir=$(mktemp -d)
@@ -861,5 +863,124 @@ assert_contains "$output" 'OK   crontab   ' "host.env override failed crontab ma
 assert_contains "$output" 'OK   sandbox   ' "host.env override failed sandbox check"
 rm -f -- "$home_dir/.config/pr-review/host.env"
 cp -- "$test_dir/crontab.sb.saved" "$FAKE_CRONTAB"
+
+# ==============================================================================
+# Shepherd role health checks (default repo_dir, auto-detect, config, sandbox,
+# preflight freshness/states, stale locks, and check-hosts.sh shepherd -> garage-t3).
+# ==============================================================================
+sh_home="$test_dir/shepherd-home"
+sh_state="$sh_home/.local/state"
+sh_repo="$sh_home/.local/share/pr-shepherd/repo"
+mkdir -p "$sh_home/.config/pr-shepherd" "$sh_state/pr-review-update" "$sh_state/pr-shepherd/locks"
+git clone -q -b main "$upstream" "$sh_repo"
+git -C "$sh_repo" remote set-url origin https://github.com/thelarklanlabs/pr-review.git
+
+sh_cfg="$sh_home/.config/pr-shepherd/shepherd.env"
+printf 'PR_SHEPHERD_WEBHOOK_URL="https://example.invalid"\n' >"$sh_cfg"
+chmod 0600 "$sh_cfg"
+
+sh_crontab="$test_dir/shepherd-crontab.txt"
+{
+    printf 'SHELL=/bin/bash\n'
+    HOME="$sh_home" bash "$sh_repo/install.sh" --role shepherd --print-crontab
+} >"$sh_crontab"
+
+printf '\n[2026-12-20T14:19:01-07:00] updater started\n[2026-12-20T14:19:03-07:00] already at verified commit abc\n' >"$sh_state/pr-review-update/cron.log"
+sh_now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+printf 'ts=%s state=OK checked=2 triggered=0 resolved_threads=0 daily_ticks=1\n' "$sh_now_iso" >"$sh_state/pr-shepherd/preflight.status"
+
+run_shepherd_health() {
+    local status=0
+    output=$(env -u PR_REVIEW_HEALTH_REPO \
+        HOME="$sh_home" \
+        XDG_STATE_HOME="$sh_state" \
+        PATH="$sb_bin:$fake_bin:/usr/bin:/bin" \
+        FAKE_CRONTAB="$sh_crontab" \
+        FAKE_GH_LOGIN="${SH_GH_LOGIN:-thelarklan}" \
+        PR_REVIEW_HEALTH_UPSTREAM="$upstream" \
+        PR_REVIEW_SANDBOX_CHECK_BIN="${SH_CHECK_BIN-$fake_check_bin}" \
+        PR_REVIEW_SUDO_BIN="$fake_sudo_bin" \
+        FAKE_SUDO_VERIFIER_MODE="${SH_VERIFIER_MODE:-ok}" \
+        bash "$sh_repo/bin/pr-review-health" "$@" 2>&1) || status=$?
+    return "$status"
+}
+
+# Healthy shepherd host passes using default ~/.local/share/pr-shepherd/repo and role auto-detection.
+run_shepherd_health || fail "healthy shepherd host must pass (auto-detected role): $output"
+assert_contains "$output" 'pr-review-health: shepherd as' "shepherd role not auto-detected"
+assert_contains "$output" 'OK   clone     at' "shepherd default repo_dir clone check failed"
+assert_contains "$output" 'OK   crontab   pr-review block matches install.sh --role shepherd' "shepherd crontab mismatch"
+assert_contains "$output" 'OK   github    signed in as thelarklan' "shepherd github check failed"
+assert_contains "$output" 'OK   config    shepherd.env exists with mode 600' "shepherd config check failed"
+assert_contains "$output" 'OK   sandbox   verified via' "shepherd unconditional sandbox check failed"
+assert_contains "$output" 'OK   preflight state=OK' "shepherd preflight OK check failed"
+assert_contains "$output" 'OK   locks     no stale locks' "shepherd locks check failed"
+assert_not_contains "$output" 'WARN' "healthy shepherd host had unexpected warning"
+
+# RATE_LIMITED preflight -> WARN (exits 0).
+printf 'ts=%s state=RATE_LIMITED checked=2 triggered=0 resolved_threads=0 daily_ticks=40\n' "$sh_now_iso" >"$sh_state/pr-shepherd/preflight.status"
+run_shepherd_health --role shepherd || fail "RATE_LIMITED must warn, not fail: $output"
+assert_contains "$output" 'WARN preflight state=RATE_LIMITED' "RATE_LIMITED warning missing"
+
+# Wrong gh login -> FAIL.
+printf 'ts=%s state=OK checked=2 triggered=0 resolved_threads=0 daily_ticks=1\n' "$sh_now_iso" >"$sh_state/pr-shepherd/preflight.status"
+if SH_GH_LOGIN=larkbot-codex run_shepherd_health --role shepherd; then
+    fail "wrong gh login for shepherd must fail"
+fi
+assert_contains "$output" 'FAIL github    signed in as larkbot-codex, expected thelarklan' "wrong shepherd gh login diagnostic missing"
+
+# Permissive config (644) -> FAIL; missing config -> FAIL.
+chmod 0644 "$sh_cfg"
+if run_shepherd_health --role shepherd; then
+    fail "permissive shepherd.env (644) must fail"
+fi
+assert_contains "$output" 'FAIL config    ' "permissive shepherd.env diagnostic missing"
+mv "$sh_cfg" "${sh_cfg}.bak"
+if run_shepherd_health --role shepherd; then
+    fail "missing shepherd.env must fail"
+fi
+assert_contains "$output" 'FAIL config    missing regular shepherd config file' "missing shepherd.env diagnostic missing"
+mv "${sh_cfg}.bak" "$sh_cfg"
+chmod 0600 "$sh_cfg"
+
+# Sandbox verifier failure -> FAIL (unconditional even though crontab has no PR_REVIEW_SANDBOX_USER).
+if SH_VERIFIER_MODE=fail run_shepherd_health --role shepherd; then
+    fail "failed sandbox verifier must fail shepherd health check"
+fi
+assert_contains "$output" 'FAIL sandbox   ' "shepherd sandbox failure diagnostic missing"
+
+# Stale preflight (>15m) -> FAIL.
+stale_iso=$(date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
+printf 'ts=%s state=OK checked=2 triggered=0 resolved_threads=0 daily_ticks=1\n' "$stale_iso" >"$sh_state/pr-shepherd/preflight.status"
+if run_shepherd_health --role shepherd; then
+    fail "stale preflight status (>15m) must fail"
+fi
+assert_contains "$output" 'FAIL preflight stale preflight status' "stale preflight diagnostic missing"
+printf 'ts=%s state=OK checked=2 triggered=0 resolved_threads=0 daily_ticks=1\n' "$sh_now_iso" >"$sh_state/pr-shepherd/preflight.status"
+
+# Stale lock (>60m) -> WARN (exits 0).
+mkdir -p "$sh_state/pr-shepherd/locks/thelarklanlabs__pr-review__50.lock.d"
+old_lock_iso=$(date -u -d '90 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
+printf '{"tick_id":"t1","started_at":"%s","ttl_seconds":2700}\n' "$old_lock_iso" >"$sh_state/pr-shepherd/locks/thelarklanlabs__pr-review__50.lock.d/meta.json"
+run_shepherd_health --role shepherd || fail "stale lock should warn, not fail: $output"
+assert_contains "$output" 'WARN locks     stale lock(s) older than 60m: thelarklanlabs__pr-review__50.lock.d' "stale lock warning missing"
+rm -rf "$sh_state/pr-shepherd/locks/thelarklanlabs__pr-review__50.lock.d"
+
+# scripts/check-hosts.sh maps explicit shepherd target to SSH host garage-t3 (not in default targets).
+ssh_log="$test_dir/check-hosts-ssh.log"
+fake_ssh="$test_dir/fake-ssh"
+cat >"$fake_ssh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$ssh_log"
+cat >/dev/null
+exit 0
+EOF
+chmod +x "$fake_ssh"
+: >"$ssh_log"
+FAKE_GH_ISSUES="" PR_REVIEW_SSH_BIN="$fake_ssh" bash "$project_dir/scripts/check-hosts.sh" >/dev/null
+assert_not_contains "$(<"$ssh_log")" "garage-t3" "shepherd must not be in default check-hosts.sh targets"
+: >"$ssh_log"
+FAKE_GH_ISSUES="" PR_REVIEW_SSH_BIN="$fake_ssh" bash "$project_dir/scripts/check-hosts.sh" shepherd >/dev/null
+assert_contains "$(<"$ssh_log")" "garage-t3 bash -s -- --role shepherd" "check-hosts.sh shepherd did not route to garage-t3"
 
 printf 'pr_review_health_test.sh: all tests passed\n'

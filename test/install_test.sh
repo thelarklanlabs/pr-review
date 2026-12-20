@@ -315,6 +315,28 @@ if HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab 
     fail "install.sh accepted world-writable host.env override"
 fi
 
+# shepherd role renders 5-minute preflight + hourly updater sharing preflight.lock and creates shepherd dirs.
+shepherd_cron=$("$install_dir/install.sh" --role shepherd --print-crontab)
+assert_contains "$shepherd_cron" '*/5 * * * * /usr/bin/flock -n "$HOME/.cache/pr-shepherd/preflight.lock" /usr/bin/env PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" PR_REVIEW_ROLE=shepherd PR_SHEPHERD_CONFIG_FILE="$HOME/.config/pr-shepherd/shepherd.env" "'"$install_dir"'/bin/pr-shepherd-preflight" >>"$HOME/.local/state/pr-shepherd/preflight.log" 2>&1' "shepherd preflight cron line mismatch"
+assert_contains "$shepherd_cron" '19 * * * * /usr/bin/env PR_REVIEW_ROLE=shepherd PR_REVIEW_UPDATE_SOURCE="'"$install_dir"'" PR_REVIEW_UPDATE_UPSTREAM=https://github.com/thelarklan/pr-review.git PR_REVIEW_UPDATE_LOCK="$HOME/.cache/pr-shepherd/preflight.lock" "'"$install_dir"'/bin/pr-review-update"' "shepherd updater cron line mismatch"
+if [[ "$shepherd_cron" == *"CHANGE_ME"* ]]; then
+    fail "shepherd crontab contains placeholder"
+fi
+
+shepherd_home="$test_dir/shepherd-home"
+mkdir -p "$shepherd_home"
+HOME="$shepherd_home" "$install_dir/install.sh" --role shepherd --no-crontab >/dev/null
+for req_dir in \
+    "$shepherd_home/.cache/pr-shepherd" \
+    "$shepherd_home/.local/share/pr-shepherd/repos" \
+    "$shepherd_home/.local/state/pr-shepherd/prs" \
+    "$shepherd_home/.local/state/pr-shepherd/preflight" \
+    "$shepherd_home/.local/state/pr-shepherd/locks" \
+    "$shepherd_home/projects/efforts/pr-shepherd" \
+    "$shepherd_home/.local/state/pr-review-update"; do
+    [[ -d "$req_dir" ]] || fail "shepherd install missing directory: $req_dir"
+done
+
 if "$install_dir/install.sh" --role unknown >/dev/null 2>&1; then
     fail "invalid role succeeded"
 fi

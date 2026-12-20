@@ -21,8 +21,8 @@ fi
 
 usage() {
     printf 'usage: %s [--transport ssh|wsl] [--no-latest] [--check-ruleset OWNER/REPO[:APP_ID]]... [ROLE[=HOST] ...]\n' "$0" >&2
-    printf 'The default targets are services, codex, claude, and gemini.\n' >&2
-    printf 'SSH targets default to garage-pr-<role>. WSL targets default to <role>.\n' >&2
+    printf 'The default targets are services, codex, claude, and gemini (pass shepherd explicitly to check garage-t3).\n' >&2
+    printf 'SSH targets default to garage-pr-<role> (garage-t3 for shepherd). WSL targets default to <role>.\n' >&2
 }
 
 shell_quote() {
@@ -95,13 +95,17 @@ for target in "${targets[@]}"; do
     else
         role="$target"
         if [[ "$transport" == ssh ]]; then
-            host="garage-pr-$role"
+            if [[ "$role" == shepherd ]]; then
+                host="garage-t3"
+            else
+                host="garage-pr-$role"
+            fi
         else
             host="$role"
         fi
     fi
     case "$role" in
-        codex | claude | gemini | services) ;;
+        codex | claude | gemini | services | shepherd) ;;
         *)
             printf 'check-hosts.sh: unknown role: %s\n' "$role" >&2
             exit 2

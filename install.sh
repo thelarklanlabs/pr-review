@@ -7,7 +7,7 @@ repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 default_upstream=https://github.com/thelarklanlabs/pr-review.git
 
 usage() {
-    printf 'usage: %s --role codex|claude|gemini|services [--print-crontab] [--no-crontab]\n' "$0" >&2
+    printf 'usage: %s --role codex|claude|gemini|services|shepherd [--print-crontab] [--no-crontab]\n' "$0" >&2
 }
 
 role=""
@@ -44,7 +44,7 @@ while (($# > 0)); do
 done
 
 case "$role" in
-    codex | claude | gemini | services) ;;
+    codex | claude | gemini | services | shepherd) ;;
     *)
         usage
         exit 2
@@ -83,6 +83,8 @@ PR_REVIEW_LABEL=""
 QUORUM_CONFIG_FILE=""
 QUORUM_CONFIG_FILES=""
 PR_REVIEW_UPDATE_LOCK=""
+PR_SHEPHERD_CRON_SCHEDULE=""
+PR_SHEPHERD_CONFIG_FILE=""
 
 for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY,GEMINI}_DELTA_{MODEL,EFFORT}; do
     printf -v "$setting" '%s' ""
@@ -99,20 +101,22 @@ else
     host_override_file="$HOME/.config/pr-review/host.env"
 fi
 
-if [[ -e "$host_override_file" || -L "$host_override_file" ]]; then
-    if [[ -L "$host_override_file" || ! -f "$host_override_file" ]]; then
-        printf 'install.sh: host override path must be a regular file: %s\n' "$host_override_file" >&2
+if [[ "$role" != "shepherd" || "$explicit_host_override" == 1 ]]; then
+    if [[ -e "$host_override_file" || -L "$host_override_file" ]]; then
+        if [[ -L "$host_override_file" || ! -f "$host_override_file" ]]; then
+            printf 'install.sh: host override path must be a regular file: %s\n' "$host_override_file" >&2
+            exit 1
+        fi
+        if [[ -n "$(find "$host_override_file" -maxdepth 0 -perm /022 -print -quit)" ]]; then
+            printf 'install.sh: host override file permissions are too broad; run chmod 600 on %s\n' "$host_override_file" >&2
+            exit 1
+        fi
+        # shellcheck source=/dev/null
+        source "$host_override_file"
+    elif (( explicit_host_override == 1 )); then
+        printf 'install.sh: missing host override file: %s\n' "$host_override_file" >&2
         exit 1
     fi
-    if [[ -n "$(find "$host_override_file" -maxdepth 0 -perm /022 -print -quit)" ]]; then
-        printf 'install.sh: host override file permissions are too broad; run chmod 600 on %s\n' "$host_override_file" >&2
-        exit 1
-    fi
-    # shellcheck source=/dev/null
-    source "$host_override_file"
-elif (( explicit_host_override == 1 )); then
-    printf 'install.sh: missing host override file: %s\n' "$host_override_file" >&2
-    exit 1
 fi
 
 for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_{MODEL,EFFORT,DELTA_MODEL,DELTA_EFFORT} \
@@ -232,6 +236,18 @@ render_cron_block() {
             printf 'install.sh: no quorum config in QUORUM_CONFIG_FILES exists. Create one first (docs/recreate.md, section 1).\n' >&2
             return 1
         fi
+    elif [[ "$role" == "shepherd" ]]; then
+        if [[ -z "$PR_SHEPHERD_CRON_SCHEDULE" || "$PR_SHEPHERD_CRON_SCHEDULE" == *$'\n'* || "$PR_SHEPHERD_CRON_SCHEDULE" == *';'* ]]; then
+            printf 'install.sh: unsafe or empty PR_SHEPHERD_CRON_SCHEDULE\n' >&2
+            return 1
+        fi
+        if [[ -z "$PR_SHEPHERD_CONFIG_FILE" || ! "$PR_SHEPHERD_CONFIG_FILE" =~ ^[A-Za-z0-9._/\$~-]+$ || "$PR_SHEPHERD_CONFIG_FILE" == *".."* ]]; then
+            printf 'install.sh: unsafe or empty PR_SHEPHERD_CONFIG_FILE\n' >&2
+            return 1
+        fi
+        update_lock="${PR_REVIEW_UPDATE_LOCK:-\$HOME/.cache/pr-shepherd/preflight.lock}"
+        runner_cmd=$(printf '%s /usr/bin/flock -n "$HOME/.cache/pr-shepherd/preflight.lock" /usr/bin/env PATH="%s" PR_REVIEW_ROLE=shepherd PR_SHEPHERD_CONFIG_FILE="%s" "%s/bin/pr-shepherd-preflight" >>"$HOME/.local/state/pr-shepherd/preflight.log" 2>&1' \
+            "$PR_SHEPHERD_CRON_SCHEDULE" "$PR_REVIEW_PATH" "$PR_SHEPHERD_CONFIG_FILE" "$repo_dir")
     else
         local -a env_parts=(
             "PR_REVIEW_PROVIDER=$PR_REVIEW_PROVIDER"
@@ -293,7 +309,19 @@ render_cron_block() {
                 )
                 if [[ "${PR_REVIEW_GEMINI_DRIVER:-agy}" == gemini ]]; then
                     delta_prefix=PR_REVIEW_GEMINI
-                else
+                elif [[ "$role" == "shepherd" ]]; then
+        if [[ -z "$PR_SHEPHERD_CRON_SCHEDULE" || "$PR_SHEPHERD_CRON_SCHEDULE" == *$'\n'* || "$PR_SHEPHERD_CRON_SCHEDULE" == *';'* ]]; then
+            printf 'install.sh: unsafe or empty PR_SHEPHERD_CRON_SCHEDULE\n' >&2
+            return 1
+        fi
+        if [[ -z "$PR_SHEPHERD_CONFIG_FILE" || ! "$PR_SHEPHERD_CONFIG_FILE" =~ ^[A-Za-z0-9._/\$~-]+$ || "$PR_SHEPHERD_CONFIG_FILE" == *".."* ]]; then
+            printf 'install.sh: unsafe or empty PR_SHEPHERD_CONFIG_FILE\n' >&2
+            return 1
+        fi
+        update_lock="${PR_REVIEW_UPDATE_LOCK:-\$HOME/.cache/pr-shepherd/preflight.lock}"
+        runner_cmd=$(printf '%s /usr/bin/flock -n "$HOME/.cache/pr-shepherd/preflight.lock" /usr/bin/env PATH="%s" PR_REVIEW_ROLE=shepherd PR_SHEPHERD_CONFIG_FILE="%s" "%s/bin/pr-shepherd-preflight" >>"$HOME/.local/state/pr-shepherd/preflight.log" 2>&1' \
+            "$PR_SHEPHERD_CRON_SCHEDULE" "$PR_REVIEW_PATH" "$PR_SHEPHERD_CONFIG_FILE" "$repo_dir")
+    else
                     delta_prefix=PR_REVIEW_ANTIGRAVITY
                 fi
                 ;;
@@ -340,6 +368,13 @@ fi
 mkdir -p "$HOME/.local/state/pr-review-update"
 if [[ "$role" == "services" ]]; then
     mkdir -p "$HOME/.cache/pr-review-quorum" "$HOME/.local/state/pr-review-quorum"
+elif [[ "$role" == "shepherd" ]]; then
+    mkdir -p "$HOME/.cache/pr-shepherd" \
+        "$HOME/.local/share/pr-shepherd/repos" \
+        "$HOME/.local/state/pr-shepherd/prs" \
+        "$HOME/.local/state/pr-shepherd/preflight" \
+        "$HOME/.local/state/pr-shepherd/locks" \
+        "$HOME/projects/efforts/pr-shepherd"
 else
     mkdir -p "$HOME/.cache/pr-review" "$HOME/.local/state/pr-review" \
         "$HOME/.local/share/pr-review/work/repos" "$HOME/.local/share/pr-review/work/prs"

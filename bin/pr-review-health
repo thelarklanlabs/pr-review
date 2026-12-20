@@ -5,10 +5,16 @@
 set -uo pipefail
 
 usage() {
-    printf 'usage: pr-review-health [--role codex|claude|gemini|services] [--repo DIR] [--no-latest] [--check-sandbox] [--check-ruleset OWNER/REPO[:APP_ID]]...\n' >&2
+    printf 'usage: pr-review-health [--role codex|claude|gemini|services|shepherd] [--repo DIR] [--no-latest] [--check-sandbox] [--check-ruleset OWNER/REPO[:APP_ID]]...\n' >&2
 }
 
-repo_dir="${PR_REVIEW_HEALTH_REPO:-$HOME/projects/repos/pr-review}"
+repo_dir_explicit=0
+if [[ -n "${PR_REVIEW_HEALTH_REPO:-}" ]]; then
+    repo_dir_explicit=1
+    repo_dir="$PR_REVIEW_HEALTH_REPO"
+else
+    repo_dir="$HOME/projects/repos/pr-review"
+fi
 role="${PR_REVIEW_ROLE:-}"
 check_latest=1
 check_sandbox_flag="${PR_REVIEW_HEALTH_CHECK_SANDBOX:-0}"
@@ -51,7 +57,7 @@ lines_after_last() {
 
 detect_role() {
     crontab -l 2>/dev/null |
-        grep -oE 'PR_REVIEW_ROLE=(codex|claude|gemini|services)' |
+        grep -oE 'PR_REVIEW_ROLE=(codex|claude|gemini|services|shepherd)' |
         head -n 1 |
         cut -d= -f2
 }
@@ -110,7 +116,7 @@ check_crontab() {
     outside=$(awk '
         /^# BEGIN pr-review$/ { on = 1; next }
         /^# END pr-review$/ { on = 0; next }
-        !on && !/^#/ && /(pr-review|dev-tools)/ { print }
+        !on && !/^#/ && /(pr-review|pr-shepherd|dev-tools)/ { print }
     ' <<<"$current")
     if [[ -n "$outside" ]]; then
         report WARN crontab "old review entry outside the pr-review block: ${outside:0:120}"
@@ -294,14 +300,189 @@ check_failures() {
 }
 
 check_github() {
-    local login
+    local login expected_login="$PR_REVIEW_REVIEWER"
+    if [[ "$role" == "shepherd" ]]; then
+        expected_login="${PR_SHEPHERD_ACCOUNT:-thelarklan}"
+    fi
     login=$(timeout 30 gh api user --jq .login 2>/dev/null)
     if [[ -z "$login" ]]; then
         report FAIL github "gh cannot read the signed-in account; run gh auth status"
-    elif [[ "${login,,}" != "${PR_REVIEW_REVIEWER,,}" ]]; then
-        report FAIL github "signed in as $login, expected $PR_REVIEW_REVIEWER"
+    elif [[ "${login,,}" != "${expected_login,,}" ]]; then
+        report FAIL github "signed in as $login, expected $expected_login"
     else
         report OK github "signed in as $login"
+    fi
+}
+
+check_shepherd_config() {
+    local cfg_raw="${PR_SHEPHERD_CONFIG_FILE:-\$HOME/.config/pr-shepherd/shepherd.env}"
+    local cfg_file="${cfg_raw//\$HOME/$HOME}"
+    local mode
+    if [[ -L "$cfg_file" || ! -f "$cfg_file" ]]; then
+        report FAIL config "missing regular shepherd config file: $cfg_file"
+        return
+    fi
+    # Check only the file mode; never read secrets.
+    mode=$(stat -c %a -- "$cfg_file" 2>/dev/null || printf 'unknown')
+    if [[ "$mode" != "600" && "$mode" != "0600" && "$mode" != "400" && "$mode" != "0400" ]]; then
+        report FAIL config "$cfg_file has mode $mode; run chmod 600 on it"
+    else
+        report OK config "$(basename -- "$cfg_file") exists with mode $mode"
+    fi
+}
+
+check_shepherd_sandbox() {
+    local sb_user="${PR_SHEPHERD_SANDBOX_USER:-pr-review-sandbox}"
+    local sandbox_check_bin="${PR_REVIEW_SANDBOX_CHECK_BIN-/usr/local/libexec/pr-review-sandbox-check}"
+    local sudo_bin="${PR_REVIEW_SUDO_BIN:-sudo}"
+    local bot_name="" bot_uid="" expected_sb_uid="" check_out="" check_rc=0 id_line="" fail_summary=""
+
+    bot_name=$(id -un 2>/dev/null || true)
+    bot_uid=$(id -u 2>/dev/null || true)
+    expected_sb_uid=$(id -u "$sb_user" 2>/dev/null || true)
+
+    if [[ -z "$sandbox_check_bin" || ! -x "$sandbox_check_bin" ]]; then
+        report FAIL sandbox "missing root sandbox verifier (${sandbox_check_bin:-unset}); run sudo scripts/setup-sandbox.sh --bot-user $bot_name --repo-dir $repo_dir"
+        return
+    fi
+
+    set +e
+    check_out=$("$sudo_bin" -n "$sandbox_check_bin" 2>&1)
+    check_rc=$?
+    set -e
+    if (( check_rc != 0 )); then
+        if grep -q '^FAIL ' <<<"$check_out"; then
+            fail_summary=$(grep '^FAIL ' <<<"$check_out" | sed 's/^FAIL[[:space:]]\+[a-z]\+[[:space:]]\+//' | paste -sd '; ' -)
+            report FAIL sandbox "${fail_summary}; run sudo scripts/setup-sandbox.sh"
+        else
+            report FAIL sandbox "cannot run root sandbox verifier ($sandbox_check_bin): ${check_out%%$'\n'*}; run sudo scripts/setup-sandbox.sh"
+        fi
+        return
+    fi
+
+    if [[ -z "$expected_sb_uid" || "$expected_sb_uid" == "0" ]]; then
+        report FAIL sandbox "sandbox user $sb_user missing or resolves to uid 0; run sudo scripts/setup-sandbox.sh"
+        return
+    fi
+
+    id_line=$(grep -E '^OK[[:space:]]+identity[[:space:]]+' <<<"$check_out" | head -n 1 || true)
+    if [[ -z "$id_line" ]] ||
+        ! grep -Eq "(^|[[:space:]])bot=${bot_name}:${bot_uid}([[:space:]]|$)" <<<"$id_line" ||
+        ! grep -Eq "(^|[[:space:]])sandbox=${sb_user}:${expected_sb_uid}([[:space:]]|$)" <<<"$id_line"; then
+        report FAIL sandbox "root verifier identity mismatch (expected bot=${bot_name}:${bot_uid} sandbox=${sb_user}:${expected_sb_uid}); run sudo scripts/setup-sandbox.sh"
+        return
+    fi
+
+    if ! grep -Eq '^OK[[:space:]]+firewall[[:space:]]+' <<<"$check_out"; then
+        report FAIL sandbox "root verifier did not report active firewall rules; run sudo scripts/setup-sandbox.sh"
+        return
+    fi
+
+    report OK sandbox "verified via $sandbox_check_bin (bot=${bot_name}:${bot_uid} sandbox=${sb_user}:${expected_sb_uid})"
+}
+
+check_shepherd_preflight() {
+    local shepherd_state_dir=""
+    if [[ -n "${XDG_STATE_HOME:-}" ]]; then
+        shepherd_state_dir="$state_root/pr-shepherd"
+    elif [[ -n "${PR_SHEPHERD_STATE_DIR:-}" ]]; then
+        shepherd_state_dir="${PR_SHEPHERD_STATE_DIR//\$HOME/$HOME}"
+    else
+        shepherd_state_dir="$state_root/pr-shepherd"
+    fi
+    local status_file="$shepherd_state_dir/preflight.status"
+    local max_age="${PR_SHEPHERD_HEALTH_MAX_AGE:-15}"
+    if [[ ! -f "$status_file" ]]; then
+        report FAIL preflight "no status file at $status_file"
+        return
+    fi
+
+    local line token key val
+    local pf_ts="" pf_state="" pf_checked="" pf_triggered="" pf_resolved="" pf_daily=""
+    line=$(head -n 1 -- "$status_file" | tr -d '\r')
+    for token in $line; do
+        key="${token%%=*}"
+        val="${token#*=}"
+        case "$key" in
+            ts) pf_ts="$val" ;;
+            state) pf_state="$val" ;;
+            checked) pf_checked="$val" ;;
+            triggered) pf_triggered="$val" ;;
+            resolved_threads) pf_resolved="$val" ;;
+            daily_ticks) pf_daily="$val" ;;
+        esac
+    done
+
+    if [[ -z "$pf_ts" || -z "$pf_state" ]]; then
+        report FAIL preflight "malformed preflight.status at $status_file"
+        return
+    fi
+
+    local ts_sec now_sec age_min
+    if ! ts_sec=$(date -d "$pf_ts" +%s 2>/dev/null); then
+        report FAIL preflight "unparseable timestamp '$pf_ts' in $status_file"
+        return
+    fi
+    now_sec=$(date +%s)
+    age_min=$(( (now_sec - ts_sec) / 60 ))
+
+    local pf_summary="state=$pf_state ts=$pf_ts checked=${pf_checked:-0} triggered=${pf_triggered:-0} resolved=${pf_resolved:-0} daily_ticks=${pf_daily:-0}"
+    if (( age_min > max_age )); then
+        report FAIL preflight "stale preflight status (${age_min}m old, max ${max_age}m): $pf_summary"
+    elif [[ "$pf_state" == "FAIL" ]]; then
+        report FAIL preflight "$pf_summary"
+    elif [[ "$pf_state" == "RATE_LIMITED" || "$pf_state" == "WARN" ]]; then
+        report WARN preflight "$pf_summary"
+    elif [[ "$pf_state" == "OK" ]]; then
+        report OK preflight "$pf_summary"
+    else
+        report FAIL preflight "unexpected preflight state '$pf_state': $pf_summary"
+    fi
+}
+
+check_shepherd_locks() {
+    local shepherd_state_dir=""
+    if [[ -n "${XDG_STATE_HOME:-}" ]]; then
+        shepherd_state_dir="$state_root/pr-shepherd"
+    elif [[ -n "${PR_SHEPHERD_STATE_DIR:-}" ]]; then
+        shepherd_state_dir="${PR_SHEPHERD_STATE_DIR//\$HOME/$HOME}"
+    else
+        shepherd_state_dir="$state_root/pr-shepherd"
+    fi
+    local locks_dir="$shepherd_state_dir/locks"
+    local max_lock_min="${PR_SHEPHERD_HEALTH_LOCK_MAX_MINUTES:-60}"
+    if [[ ! -d "$locks_dir" ]]; then
+        report OK locks "no stale locks"
+        return
+    fi
+
+    local now_sec lock_dir meta_file started_raw started_sec age_min lock_name
+    local -a stale_locks=()
+    now_sec=$(date +%s)
+    for lock_dir in "$locks_dir"/*.lock.d; do
+        [[ -d "$lock_dir" ]] || continue
+        meta_file="$lock_dir/meta.json"
+        started_sec=""
+        if [[ -f "$meta_file" ]]; then
+            started_raw=$(jq -r '.started_at // ""' "$meta_file" 2>/dev/null || true)
+            if [[ -n "$started_raw" ]]; then
+                started_sec=$(date -d "$started_raw" +%s 2>/dev/null || true)
+            fi
+        fi
+        if [[ -z "$started_sec" ]]; then
+            started_sec=$(stat -c %Y -- "$lock_dir" 2>/dev/null || printf '%s' "$now_sec")
+        fi
+        age_min=$(( (now_sec - started_sec) / 60 ))
+        if (( age_min > max_lock_min )); then
+            lock_name=$(basename -- "$lock_dir")
+            stale_locks+=("${lock_name}(${age_min}m)")
+        fi
+    done
+
+    if (( ${#stale_locks[@]} > 0 )); then
+        report WARN locks "stale lock(s) older than ${max_lock_min}m: ${stale_locks[*]}"
+    else
+        report OK locks "no stale locks"
     fi
 }
 
@@ -703,6 +884,7 @@ main() {
                     return 2
                 }
                 repo_dir="$2"
+                repo_dir_explicit=1
                 shift 2
                 ;;
             --no-latest)
@@ -736,12 +918,16 @@ main() {
         role=$(detect_role)
     fi
     case "$role" in
-        codex | claude | gemini | services) ;;
+        codex | claude | gemini | services | shepherd) ;;
         *)
             printf 'pr-review-health: cannot find the role; pass --role\n' >&2
             return 2
             ;;
     esac
+
+    if [[ "$role" == "shepherd" && "$repo_dir_explicit" == 0 ]]; then
+        repo_dir="$HOME/.local/share/pr-shepherd/repo"
+    fi
 
     PR_REVIEW_PROVIDER=""
     PR_REVIEW_REVIEWER=""
@@ -750,16 +936,22 @@ main() {
     PR_REVIEW_PATH=""
     QUORUM_CONFIG_FILE=""
     QUORUM_CONFIG_FILES=""
+    PR_SHEPHERD_ACCOUNT=""
+    PR_SHEPHERD_CONFIG_FILE=""
+    PR_SHEPHERD_STATE_DIR=""
+    PR_SHEPHERD_SANDBOX_USER="${PR_SHEPHERD_SANDBOX_USER:-}"
     local host_env="$repo_dir/hosts/$role.env"
     if [[ -f "$host_env" ]]; then
         # shellcheck source=/dev/null
         source "$host_env"
     fi
-    local host_override="${PR_REVIEW_HOST_OVERRIDE_FILE:-$HOME/.config/pr-review/host.env}"
-    if [[ -f "$host_override" && ! -L "$host_override" ]] &&
-        [[ -z "$(find "$host_override" -maxdepth 0 -perm /022 -print -quit)" ]]; then
-        # shellcheck source=/dev/null
-        source "$host_override"
+    if [[ "$role" != "shepherd" ]]; then
+        local host_override="${PR_REVIEW_HOST_OVERRIDE_FILE:-$HOME/.config/pr-review/host.env}"
+        if [[ -f "$host_override" && ! -L "$host_override" ]] &&
+            [[ -z "$(find "$host_override" -maxdepth 0 -perm /022 -print -quit)" ]]; then
+            # shellcheck source=/dev/null
+            source "$host_override"
+        fi
     fi
 
     printf 'pr-review-health: %s as %s on %s\n' "$role" "$(id -un)" "$(hostname)"
@@ -768,6 +960,12 @@ main() {
     check_updater
     if [[ "$role" == services ]]; then
         check_quorum
+    elif [[ "$role" == shepherd ]]; then
+        check_github
+        check_shepherd_config
+        check_shepherd_sandbox
+        check_shepherd_preflight
+        check_shepherd_locks
     else
         check_runner
         check_failures
