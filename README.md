@@ -14,6 +14,8 @@ The cohort contains four accounts: `thelarklan`, `larkbot-codex`, `larkbot-claud
 - `bin/pr-review-quorum`: Evaluates open pull requests, publishes `bot-review-quorum`, and optionally reconciles squash auto-merge.
 - `bin/pr-watch`: Queries open pull requests awaiting review, readiness follow-ups, or conversation replies.
 - `bin/pr-review-cron`: Invokes the configured AI reviewer CLI, verifies review posting, and manages health alert issues.
+- `bin/pr-review-proxy`: Localhost reverse proxy for API-key injection and read-only PyPI and npm caching.
+- `bin/pr-review-sandbox-run`: Runs a sandboxed provider with a stripped environment inside a disposable copy.
 - `bin/pr-review-update`: Fast-forwards the repository clone from `origin/main` and runs verification.
 - `bin/pr-review-health`: Reports the health of one host role. It only reads state.
 - `hosts/`: Per-role environment configuration (`codex`, `claude`, `gemini`, `services`).
@@ -21,6 +23,7 @@ The cohort contains four accounts: `thelarklan`, `larkbot-codex`, `larkbot-claud
 - `github/`: The GitHub App manifest and the repository ruleset template.
 - `scripts/create-app.sh`: Creates the GitHub App from the manifest and writes its private config.
 - `scripts/enroll-repo.sh`: Applies merge settings, bot access, and the ruleset to one repository.
+- `scripts/setup-sandbox.sh`: Provisions sandbox users, narrow `sudoers`, and loopback-only egress rules on a bot host.
 - `scripts/check-hosts.sh`: Runs `bin/pr-review-health` on each host (Proxmox SSH by default, or WSL) and lists open `[bot-health]` issues.
 - `docs/recreate.md`: Rebuilds the whole system from this repository.
 
@@ -86,6 +89,7 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 | `github` | bots | The `gh` login compared with the bot account. |
 | `cli` | bots | The AI CLI version compared with the latest npm release. `agy` has no release feed. |
 | `tools` | bots | Required core tools and optional reproduction tools (`pytest`, `node`, `npm`, `pwsh`) on the review `PATH`. |
+| `sandbox` | bots | Sandbox user, mode-`0440` `sudoers`, and active loopback-only egress firewall when configured or requested with `--check-sandbox`. |
 | `config` | `services` | Each quorum config exists with mode `600` or `400`, and at least one exists. It does not read the file. |
 | `quorum` | `services` | The exit status and age of the last poll of each App installation, from its `.status` file. |
 | `ruleset` | optional | Live `main protection` ruleset drift against `github/rulesets/main.json` when `--check-ruleset` or `PR_REVIEW_HEALTH_RULESET_REPOS` is set. |
@@ -114,9 +118,14 @@ The retry uses the Gemini CLI (`gemini`), because `agy` cannot use an API key.
 `hosts/gemini.env` sets the retry model in `PR_REVIEW_GEMINI_FALLBACK_MODEL` (`gemini-4-hydrogen`).
 Use a Gemini API model name. The `agy` names with an effort suffix, such as `gemini-4-hydrogen-medium`, are not API names.
 
-The review agents run shell commands as the bot user, so they can read every key in `provider.env`.
+The review agents run shell commands as the bot user by default, so they can read every key in `provider.env`.
 This applies to the `gh` token and to both fallback keys.
 Redaction removes the fallback keys from the shell environment, but it is not a security boundary.
+To isolate untrusted pull-request execution, provision the three-UID sandbox with `scripts/setup-sandbox.sh`.
+Then enable `PR_REVIEW_WRAPPER_SUBMIT=1`, `PR_REVIEW_SANDBOX_USER=pr-review-sandbox`, and `PR_REVIEW_PROXY_ENABLED=1` per host.
+In sandbox mode, each run uses a disposable copy, ephemeral `HOME` and `TMPDIR`, and a stripped environment.
+The sandboxed user reaches only `127.0.0.1` and `bin/pr-review-proxy`, which injects API keys outside the sandbox.
+See [docs/recreate.md](docs/recreate.md) for the staged provisioning and cutover steps.
 To limit the effect of a leaked key, restrict each fallback key to its API and give its project a budget cap.
 
 ## Private review metrics

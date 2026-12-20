@@ -11,6 +11,7 @@ unset PR_REVIEW_ROLE PR_REVIEW_HEALTH_REPO PR_REVIEW_HEALTH_UPSTREAM \
     PR_REVIEW_HOST_TRANSPORT PR_REVIEW_SSH_BIN PR_REVIEW_WSL_BIN \
     PR_REVIEW_MAX_FAILURES PR_REVIEW_MAX_RATE_LIMIT_FAILURES \
     PR_REVIEW_PROVIDER PR_REVIEW_REVIEWER PR_REVIEW_GEMINI_DRIVER \
+    PR_REVIEW_SANDBOX_USER PR_REVIEW_SANDBOX_SUDOERS_FILE PR_REVIEW_HEALTH_CHECK_SANDBOX \
     PR_REVIEW_PATH QUORUM_CONFIG_FILE QUORUM_CONFIG_FILES XDG_STATE_HOME
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -708,5 +709,80 @@ assert_contains "$output" 'ssh_cmd=bash -s -- --role codex --check-ruleset thela
     "check-hosts.sh did not forward --check-ruleset"
 assert_contains "$output" 'OK   ruleset   thelarklanlabs/pr-review: main protection matches template (app 5877283)' \
     "check-hosts.sh did not run ruleset check"
+
+# 15. Sandbox check reports WARN when unconfigured (--check-sandbox), OK when provisioned, FAIL when enabled in crontab but missing host setup.
+run_health --check-sandbox || fail "--check-sandbox on unconfigured host must only warn: $output"
+assert_contains "$output" 'WARN sandbox   ' "unconfigured host did not warn on --check-sandbox"
+
+sb_bin="$test_dir/sb-health-bin"
+mkdir -p "$sb_bin"
+cat >"$sb_bin/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" && "${2:-}" == "pr-review-sandbox" ]]; then
+    printf '998\n'
+    exit 0
+fi
+exec /usr/bin/id "$@"
+EOF
+cat >"$sb_bin/nft" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${FAKE_NFT_ACTIVE:-1}" == "1" ]]; then
+    cat <<'NFT'
+table inet pr_review_sandbox {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        meta skuid 998 oifname "lo" accept
+        meta skuid 998 ip daddr 127.0.0.0/8 accept
+        meta skuid 998 ip6 daddr ::1 accept
+        meta skuid 998 drop
+    }
+}
+NFT
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$sb_bin"/*
+
+sb_sudoers="$test_dir/health-sudoers"
+printf 'codex ALL=(pr-review-sandbox) NOPASSWD: /home/codex/projects/repos/pr-review/bin/pr-review-sandbox-run\n' >"$sb_sudoers"
+chmod 0440 "$sb_sudoers"
+
+cp -- "$clone/hosts/codex.env" "$test_dir/codex.env.saved"
+cp -- "$FAKE_CRONTAB" "$test_dir/crontab.sb.saved"
+printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\n' >>"$clone/hosts/codex.env"
+
+# Configured in hosts/codex.env but not yet installed in crontab -> WARN sandbox.
+git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -am "enable sandbox in fixture"
+git -C "$clone" push --force -q "$upstream" main
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
+    fail "sandbox in env but not yet in crontab must only warn: $output"
+assert_contains "$output" 'WARN sandbox   ' "env-only sandbox did not warn"
+
+# Enabled in crontab + provisioned host -> OK sandbox.
+{
+    printf 'SHELL=/bin/bash\n'
+    bash "$clone/install.sh" --role codex --print-crontab
+} >"$FAKE_CRONTAB"
+PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
+    fail "provisioned sandbox host must pass: $output"
+assert_contains "$output" 'OK   sandbox   ' "provisioned sandbox did not report OK"
+
+# Enabled in crontab + missing firewall rule -> FAIL sandbox.
+if PATH="$sb_bin:$PATH" FAKE_NFT_ACTIVE=0 PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health; then
+    fail "missing sandbox firewall rule must fail health check"
+fi
+assert_contains "$output" 'FAIL sandbox   ' "missing firewall rule did not report FAIL sandbox"
+
+# Enabled in crontab + missing sudoers -> FAIL sandbox.
+if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_SUDOERS_FILE="$test_dir/nonexistent-sudoers" run_health; then
+    fail "missing sandbox sudoers must fail health check"
+fi
+assert_contains "$output" 'FAIL sandbox   ' "missing sudoers did not report FAIL sandbox"
+
+cp -- "$test_dir/codex.env.saved" "$clone/hosts/codex.env"
+cp -- "$test_dir/crontab.sb.saved" "$FAKE_CRONTAB"
+git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -am "restore codex.env fixture"
+git -C "$clone" push --force -q "$upstream" main
 
 printf 'pr_review_health_test.sh: all tests passed\n'

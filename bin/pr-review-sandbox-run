@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    printf 'usage: %s --chdir DIR [--env KEY=VALUE]... -- COMMAND [ARGS...]\n' "$0" >&2
+}
+
+target_dir=""
+declare -a env_pairs=()
+
+while (($# > 0)); do
+    case "$1" in
+        --chdir)
+            (($# >= 2)) || { usage; exit 2; }
+            target_dir="$2"
+            shift 2
+            ;;
+        --env)
+            (($# >= 2)) || { usage; exit 2; }
+            if [[ ! "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+                printf 'pr-review-sandbox-run: invalid --env pair: %s\n' "$2" >&2
+                exit 2
+            fi
+            env_pairs+=("$2")
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage
+            exit 2
+            ;;
+    esac
+done
+
+if [[ -z "$target_dir" || ! -d "$target_dir" || $# -eq 0 ]]; then
+    usage
+    exit 2
+fi
+if [[ "$1" == *"="* || "$1" == -* ]]; then
+    printf 'pr-review-sandbox-run: command must not start with "-" or contain "="\n' >&2
+    exit 2
+fi
+
+cd -- "$target_dir"
+exec /usr/bin/env -i "${env_pairs[@]}" "$@"

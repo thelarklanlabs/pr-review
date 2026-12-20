@@ -60,6 +60,9 @@ host_env="$repo_dir/hosts/${role}.env"
 PR_REVIEW_CRON_SCHEDULE=""
 PR_REVIEW_PROVIDER=""
 PR_REVIEW_WRAPPER_SUBMIT=""
+PR_REVIEW_SANDBOX_USER=""
+PR_REVIEW_PROXY_ENABLED=""
+PR_REVIEW_PROXY_USER=""
 PR_REVIEW_REVIEWER=""
 PR_REVIEW_COHORT=""
 PR_REVIEW_CODEX_MODEL=""
@@ -97,6 +100,27 @@ done
 
 if [[ -n "$PR_REVIEW_WRAPPER_SUBMIT" && ! "$PR_REVIEW_WRAPPER_SUBMIT" =~ ^[01]$ ]]; then
     printf 'install.sh: PR_REVIEW_WRAPPER_SUBMIT must be 0 or 1\n' >&2
+    exit 2
+fi
+
+if [[ -n "$PR_REVIEW_SANDBOX_USER" ]]; then
+    if [[ ! "$PR_REVIEW_SANDBOX_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+        printf 'install.sh: PR_REVIEW_SANDBOX_USER must be a valid Linux username\n' >&2
+        exit 2
+    fi
+    if [[ "$PR_REVIEW_WRAPPER_SUBMIT" != 1 ]]; then
+        printf 'install.sh: PR_REVIEW_SANDBOX_USER requires PR_REVIEW_WRAPPER_SUBMIT=1\n' >&2
+        exit 2
+    fi
+fi
+
+if [[ -n "$PR_REVIEW_PROXY_ENABLED" && ! "$PR_REVIEW_PROXY_ENABLED" =~ ^[01]$ ]]; then
+    printf 'install.sh: PR_REVIEW_PROXY_ENABLED must be 0 or 1\n' >&2
+    exit 2
+fi
+
+if [[ -n "$PR_REVIEW_PROXY_USER" && ! "$PR_REVIEW_PROXY_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    printf 'install.sh: PR_REVIEW_PROXY_USER must be a valid Linux username\n' >&2
     exit 2
 fi
 
@@ -145,6 +169,15 @@ render_cron_block() {
         )
         if [[ -n "$PR_REVIEW_WRAPPER_SUBMIT" ]]; then
             env_parts+=("PR_REVIEW_WRAPPER_SUBMIT=$PR_REVIEW_WRAPPER_SUBMIT")
+        fi
+        if [[ -n "$PR_REVIEW_SANDBOX_USER" ]]; then
+            env_parts+=("PR_REVIEW_SANDBOX_USER=$PR_REVIEW_SANDBOX_USER")
+        fi
+        if [[ -n "$PR_REVIEW_PROXY_ENABLED" ]]; then
+            env_parts+=("PR_REVIEW_PROXY_ENABLED=$PR_REVIEW_PROXY_ENABLED")
+        fi
+        if [[ -n "$PR_REVIEW_PROXY_USER" ]]; then
+            env_parts+=("PR_REVIEW_PROXY_USER=$PR_REVIEW_PROXY_USER")
         fi
         if [[ -n "$PR_REVIEW_COHORT" ]]; then
             env_parts+=("PR_REVIEW_COHORT=$PR_REVIEW_COHORT")

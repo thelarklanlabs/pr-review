@@ -151,6 +151,56 @@ Run these steps on `codex`, `claude`, and `gemini`.
 5. Run `bash ~/projects/repos/pr-review/bin/pr-review-health --role ROLE`.
    Continue only when no line starts with `FAIL`.
 
+## 3a. Provision the three-UID sandbox (staged cutover)
+
+Enable the sandbox one bot host at a time.
+Keep `hosts/*.env` unchanged until you provision and verify the host.
+
+1. Preview the host changes with `--dry-run`:
+
+   ```bash
+   bash ~/projects/repos/pr-review/scripts/setup-sandbox.sh \
+     --bot-user "$(id -un)" \
+     --repo-dir "$HOME/projects/repos/pr-review" \
+     --dry-run
+   ```
+
+2. Run the provisioning script as root:
+
+   ```bash
+   sudo bash ~/projects/repos/pr-review/scripts/setup-sandbox.sh \
+     --bot-user "$(id -un)" \
+     --repo-dir "$HOME/projects/repos/pr-review"
+   ```
+
+   The script creates `pr-review-sandbox` and `pr-review-proxy` as locked system accounts.
+   It installs `/etc/sudoers.d/pr-review-sandbox` with mode `0440` after `visudo` validation.
+   It installs `nftables` rules that restrict `pr-review-sandbox` to `127.0.0.1` and `::1`.
+3. Verify the host provisioning in read-only mode:
+
+   ```bash
+   sudo bash ~/projects/repos/pr-review/scripts/setup-sandbox.sh --check
+   ```
+
+   Continue only when every line starts with `OK`.
+4. Enable wrapper submission, the sandbox user, and the loopback proxy in `hosts/ROLE.env`:
+
+   ```bash
+   PR_REVIEW_WRAPPER_SUBMIT=1
+   PR_REVIEW_SANDBOX_USER=pr-review-sandbox
+   PR_REVIEW_PROXY_ENABLED=1
+   PR_REVIEW_PROXY_USER=pr-review-proxy
+   ```
+
+5. Install the updated crontab and verify host health:
+
+   ```bash
+   bash ~/projects/repos/pr-review/install.sh --role ROLE
+   bash ~/projects/repos/pr-review/bin/pr-review-health --role ROLE
+   ```
+
+   Confirm that the `sandbox` check reports `OK`.
+
 ## 4. Move a repository into the organization
 
 Do these steps without a pause.

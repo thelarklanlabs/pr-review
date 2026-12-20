@@ -39,6 +39,33 @@ assert_contains "$codex_cron" 'PR_REVIEW_OWNER=thelarklan,thelarklanlabs' "codex
 printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\n' >>"$install_dir/hosts/codex.env"
 wrapper_cron=$("$install_dir/install.sh" --role codex --print-crontab)
 assert_contains "$wrapper_cron" 'PR_REVIEW_WRAPPER_SUBMIT=1' "wrapper mode missing from cron"
+printf '\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\nPR_REVIEW_PROXY_ENABLED=1\nPR_REVIEW_PROXY_USER=pr-review-proxy\n' >>"$install_dir/hosts/codex.env"
+sandbox_cron=$("$install_dir/install.sh" --role codex --print-crontab)
+assert_contains "$sandbox_cron" 'PR_REVIEW_SANDBOX_USER=pr-review-sandbox' "sandbox user missing from cron"
+assert_contains "$sandbox_cron" 'PR_REVIEW_PROXY_ENABLED=1' "proxy enabled missing from cron"
+assert_contains "$sandbox_cron" 'PR_REVIEW_PROXY_USER=pr-review-proxy' "proxy user missing from cron"
+
+for bad_line in \
+    'PR_REVIEW_SANDBOX_USER=Bad;User' \
+    'PR_REVIEW_PROXY_ENABLED=2' \
+    'PR_REVIEW_PROXY_USER=BadUser'; do
+    cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env"
+    printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\n%s\n' "$bad_line" >>"$install_dir/hosts/codex.env"
+    if "$install_dir/install.sh" --role codex --print-crontab >"$test_dir/invalid-sb.out" 2>"$test_dir/invalid-sb.err"; then
+        fail "installer accepted invalid sandbox/proxy setting: $bad_line"
+    fi
+    [[ ! -s "$test_dir/invalid-sb.out" ]] || fail "installer rendered output for invalid setting: $bad_line"
+done
+
+# PR_REVIEW_SANDBOX_USER without PR_REVIEW_WRAPPER_SUBMIT=1 must be rejected.
+cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env"
+printf '\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\n' >>"$install_dir/hosts/codex.env"
+if "$install_dir/install.sh" --role codex --print-crontab >/dev/null 2>"$test_dir/sb-nowrap.err"; then
+    fail "installer accepted PR_REVIEW_SANDBOX_USER without PR_REVIEW_WRAPPER_SUBMIT=1"
+fi
+grep -Fq PR_REVIEW_WRAPPER_SUBMIT "$test_dir/sb-nowrap.err" || fail "missing wrapper requirement diagnostic for sandbox user"
+
+cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env"
 printf '\nPR_REVIEW_WRAPPER_SUBMIT=2\n' >>"$install_dir/hosts/codex.env"
 if "$install_dir/install.sh" --role codex --print-crontab >"$test_dir/invalid-wrapper.out" 2>"$test_dir/invalid-wrapper.err"; then
     fail "installer accepted invalid wrapper mode"
