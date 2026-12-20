@@ -33,6 +33,11 @@ cat >"$stub_bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Check that PR_SHEPHERD_WEBHOOK_SECRET is never leaked into gh or curl child environments.
+if [[ -n "${PR_SHEPHERD_WEBHOOK_SECRET:-}" ]]; then
+    printf 'SECRET_LEAKED_TO_GH\n' >&2
+    exit 99
+fi
 printf '%s\n' "$*" >>"$GH_LOG"
 
 apply_jq() {
@@ -155,6 +160,10 @@ if [[ "${1:-}" == "api" ]]; then
         esac
     done
     if [[ "$method" != "GET" ]]; then
+        if [[ "${GH_FAIL_COMMENTS:-0}" == "1" && "$endpoint" == */comments ]]; then
+            printf 'simulated comment POST failure\n' >&2
+            exit 1
+        fi
         printf '%s %s %s\n' "$method" "$endpoint" "${body_args[*]:-}" >>"$GH_MUTATIONS"
         printf '{}\n'
         exit 0
@@ -210,6 +219,10 @@ cat >"$stub_bin/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -n "${PR_SHEPHERD_WEBHOOK_SECRET:-}" ]]; then
+    printf 'SECRET_LEAKED_TO_CURL\n' >&2
+    exit 99
+fi
 printf '%s\n' "$*" >>"$CURL_ARGV_LOG"
 sig_hdr=""
 body_path=""
@@ -486,7 +499,8 @@ new_case bot_authored
 cat >"$FIXTURE_DIR/search.json" <<'EOF'
 [{"number":53,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"larkbot-codex"},"isDraft":false}]
 EOF
-write_pr_fixture "thelarklanlabs__pr-review__53" "$SHA1" "CLEAN" "larkbot-codex" \
+# Realistic BLOCKED mergeStateStatus while bot-review-quorum awaits owner approval.
+write_pr_fixture "thelarklanlabs__pr-review__53" "$SHA1" "BLOCKED" "larkbot-codex" \
     '["bot-shepherd","bot-review"]' \
     '[{"__typename":"CheckRun","name":"verify","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true},{"__typename":"CheckRun","name":"bot-review-quorum","status":"COMPLETED","conclusion":"FAILURE","isRequired":true}]'
 cat >"$FIXTURE_DIR/reviews_thelarklanlabs__pr-review__53.json" <<EOF
@@ -831,23 +845,33 @@ EOF
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf 2>/dev/null
 assert_eq "$(curl_calls)" "0" "unset probe within 48h must stay deferred"
 
-# 11b: Online probe but probe_mismatch_until in future -> stays deferred.
+# 11b: Initial windows_resume dispatches, then agent writes probe_mismatch_until + last_tick_at;
+#      backoff blocks dispatch until expiry, then windows_resume fires AGAIN even with pf.last_fingerprint set!
 cat >"$CFG_FILE" <<'EOF'
 PR_SHEPHERD_WEBHOOK_URL="https://t3.example.invalid/webhook"
 PR_SHEPHERD_WEBHOOK_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 PR_SHEPHERD_HOME_OVEN_PROBE_CMD="true"
 EOF
 chmod 0600 "$CFG_FILE"
-cat >"$STATE_DIR/prs/thelarklanlabs__controller-yb__9.json" <<EOF
-{"schema_version":1,"repo":"thelarklanlabs/controller-yb","number":9,"probe_mismatch_until":"$future_iso","windows_verification":{"head_sha":"$SHA1","status":"deferred","deferred_since":"$recent_iso"}}
-EOF
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "0" "probe_mismatch_until backoff must block windows_resume"
+assert_eq "$(curl_calls)" "1" "initial online windows_resume must dispatch"
+assert_contains "$(<"$CURL_LAST_BODY")" '"windows_resume"' "missing initial windows_resume trigger"
 
-# 11c: Past probe_mismatch_until with probe online -> dispatches windows_resume!
+tick_after_iso=$(python3 - "$NOW_S" <<'PY'
+from datetime import datetime, timezone; import sys
+print(datetime.fromtimestamp(int(sys.argv[1]) + 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+PY
+)
+cat >"$STATE_DIR/prs/thelarklanlabs__controller-yb__9.json" <<EOF
+{"schema_version":1,"repo":"thelarklanlabs/controller-yb","number":9,"last_tick_at":"$tick_after_iso","last_tick_result":"deferred","probe_mismatch_until":"$future_iso","windows_verification":{"head_sha":"$SHA1","status":"deferred","deferred_since":"$recent_iso"}}
+EOF
+PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 300))" run_pf
+assert_eq "$(curl_calls)" "1" "probe_mismatch_until backoff must block windows_resume"
+
+# 11c: Past probe_mismatch_until with probe online AND pf.last_fingerprint persisted -> dispatches windows_resume again!
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 2000))" run_pf
-assert_eq "$(curl_calls)" "1" "online probe past backoff must dispatch windows_resume"
-assert_contains "$(<"$CURL_LAST_BODY")" '"windows_resume"' "missing windows_resume trigger"
+assert_eq "$(curl_calls)" "2" "online probe past backoff must re-dispatch windows_resume despite persisted last_fingerprint"
+assert_contains "$(<"$CURL_LAST_BODY")" '"windows_resume"' "missing post-backoff windows_resume trigger"
 
 # 11d: Batch cap PR_SHEPHERD_MAX_PRS_PER_TICK=3 caps 4 actionable PRs to 3.
 new_case max_prs_cap
@@ -865,5 +889,150 @@ done
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
 assert_eq "$(curl_calls)" "1" "expected 1 batched webhook call"
 assert_eq "$(jq '.targets | length' "$CURL_LAST_BODY")" "3" "batch must be capped at PR_SHEPHERD_MAX_PRS_PER_TICK=3"
+
+# ==============================================================================
+# Case 12: Round 1 regression tests:
+#   12a: Oversized reviews payload (>150 KiB) does not fail with E2BIG Argument list too long
+#   12b: Live GraphQL opt-out (bot-shepherd removed after search index) skips with 0 mutations
+#   12c: Crash-safe handoff comment retry when comment POST fails after needs-human label write
+#   12d: Same-head needs-human removal clears last_fingerprint and re-dispatches immediately
+#   12e: Superseded CHANGES_REQUESTED on SHA1 when head is SHA2 does not prematurely wake LLM
+#   12f: Probe runs once per tick across multiple deferred controller-* PRs and does not steal stdin or see secret
+# ==============================================================================
+new_case regressions
+# 12a: >150 KiB reviews payload
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[{"number":80,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__80" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+python3 - "$FIXTURE_DIR/reviews_thelarklanlabs__pr-review__80.json" "$SHA1" <<'PY'
+import json, sys
+from pathlib import Path
+body = "X" * 8000
+revs = [
+    {"id": i, "user": {"login": "larkbot-codex"}, "state": "COMMENTED", "commit_id": sys.argv[2], "submitted_at": f"2026-12-20T10:{i:02d}:00Z", "body": body}
+    for i in range(1, 25)
+]
+raw = json.dumps(revs)
+assert len(raw) > 150000
+Path(sys.argv[1]).write_text(raw, encoding="utf-8")
+PY
+PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
+assert_eq "$(curl_calls)" "1" ">150 KiB reviews payload must not fail with E2BIG"
+
+# 12b: Stale search returns PR whose live GraphQL labels lack bot-shepherd -> 0 mutations, 0 curl.
+new_case live_optout
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[{"number":81,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__81" "$SHA1" "BEHIND" "thelarklan" '[]' '[]'
+PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf 2>/dev/null
+assert_eq "$(curl_calls)" "0" "live opt-out PR must not dispatch"
+assert_eq "$(wc -l <"$GH_MUTATIONS" | tr -d '[:space:]')" "0" "live opt-out PR must not mutate GitHub"
+
+# 12c: Comment POST fails after needs-human label write -> next poll posts comment and dispatches pending_handoff.
+new_case handoff_retry
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[{"number":82,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"larkbot-codex"},"isDraft":false}]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__82" "$SHA1" "BLOCKED" "larkbot-codex" \
+    '["bot-shepherd","bot-review"]' \
+    '[{"__typename":"CheckRun","name":"verify","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true},{"__typename":"CheckRun","name":"bot-review-quorum","status":"COMPLETED","conclusion":"FAILURE","isRequired":true}]'
+cat >"$FIXTURE_DIR/events_thelarklanlabs__pr-review__82.json" <<'EOF'
+[{"event":"labeled","label":{"name":"bot-shepherd"},"actor":{"login":"thelarklan"}}]
+EOF
+cat >"$FIXTURE_DIR/reviews_thelarklanlabs__pr-review__82.json" <<EOF
+[
+  {"id":1,"user":{"login":"larkbot-claude"},"state":"APPROVED","commit_id":"$SHA1","submitted_at":"2026-12-20T10:01:00Z"},
+  {"id":2,"user":{"login":"larkbot-gemini"},"state":"APPROVED","commit_id":"$SHA1","submitted_at":"2026-12-20T10:02:00Z"}
+]
+EOF
+rc=0
+GH_FAIL_COMMENTS=1 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf >/dev/null 2>&1 || rc=$?
+(( rc != 0 )) || fail "expected nonzero exit on failed handoff comment POST"
+assert_contains "$(<"$GH_MUTATIONS")" "labels[]=needs-human" "label write should have occurred before failure"
+assert_eq "$(jq -r '.preflight_handoff_sha' "$STATE_DIR/preflight/thelarklanlabs__pr-review__82.json")" "$SHA1" "handoff sha must be persisted before label write"
+assert_eq "$(jq -r '.preflight_handoff_comment_posted' "$STATE_DIR/preflight/thelarklanlabs__pr-review__82.json")" "false" "comment_posted must stay false on failure"
+
+# Next poll: needs-human is now on the PR; preflight must NOT skip, must post missing comment, and must dispatch pending_handoff.
+: >"$GH_MUTATIONS"
+write_pr_fixture "thelarklanlabs__pr-review__82" "$SHA1" "BLOCKED" "larkbot-codex" \
+    '["bot-shepherd","bot-review","needs-human"]' \
+    '[{"__typename":"CheckRun","name":"verify","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true},{"__typename":"CheckRun","name":"bot-review-quorum","status":"COMPLETED","conclusion":"FAILURE","isRequired":true}]'
+PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 300))" run_pf
+assert_contains "$(<"$GH_MUTATIONS")" "POST /repos/thelarklanlabs/pr-review/issues/82/comments" "retry poll must post missing handoff comment"
+assert_eq "$(curl_calls)" "1" "retry poll must dispatch pending_handoff"
+assert_eq "$(jq -r '.preflight_handoff_comment_posted' "$STATE_DIR/preflight/thelarklanlabs__pr-review__82.json")" "true" "comment_posted should now be true"
+
+# 12d: Same-head needs-human removal with persisted pf.last_fingerprint immediately re-dispatches!
+new_case same_head_reentry
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[{"number":83,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__83" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
+assert_eq "$(curl_calls)" "1" "initial dispatch failed"
+# Simulate escalation completed on SHA1 with last_tick_at >= last_dispatched_at, then owner removes needs-human on same SHA1.
+cat >"$STATE_DIR/prs/thelarklanlabs__pr-review__83.json" <<EOF
+{"schema_version":1,"repo":"thelarklanlabs/pr-review","number":83,"status":"needs_human","round_count":3,"last_tick_at":"$tick_after_iso","last_tick_result":"escalated","no_progress_count":0}
+EOF
+PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 300))" run_pf
+assert_eq "$(curl_calls)" "2" "same-head needs-human removal must clear last_fingerprint and re-dispatch"
+
+# 12e: Superseded CHANGES_REQUESTED on SHA1 when head is SHA2 must NOT prematurely wake LLM.
+new_case superseded_cr
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[{"number":84,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__84" "$SHA2" "BLOCKED" "thelarklan" '["bot-shepherd","bot-review"]' \
+    '[{"__typename":"CheckRun","name":"verify","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true},{"__typename":"CheckRun","name":"bot-review-quorum","status":"COMPLETED","conclusion":"FAILURE","isRequired":true}]'
+cat >"$FIXTURE_DIR/reviews_thelarklanlabs__pr-review__84.json" <<EOF
+[{"id":1,"user":{"login":"larkbot-codex"},"state":"CHANGES_REQUESTED","commit_id":"$SHA1","submitted_at":"2026-12-20T10:00:00Z"}]
+EOF
+PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
+assert_eq "$(curl_calls)" "0" "superseded CHANGES_REQUESTED on old SHA1 must not prematurely wake LLM on SHA2"
+
+# 12f: Probe runs once per tick across 2 deferred controller-* PRs, does not steal stdin, and sees no webhook secret.
+new_case probe_once_and_stdin
+probe_log="$CASE_DIR/probe.log"
+probe_script="$CASE_DIR/probe.sh"
+cat >"$probe_script" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "\${PR_SHEPHERD_WEBHOOK_SECRET:-}" ]]; then
+    exit 99
+fi
+cat >/dev/null
+printf 'hit\n' >>"$probe_log"
+EOF
+chmod 0755 "$probe_script"
+cat >"$CFG_FILE" <<EOF
+PR_SHEPHERD_WEBHOOK_URL="https://t3.example.invalid/webhook"
+PR_SHEPHERD_WEBHOOK_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+PR_SHEPHERD_HOME_OVEN_PROBE_CMD="$probe_script"
+EOF
+chmod 0600 "$CFG_FILE"
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[
+  {"number":10,"repository":{"nameWithOwner":"thelarklanlabs/controller-bags"},"author":{"login":"thelarklan"},"isDraft":false},
+  {"number":11,"repository":{"nameWithOwner":"thelarklanlabs/controller-quests"},"author":{"login":"thelarklan"},"isDraft":false}
+]
+EOF
+write_pr_fixture "thelarklanlabs__controller-bags__10" "$SHA1" "CLEAN" "thelarklan" '["bot-shepherd","bot-review"]' \
+    '[{"__typename":"StatusContext","context":"shepherd/windows-verify","state":"PENDING","isRequired":false}]' \
+    "thelarklanlabs/controller-bags" "thelarklanlabs/controller-bags"
+write_pr_fixture "thelarklanlabs__controller-quests__11" "$SHA1" "CLEAN" "thelarklan" '["bot-shepherd","bot-review"]' \
+    '[{"__typename":"StatusContext","context":"shepherd/windows-verify","state":"PENDING","isRequired":false}]' \
+    "thelarklanlabs/controller-quests" "thelarklanlabs/controller-quests"
+cat >"$STATE_DIR/prs/thelarklanlabs__controller-bags__10.json" <<EOF
+{"schema_version":1,"repo":"thelarklanlabs/controller-bags","number":10,"windows_verification":{"head_sha":"$SHA1","status":"deferred","deferred_since":"$recent_iso"}}
+EOF
+cat >"$STATE_DIR/prs/thelarklanlabs__controller-quests__11.json" <<EOF
+{"schema_version":1,"repo":"thelarklanlabs/controller-quests","number":11,"windows_verification":{"head_sha":"$SHA1","status":"deferred","deferred_since":"$recent_iso"}}
+EOF
+PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
+assert_eq "$(curl_calls)" "1" "both deferred controller PRs should dispatch in one batch"
+assert_eq "$(jq '.targets | length' "$CURL_LAST_BODY")" "2" "probe must not steal stdin of second PR"
+assert_eq "$(wc -l <"$probe_log" | tr -d '[:space:]')" "1" "home-oven probe must execute only once per tick"
 
 printf 'pr_shepherd_preflight_test.sh: all tests passed\n'

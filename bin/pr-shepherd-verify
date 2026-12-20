@@ -144,7 +144,7 @@ remove_temp_refs() {
     fi
 }
 
-# shellcheck disable=SC2329 # Invoked via trap EXIT.
+# shellcheck disable=SC2317,SC2329 # Invoked via trap EXIT (SC2317 on ShellCheck 0.9, SC2329 on 0.10+).
 cleanup() {
     remove_temp_refs
     if [[ -n "$item_dir" && -d "$item_dir" ]]; then

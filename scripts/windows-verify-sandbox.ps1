@@ -51,7 +51,7 @@ function Write-ResultJson {
     param(
         [string]$Sha,
         [string]$Status,
-        [int]$ExitCode,
+        [int64]$ExitCode,
         [string]$Summary
     )
     $obj = [ordered]@{
@@ -100,42 +100,48 @@ function Test-SandboxIsolation {
     }
     $userSid = $localUser.SID.Value
 
-    $admins = Get-LocalGroupMember -Group "Administrators" -ErrorAction Stop
-    foreach ($member in $admins) {
-        if ($member.SID.Value -eq $userSid) {
-            throw "Sandbox user '$UserName' must not be a member of Administrators"
+    foreach ($privGroup in @("Administrators", "Backup Operators")) {
+        $members = Get-LocalGroupMember -Group $privGroup -ErrorAction SilentlyContinue
+        foreach ($member in $members) {
+            if ($member.SID.Value -eq $userSid) {
+                throw "Sandbox user '$UserName' must not be a member of $privGroup"
+            }
         }
     }
 
+    # Require an explicit inherited Deny ACE for SandboxUser covering ReadData/ListDirectory on the maintainer
+    # profile and all child folders/files. NTFS evaluates explicit Deny before any Allow regardless of groups.
     if (-not [string]::IsNullOrWhiteSpace($ProfilePath) -and (Test-Path -LiteralPath $ProfilePath)) {
         $acl = Get-Acl -LiteralPath $ProfilePath
-        $hasDeny = $false
-        $hasAllow = $false
+        $readMask = [int][System.Security.AccessControl.FileSystemRights]::ReadData
+        $inheritMask = [int]([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+        $hasReadDeny = $false
         foreach ($rule in $acl.Access) {
             $id = $rule.IdentityReference.Value
             if ($id -like "*\$UserName" -or $id -eq $UserName -or $id -eq $userSid) {
                 if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny) {
-                    $hasDeny = $true
-                } else {
-                    $hasAllow = $true
-                }
-            } elseif ($id -eq "BUILTIN\Users" -or $id -eq "Everyone" -or $id -eq "NT AUTHORITY\Authenticated Users") {
-                if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {
-                    $hasAllow = $true
+                    $rightsInt = [int]$rule.FileSystemRights
+                    $inhInt = [int]$rule.InheritanceFlags
+                    $noProp = ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::NoPropagateInherit) -ne 0
+                    if (($rightsInt -band $readMask) -eq $readMask -and ($inhInt -band $inheritMask) -eq $inheritMask -and -not $noProp) {
+                        $hasReadDeny = $true
+                    }
                 }
             }
         }
-        if ($hasAllow -and -not $hasDeny) {
-            throw "Sandbox user '$UserName' (or broad Users/Everyone group) has allow ACE on maintainer profile '$ProfilePath' without explicit Deny"
+        if (-not $hasReadDeny) {
+            throw "Maintainer profile '$ProfilePath' lacks an explicit inherited Read Deny ACE (OI)(CI) for sandbox user '$UserName'"
         }
     }
 
-    $fwRule = Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue
+    # Verify effective active-store outbound firewall block rule covers every active network profile
+    # and Windows Firewall is enabled on every active profile.
+    $fwRule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $RuleName -ErrorAction SilentlyContinue
     if ($null -eq $fwRule) {
-        $fwRule = Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue
+        $fwRule = Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName $RuleName -ErrorAction SilentlyContinue
     }
     if ($null -eq $fwRule) {
-        throw "Outbound Windows Firewall block rule '$RuleName' is missing"
+        throw "Effective ActiveStore outbound Windows Firewall block rule '$RuleName' is missing"
     }
     if ($fwRule.Enabled -ne "True" -or $fwRule.Direction -ne "Outbound" -or $fwRule.Action -ne "Block") {
         throw "Firewall rule '$RuleName' must be enabled, Outbound, and Block"
@@ -143,6 +149,27 @@ function Test-SandboxIsolation {
     $secFilter = $fwRule | Get-NetFirewallSecurityFilter -ErrorAction Stop
     if ([string]::IsNullOrWhiteSpace($secFilter.LocalUser) -or ($secFilter.LocalUser -notlike "*$userSid*")) {
         throw "Firewall rule '$RuleName' does not bind LocalUser to SID $userSid"
+    }
+
+    $activeProfiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
+        switch ($_.NetworkCategory.ToString()) {
+            "DomainAuthenticated" { "Domain" }
+            "Private"             { "Private" }
+            "Public"              { "Public" }
+        }
+    } | Where-Object { $_ } | Select-Object -Unique)
+    if ($activeProfiles.Count -eq 0) {
+        $activeProfiles = @("Domain", "Private", "Public")
+    }
+    $ruleProfileText = $fwRule.Profile.ToString()
+    foreach ($prof in $activeProfiles) {
+        $fwProf = Get-NetFirewallProfile -Name $prof -ErrorAction Stop
+        if (-not $fwProf.Enabled) {
+            throw "Windows Firewall profile '$prof' is disabled"
+        }
+        if ($ruleProfileText -ne "Any" -and ($ruleProfileText -notmatch "\b$prof\b")) {
+            throw "Firewall rule '$RuleName' (Profile=$ruleProfileText) does not cover active profile '$prof'"
+        }
     }
 
     return $userSid
@@ -187,8 +214,11 @@ try {
 
     # Grant read/execute on staging repo and modify on writable per-run tmp directory.
     & icacls $runRoot /grant "${SandboxUser}:(OI)(CI)(RX)" /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $runRoot (exit $LASTEXITCODE)" }
     & icacls $repoDir /grant "${SandboxUser}:(OI)(CI)(RX)" /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $repoDir (exit $LASTEXITCODE)" }
     & icacls $tmpDir /grant "${SandboxUser}:(OI)(CI)(M)" /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $tmpDir (exit $LASTEXITCODE)" }
 
     # Step 3: Execute mapped test command strictly as SandboxUser via a one-shot scheduled task.
     $cmdParts = $RepoCommandMap[$Repo]
@@ -211,6 +241,7 @@ try {
 & {
     `$ErrorActionPreference = 'Stop'
     foreach (`$secret in @('$ghHostsEsc', '$sshDirEsc')) {
+        `$readable = `$false
         try {
             Get-Item -LiteralPath `$secret -ErrorAction Stop | Out-Null
             if (Test-Path -LiteralPath `$secret -PathType Leaf) {
@@ -218,28 +249,34 @@ try {
             } else {
                 Get-ChildItem -LiteralPath `$secret -ErrorAction Stop | Out-Null
             }
-            Write-Error "ISOLATION_BREACH: readable `$secret"
-            exit 11
+            `$readable = `$true
         } catch {
             # Expected access denied or path hidden.
         }
+        if (`$readable) {
+            [Console]::Error.WriteLine("ISOLATION_BREACH: readable `$secret")
+            exit 11
+        }
     }
+    `$connected = `$false
     try {
         `$client = New-Object System.Net.Sockets.TcpClient
         `$iar = `$client.BeginConnect('1.1.1.1', 443, `$null, `$null)
         if (`$iar.AsyncWaitHandle.WaitOne(2000, `$false) -and `$client.Connected) {
-            `$client.Close()
-            Write-Error 'EGRESS_BREACH: reached 1.1.1.1:443'
-            exit 12
+            `$connected = `$true
         }
         `$client.Close()
     } catch {
         # Expected blocked by firewall.
     }
+    if (`$connected) {
+        [Console]::Error.WriteLine('EGRESS_BREACH: reached 1.1.1.1:443')
+        exit 12
+    }
     `$tmpProbe = Join-Path `$env:TEMP 'write-check.tmp'
     Set-Content -LiteralPath `$tmpProbe -Value 'ok' -Encoding UTF8
     if (-not (Test-Path -LiteralPath '$addonsEsc')) {
-        Write-Error 'ADDONS_UNREADABLE'
+        [Console]::Error.WriteLine('ADDONS_UNREADABLE')
         exit 13
     }
     Get-ChildItem -LiteralPath '$addonsEsc' -ErrorAction Stop | Select-Object -First 1 | Out-Null
@@ -268,38 +305,45 @@ exit `$LASTEXITCODE
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds $TimeoutSeconds)
 
     Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-    $beforeRun = (Get-ScheduledTaskInfo -TaskName $taskName).LastRunTime
+    $beforeInfo = Get-ScheduledTaskInfo -TaskName $taskName
+    $beforeRun = $beforeInfo.LastRunTime
     Start-ScheduledTask -TaskName $taskName
 
     # Wait briefly for task launch before checking completion to avoid the Ready->Running race.
     $startDeadline = (Get-Date).AddSeconds(15)
+    $started = $false
     while ((Get-Date) -lt $startDeadline) {
-        $st = (Get-ScheduledTask -TaskName $taskName).State
+        $taskObj = Get-ScheduledTask -TaskName $taskName
         $ti = Get-ScheduledTaskInfo -TaskName $taskName
-        if ($st -eq "Running" -or $ti.LastRunTime -gt $beforeRun) {
+        if ($taskObj.State.ToString() -eq "Running" -or ($null -ne $ti.LastRunTime -and $ti.LastRunTime -gt $beforeRun)) {
+            $started = $true
             break
         }
         Start-Sleep -Milliseconds 100
     }
+    if (-not $started) {
+        throw "Scheduled task '$taskName' did not transition to Running within 15s"
+    }
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds + 15)
     while ((Get-Date) -lt $deadline) {
-        $info = Get-ScheduledTask -TaskName $taskName
-        if ($info.State -ne "Running") {
+        $taskObj = Get-ScheduledTask -TaskName $taskName
+        if ($taskObj.State.ToString() -ne "Running") {
             break
         }
         Start-Sleep -Milliseconds 500
     }
 
     $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
-    $taskState = (Get-ScheduledTask -TaskName $taskName).State
+    $taskState = (Get-ScheduledTask -TaskName $taskName).State.ToString()
     if ($taskState -eq "Running") {
         Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         Write-ResultJson -Sha $HeadSha -Status "fail" -ExitCode 124 -Summary "Windows sandbox verification timed out after ${TimeoutSeconds}s"
         exit 124
     }
 
-    $exitCode = [int]$taskInfo.LastTaskResult
+    # Cast UInt32 HRESULT/exit code via [uint32] -> [int64] to avoid OverflowException for >= 0x80000000.
+    $exitCode = [int64]([uint32]$taskInfo.LastTaskResult)
     $summaryLines = @()
     if (Test-Path -LiteralPath $stdoutFile) {
         $summaryLines += (Get-Content -LiteralPath $stdoutFile -Tail 10 -ErrorAction SilentlyContinue)
@@ -312,7 +356,8 @@ exit `$LASTEXITCODE
         $summary = $summary.Substring(0, 397) + "..."
     }
     if ([string]::IsNullOrWhiteSpace($summary)) {
-        $summary = if ($exitCode -eq 0) { "Windows verification passed" } else { "Windows verification failed (exit $exitCode)" }
+        $hexCode = ("0x{0:X8}" -f $exitCode)
+        $summary = if ($exitCode -eq 0) { "Windows verification passed" } else { "Windows verification failed (exit $exitCode / $hexCode)" }
     }
 
     if ($exitCode -eq 0) {
@@ -322,6 +367,9 @@ exit `$LASTEXITCODE
         Write-ResultJson -Sha $HeadSha -Status "fail" -ExitCode $exitCode -Summary $summary
         exit 1
     }
+} catch {
+    Write-ResultJson -Sha $HeadSha -Status "sandbox_error" -ExitCode 2 -Summary "Windows sandbox execution error: $($_.Exception.Message)"
+    exit 2
 } finally {
     # Step 4: Always remove scheduled task and staging directory.
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue

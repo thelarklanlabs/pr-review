@@ -205,7 +205,8 @@ if ! _pr_common_check_mode "$PR_SHEPHERD_CONFIG_FILE"; then
     fail_closed "invalid private config file: $PR_SHEPHERD_CONFIG_FILE"
 fi
 load_private_config "$PR_SHEPHERD_CONFIG_FILE"
-export PR_SHEPHERD_WEBHOOK_SECRET="${PR_SHEPHERD_WEBHOOK_SECRET:-}"
+webhook_secret="${PR_SHEPHERD_WEBHOOK_SECRET:-}"
+unset PR_SHEPHERD_WEBHOOK_SECRET
 PR_SHEPHERD_WEBHOOK_URL="${PR_SHEPHERD_WEBHOOK_URL:-}"
 PR_SHEPHERD_HOME_OVEN_PROBE_CMD="${PR_SHEPHERD_HOME_OVEN_PROBE_CMD:-}"
 
@@ -529,22 +530,19 @@ probe_ran=0
 probe_online="false"
 probe_home_oven() {
     if (( probe_ran == 1 )); then
-        printf '%s\n' "$probe_online"
         return 0
     fi
     probe_ran=1
     if [[ -z "$PR_SHEPHERD_HOME_OVEN_PROBE_CMD" ]]; then
         printf 'pr-shepherd-preflight: warning: PR_SHEPHERD_HOME_OVEN_PROBE_CMD is unset; deferred Windows checks stay deferred\n' >&2
         probe_online="false"
-        printf 'false\n'
         return 0
     fi
-    if timeout --kill-after=5s 15s bash -c "$PR_SHEPHERD_HOME_OVEN_PROBE_CMD" >/dev/null 2>&1; then
+    if timeout --kill-after=5s 15s bash -c "$PR_SHEPHERD_HOME_OVEN_PROBE_CMD" </dev/null >/dev/null 2>&1; then
         probe_online="true"
     else
         probe_online="false"
     fi
-    printf '%s\n' "$probe_online"
 }
 
 checked=0
@@ -577,18 +575,33 @@ while IFS=$'\t' read -r repo number author is_draft; do
 
     checked=$((checked + 1))
 
-    # Step 5: Inspect candidate PR.
-    if ! pr_meta=$(fetch_pr_metadata "$repo" "$number"); then
+    # Step 5: Inspect candidate PR (write large JSON payloads to temp files to avoid E2BIG argv limits).
+    pr_meta_file="$tmp_dir/${key}.pr_meta.json"
+    reviews_file="$tmp_dir/${key}.reviews.json"
+    threads_file="$tmp_dir/${key}.threads.json"
+    prs_tmp_file="$tmp_dir/${key}.prs_state.json"
+    pf_tmp_file="$tmp_dir/${key}.pf_state.json"
+
+    if ! fetch_pr_metadata "$repo" "$number" </dev/null >"$pr_meta_file"; then
         fail_closed "failed to fetch GraphQL metadata for $repo#$number" "$checked" "$resolved_threads_total"
     fi
 
-    head_sha=$(jq -r '.headRefOid // ""' <<<"$pr_meta")
-    base_ref=$(jq -r '.baseRefName // ""' <<<"$pr_meta")
-    merge_state=$(jq -r '.mergeStateStatus // ""' <<<"$pr_meta")
-    head_repo=$(jq -r '.headRepository.nameWithOwner // ""' <<<"$pr_meta")
-    base_repo=$(jq -r '.baseRepository.nameWithOwner // ""' <<<"$pr_meta")
-    auto_merge_set=$(jq -r 'if .autoMergeRequest != null then "1" else "0" end' <<<"$pr_meta")
-    pr_author=$(jq -r '.author.login // ""' <<<"$pr_meta")
+    # Defense-in-depth: recheck live GraphQL labels to confirm opt-in label was not removed after search indexing.
+    has_live_optin=$(jq -r --arg lbl "$PR_SHEPHERD_LABEL" '
+        ([.labels.nodes[]?.name | ascii_downcase] | index($lbl | ascii_downcase)) != null
+    ' "$pr_meta_file")
+    if [[ "$has_live_optin" != "true" ]]; then
+        printf 'pr-shepherd-preflight: skipping %s#%s (live %s label removed)\n' "$repo" "$number" "$PR_SHEPHERD_LABEL" >&2
+        continue
+    fi
+
+    head_sha=$(jq -r '.headRefOid // ""' "$pr_meta_file")
+    base_ref=$(jq -r '.baseRefName // ""' "$pr_meta_file")
+    merge_state=$(jq -r '.mergeStateStatus // ""' "$pr_meta_file")
+    head_repo=$(jq -r '.headRepository.nameWithOwner // ""' "$pr_meta_file")
+    base_repo=$(jq -r '.baseRepository.nameWithOwner // ""' "$pr_meta_file")
+    auto_merge_set=$(jq -r 'if .autoMergeRequest != null then "1" else "0" end' "$pr_meta_file")
+    pr_author=$(jq -r '.author.login // ""' "$pr_meta_file")
 
     if [[ -z "$head_repo" || "${head_repo,,}" != "${base_repo,,}" ]]; then
         printf 'pr-shepherd-preflight: warning: skipping fork PR %s#%s (%s -> %s)\n' "$repo" "$number" "$head_repo" "$base_repo" >&2
@@ -596,16 +609,16 @@ while IFS=$'\t' read -r repo number author is_draft; do
     fi
 
     if csv_contains "$PR_SHEPHERD_BOTS" "$pr_author"; then
-        if ! owner_applied_shepherd_label "$repo" "$number"; then
+        if ! owner_applied_shepherd_label "$repo" "$number" </dev/null; then
             printf 'pr-shepherd-preflight: warning: skipping bot-authored PR %s#%s not labeled by %s\n' "$repo" "$number" "$PR_SHEPHERD_ACCOUNT" >&2
             continue
         fi
     fi
 
-    if ! reviews_json=$(_pr_common_timeout_gh api --paginate "/repos/$repo/pulls/$number/reviews?per_page=100"); then
+    if ! _pr_common_timeout_gh api --paginate "/repos/$repo/pulls/$number/reviews?per_page=100" </dev/null >"$reviews_file"; then
         fail_closed "failed to fetch reviews for $repo#$number" "$checked" "$resolved_threads_total"
     fi
-    if ! threads_json=$(_pr_common_review_threads_graphql "$repo" "$number"); then
+    if ! _pr_common_review_threads_graphql "$repo" "$number" </dev/null >"$threads_file"; then
         fail_closed "failed to fetch review threads for $repo#$number" "$checked" "$resolved_threads_total"
     fi
 
@@ -622,26 +635,29 @@ while IFS=$'\t' read -r repo number author is_draft; do
         overall_state="WARN"
         pf_state='{}'
     fi
+    printf '%s\n' "$prs_state" >"$prs_tmp_file"
+    printf '%s\n' "$pf_state" >"$pf_tmp_file"
 
     is_controller=0
     if [[ "$repo_name" == controller-* ]]; then
         is_controller=1
     fi
 
-    # Extract normalized labels, reviews, checks, and window state via Python for clarity.
+    # Extract normalized labels, reviews, checks, and window state via Python reading temp files.
     eval_file="$tmp_dir/${key}.eval.json"
-    python3 - "$pr_meta" "$reviews_json" "$threads_json" "$prs_state" "$pf_state" \
+    python3 - "$pr_meta_file" "$reviews_file" "$threads_file" "$prs_tmp_file" "$pf_tmp_file" \
         "$PR_SHEPHERD_BOTS" "$PR_SHEPHERD_ACCOUNT" \
         "$PR_SHEPHERD_REVIEW_LABEL" "$PR_SHEPHERD_READY_LABEL" "$PR_SHEPHERD_ESCALATE_LABEL" \
         "$is_controller" >"$eval_file" <<'PY'
 import json
+from pathlib import Path
 import sys
 
-pr_meta = json.loads(sys.argv[1])
-raw_reviews_text = sys.argv[2]
-threads = json.loads(sys.argv[3])
-prs_state = json.loads(sys.argv[4])
-pf_state = json.loads(sys.argv[5])
+pr_meta = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+raw_reviews_text = Path(sys.argv[2]).read_text(encoding="utf-8")
+threads = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+prs_state = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))
+pf_state = json.loads(Path(sys.argv[5]).read_text(encoding="utf-8"))
 bots = [b.strip().lower() for b in sys.argv[6].split(",") if b.strip()]
 account = sys.argv[7].strip().lower()
 review_label = sys.argv[8]
@@ -798,6 +814,7 @@ PY
     prs_handoff_tid=$(jq -r '.handoff_thread_id // ""' <<<"$prs_state")
     pf_handoff_sha=$(jq -r '.preflight_handoff_sha // ""' <<<"$pf_state")
     pf_handoff_reason=$(jq -r '.preflight_handoff_reason // ""' <<<"$pf_state")
+    pf_handoff_comment_posted=$(jq -r 'if .preflight_handoff_comment_posted == true then "true" else "false" end' <<<"$pf_state")
     pf_ready_sha=$(jq -r '.ready_head_sha // ""' <<<"$pf_state")
 
     # Step 6a: Re-entry after needs-human (MUST run before active needs-human skip).
@@ -810,7 +827,7 @@ PY
             if (( dry_run == 1 )); then
                 printf 'dry-run: DELETE label %s on %s#%s (owner approved)\n' "$PR_SHEPHERD_ESCALATE_LABEL" "$repo" "$number"
             else
-                _pr_common_timeout_gh api -X DELETE "/repos/$repo/issues/$number/labels/$PR_SHEPHERD_ESCALATE_LABEL" >/dev/null
+                _pr_common_timeout_gh api -X DELETE "/repos/$repo/issues/$number/labels/$PR_SHEPHERD_ESCALATE_LABEL" </dev/null >/dev/null
             fi
             has_escalate="false"
             jq --arg lbl "$PR_SHEPHERD_ESCALATE_LABEL" '.has_escalate_label = false | .labels |= map(select(ascii_downcase != ($lbl | ascii_downcase)))' "$eval_file" >"${eval_file}.next"
@@ -825,7 +842,8 @@ PY
                 prs_state=$(jq -c '.round_count = 0 | .base_merge_count = 0 | .no_progress_count = 0 | .no_progress_key = null | .handoff_thread_id = null | .pending_transition = null | .status = "active"' <<<"$prs_state")
                 write_atomic_file "$prs_file" "${prs_state}"$'\n'
             fi
-            pf_state=$(jq -c '.preflight_handoff_sha = null | .preflight_handoff_reason = null' <<<"$pf_state")
+            # Clear preflight dedupe fields too so same-head re-entry immediately re-dispatches.
+            pf_state=$(jq -c '.preflight_handoff_sha = null | .preflight_handoff_reason = null | .preflight_handoff_comment_posted = false | .last_fingerprint = null | .last_dispatched_at = null | .retry_epoch = 0' <<<"$pf_state")
             write_atomic_file "$pf_file" "${pf_state}"$'\n'
         fi
         prs_status="active"
@@ -833,6 +851,7 @@ PY
         prs_handoff_tid=""
         pf_handoff_sha=""
         pf_handoff_reason=""
+        pf_handoff_comment_posted="false"
     fi
 
     # Step 6b: Skip active needs-human (evaluated only after Step 6a).
@@ -848,7 +867,7 @@ PY
             printf 'dry-run: POST label %s on %s#%s\n' "$PR_SHEPHERD_REVIEW_LABEL" "$repo" "$number"
         else
             _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/labels" \
-                -f "labels[]=$PR_SHEPHERD_REVIEW_LABEL" >/dev/null
+                -f "labels[]=$PR_SHEPHERD_REVIEW_LABEL" </dev/null >/dev/null
         fi
         jq --arg lbl "$PR_SHEPHERD_REVIEW_LABEL" '.has_review_label = true | .labels = ((.labels + [$lbl]) | unique | sort)' "$eval_file" >"${eval_file}.next"
         mv -f -- "${eval_file}.next" "$eval_file"
@@ -872,12 +891,12 @@ PY
                 _pr_common_timeout_gh api -X POST "/repos/$repo/statuses/$head_sha" \
                     -f state="$target_win_state" \
                     -f context="shepherd/windows-verify" \
-                    -f description="$target_win_desc" >/dev/null
+                    -f description="$target_win_desc" </dev/null >/dev/null
             fi
         fi
 
         if [[ "$auto_merge_set" == "1" ]]; then
-            rules_json=$(_pr_common_timeout_gh api "/repos/$repo/rules/branches/$base_ref" 2>/dev/null || printf '[]')
+            rules_json=$(_pr_common_timeout_gh api "/repos/$repo/rules/branches/$base_ref" </dev/null 2>/dev/null || printf '[]')
             win_check_required=$(jq -r '
                 [ .[]? | select(.type == "required_status_checks")
                   | .parameters.required_status_checks[]?.context
@@ -885,16 +904,27 @@ PY
             ' <<<"$rules_json" 2>/dev/null || printf 'false')
             if [[ "$win_check_required" != "true" ]]; then
                 unsafe_automerge=1
-                if [[ "$pf_handoff_sha" != "$head_sha" || "$pf_handoff_reason" != "unsafe_controller_automerge" ]]; then
+                if [[ "$pf_handoff_sha" != "$head_sha" || "$pf_handoff_reason" != "unsafe_controller_automerge" || "$pf_handoff_comment_posted" != "true" ]]; then
                     if (( dry_run == 1 )); then
                         printf 'dry-run: escalate unsafe_controller_automerge on %s#%s\n' "$repo" "$number"
                     else
-                        _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/labels" \
-                            -f "labels[]=$PR_SHEPHERD_ESCALATE_LABEL" >/dev/null
-                        _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/comments" \
-                            -f body="🤖 [pr-shepherd] Auto-merge is enabled on \`$repo#$number\` while \`shepherd/windows-verify\` is not a required branch-protection check. Holding thread resolution and escalating for human review." >/dev/null
-                        pf_state=$(jq -c --arg sha "$head_sha" '.preflight_handoff_sha = $sha | .preflight_handoff_reason = "unsafe_controller_automerge"' <<<"$pf_state")
-                        write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                        # Persist handoff state BEFORE mutating labels so a crash/comment failure retries on next poll.
+                        if [[ "$pf_handoff_sha" != "$head_sha" || "$pf_handoff_reason" != "unsafe_controller_automerge" ]]; then
+                            pf_state=$(jq -c --arg sha "$head_sha" '.preflight_handoff_sha = $sha | .preflight_handoff_reason = "unsafe_controller_automerge" | .preflight_handoff_comment_posted = false' <<<"$pf_state")
+                            write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                            pf_handoff_comment_posted="false"
+                        fi
+                        if [[ "$has_escalate" != "true" ]]; then
+                            _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/labels" \
+                                -f "labels[]=$PR_SHEPHERD_ESCALATE_LABEL" </dev/null >/dev/null
+                        fi
+                        if [[ "$pf_handoff_comment_posted" != "true" ]]; then
+                            _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/comments" \
+                                -f body="🤖 [pr-shepherd] Auto-merge is enabled on \`$repo#$number\` while \`shepherd/windows-verify\` is not a required branch-protection check. Holding thread resolution and escalating for human review." </dev/null >/dev/null
+                            pf_state=$(jq -c '.preflight_handoff_comment_posted = true' <<<"$pf_state")
+                            write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                            pf_handoff_comment_posted="true"
+                        fi
                     fi
                     pf_handoff_sha="$head_sha"
                     pf_handoff_reason="unsafe_controller_automerge"
@@ -915,7 +945,7 @@ PY
             if (( dry_run == 1 )); then
                 printf 'dry-run: resolveReviewThread %s (%s) on %s#%s\n' "$tid" "$rbot" "$repo" "$number"
             else
-                resolve_review_thread "$tid"
+                resolve_review_thread "$tid" </dev/null
                 # Record pushback outcome if prs/<key>.json tracked this thread.
                 entry_id=$(jq -r --arg tkey "thread:${tid}" '
                     if (.pushbacks | type) == "object" then
@@ -938,9 +968,10 @@ PY
 
     if (( ${#resolved_ids[@]} > 0 )); then
         resolved_ids_json=$(printf '%s\n' "${resolved_ids[@]}" | jq -R . | jq -cs .)
-        threads_json=$(jq -c --argjson rids "$resolved_ids_json" '
+        jq -c --argjson rids "$resolved_ids_json" '
             map(if (.id as $id | $rids | index($id)) != null then .isResolved = true else . end)
-        ' <<<"$threads_json")
+        ' "$threads_file" >"${threads_file}.next"
+        mv -f -- "${threads_file}.next" "$threads_file"
     fi
 
     unresolved_remaining=$(($(jq -r '.unresolved_count' "$eval_file") - resolved_this_pr))
@@ -950,23 +981,40 @@ PY
     quorum_passed=$(jq -r '.quorum_passed' "$eval_file")
 
     # Step 6f: Bot-authored PR owner-approval handoff.
+    # On enrolled repos, bot-review-quorum is required and stays FAILURE until thelarklan approves,
+    # so GitHub reports mergeStateStatus=BLOCKED rather than CLEAN; allow any non-BEHIND/DIRTY/UNKNOWN state.
+    branch_up_to_date=0
+    if [[ -n "$merge_state" && "$merge_state" != "BEHIND" && "$merge_state" != "DIRTY" && "$merge_state" != "UNKNOWN" ]]; then
+        branch_up_to_date=1
+    fi
     if [[ "$pr_author_is_bot" == "true" && "$owner_approved" != "true" && "$unsafe_automerge" == "0" ]]; then
         peer_bots_approved=$(jq -r '
             .pr_author_lc as $author
             | [.bot_states | to_entries[] | select(.key != $author) | .value.exact_head_approved]
             | length > 0 and all
         ' "$eval_file")
-        if [[ "$peer_bots_approved" == "true" && "$non_quorum_all_pass" == "true" && "$unresolved_remaining" == "0" && "$merge_state" == "CLEAN" && "$win_passed" == "true" ]]; then
-            if [[ "$pf_handoff_sha" != "$head_sha" ]]; then
+        if [[ "$peer_bots_approved" == "true" && "$non_quorum_all_pass" == "true" && "$unresolved_remaining" == "0" && "$branch_up_to_date" == "1" && "$win_passed" == "true" ]]; then
+            if [[ "$pf_handoff_sha" != "$head_sha" || "$pf_handoff_reason" != "awaiting_owner_approval" || "$pf_handoff_comment_posted" != "true" ]]; then
                 if (( dry_run == 1 )); then
                     printf 'dry-run: awaiting_owner_approval handoff on %s#%s\n' "$repo" "$number"
                 else
-                    _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/labels" \
-                        -f "labels[]=$PR_SHEPHERD_ESCALATE_LABEL" >/dev/null
-                    _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/comments" \
-                        -f body="🤖 [pr-shepherd] Bot-authored PR ready for owner approval at \`${head_sha:0:7}\`: peer bots approved, required checks pass, and zero threads remain open." >/dev/null
-                    pf_state=$(jq -c --arg sha "$head_sha" '.preflight_handoff_sha = $sha | .preflight_handoff_reason = "awaiting_owner_approval"' <<<"$pf_state")
-                    write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                    # Persist handoff state BEFORE mutating labels so a crash/comment failure retries on next poll.
+                    if [[ "$pf_handoff_sha" != "$head_sha" || "$pf_handoff_reason" != "awaiting_owner_approval" ]]; then
+                        pf_state=$(jq -c --arg sha "$head_sha" '.preflight_handoff_sha = $sha | .preflight_handoff_reason = "awaiting_owner_approval" | .preflight_handoff_comment_posted = false' <<<"$pf_state")
+                        write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                        pf_handoff_comment_posted="false"
+                    fi
+                    if [[ "$has_escalate" != "true" ]]; then
+                        _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/labels" \
+                            -f "labels[]=$PR_SHEPHERD_ESCALATE_LABEL" </dev/null >/dev/null
+                    fi
+                    if [[ "$pf_handoff_comment_posted" != "true" ]]; then
+                        _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/comments" \
+                            -f body="🤖 [pr-shepherd] Bot-authored PR ready for owner approval at \`${head_sha:0:7}\`: peer bots approved, required checks pass, and zero threads remain open." </dev/null >/dev/null
+                        pf_state=$(jq -c '.preflight_handoff_comment_posted = true' <<<"$pf_state")
+                        write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                        pf_handoff_comment_posted="true"
+                    fi
                 fi
                 pf_handoff_sha="$head_sha"
                 pf_handoff_reason="awaiting_owner_approval"
@@ -990,7 +1038,7 @@ PY
         if (( dry_run == 1 )); then
             printf 'dry-run: DELETE stale label %s on %s#%s\n' "$PR_SHEPHERD_READY_LABEL" "$repo" "$number"
         else
-            _pr_common_timeout_gh api -X DELETE "/repos/$repo/issues/$number/labels/$PR_SHEPHERD_READY_LABEL" >/dev/null
+            _pr_common_timeout_gh api -X DELETE "/repos/$repo/issues/$number/labels/$PR_SHEPHERD_READY_LABEL" </dev/null >/dev/null
         fi
         has_ready="false"
         jq --arg lbl "$PR_SHEPHERD_READY_LABEL" '.has_ready_label = false | .labels |= map(select(ascii_downcase != ($lbl | ascii_downcase)))' "$eval_file" >"${eval_file}.next"
@@ -1002,9 +1050,9 @@ PY
             printf 'dry-run: POST label %s and summary comment on %s#%s\n' "$PR_SHEPHERD_READY_LABEL" "$repo" "$number"
         else
             _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/labels" \
-                -f "labels[]=$PR_SHEPHERD_READY_LABEL" >/dev/null
+                -f "labels[]=$PR_SHEPHERD_READY_LABEL" </dev/null >/dev/null
             _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/comments" \
-                -f body="🤖 [pr-shepherd] Ready to merge at \`${head_sha:0:7}\`: required checks, \`bot-review-quorum\`, and review thread resolution all passed." >/dev/null
+                -f body="🤖 [pr-shepherd] Ready to merge at \`${head_sha:0:7}\`: required checks, \`bot-review-quorum\`, and review thread resolution all passed." </dev/null >/dev/null
             pf_state=$(jq -c --arg sha "$head_sha" '.ready_head_sha = $sha | .ready_comment_posted = true' <<<"$pf_state")
             write_atomic_file "$pf_file" "${pf_state}"$'\n'
         fi
@@ -1041,11 +1089,16 @@ else:
 PY
 )
         if [[ "$needs_probe" == "1" ]]; then
-            win_probe_val=$(probe_home_oven)
+            probe_home_oven
+            win_probe_val="$probe_online"
         fi
     fi
 
-    decision_json=$(python3 - "$eval_file" "$threads_json" "$prs_state" "$pf_state" \
+    # Refresh temp state files after any Step 6 updates before calling Python.
+    printf '%s\n' "$prs_state" >"$prs_tmp_file"
+    printf '%s\n' "$pf_state" >"$pf_tmp_file"
+
+    decision_json=$(python3 - "$eval_file" "$threads_file" "$prs_tmp_file" "$pf_tmp_file" \
         "$merge_state" "$is_controller" "$win_probe_val" "$run_now_epoch" \
         "$PR_SHEPHERD_DEFER_MAX_HOURS" "$PR_SHEPHERD_RETRY_AFTER_MINUTES" \
         "$PR_SHEPHERD_MAX_DELIVERY_RETRIES" "$PR_SHEPHERD_NO_PROGRESS_RECHECK_MINUTES" \
@@ -1057,9 +1110,9 @@ from pathlib import Path
 import sys
 
 ev = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-threads = json.loads(sys.argv[2])
-prs = json.loads(sys.argv[3])
-pf = json.loads(sys.argv[4])
+threads = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+prs = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+pf = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))
 merge_state = (sys.argv[5] or "").upper()
 is_controller = sys.argv[6] == "1"
 win_probe_online = sys.argv[7] == "true"
@@ -1106,7 +1159,9 @@ for t in threads:
         has_new_bot_comment = True
 
 triggers = []
-if any(v["state"] == "CHANGES_REQUESTED" for v in bot_states.values()) or has_new_bot_comment:
+# Require exact-head CHANGES_REQUESTED so pushing a new fix commit does not prematurely wake
+# on a superseded prior-head review before bots finish re-reviewing the new head.
+if any(v["state"] == "CHANGES_REQUESTED" and v["commit_id"] == head_sha for v in bot_states.values()) or has_new_bot_comment:
     triggers.append("bot_changes_requested")
 if ev["non_quorum_req_failed"]:
     triggers.append("ci_failure")
@@ -1116,6 +1171,7 @@ elif merge_state == "DIRTY":
     triggers.append("branch_dirty")
 
 deferral_expired = False
+probe_mismatch_raw = prs.get("probe_mismatch_until") or ""
 if is_controller:
     wv = ev.get("win_ver") or {}
     if not wv or wv.get("head_sha") != head_sha:
@@ -1126,7 +1182,7 @@ if is_controller:
             deferral_expired = True
             triggers.append("windows_deferred_expired")
         else:
-            mismatch_until = parse_ts(prs.get("probe_mismatch_until"))
+            mismatch_until = parse_ts(probe_mismatch_raw)
             if win_probe_online and (mismatch_until is None or now_s >= mismatch_until):
                 triggers.append("windows_resume")
 
@@ -1163,6 +1219,7 @@ fp_obj = {
     "latest_bot_comment_id": latest_bot_comment_id,
     "non_quorum_check_conclusions": ev["non_quorum_checks"],
     "windows_probe_online": win_probe_online,
+    "probe_mismatch_until": probe_mismatch_raw,
     "sorted_triggers": sorted_triggers,
     "deferral_expired": deferral_expired,
     "pending_transition_kind": pending_transition_kind,
@@ -1274,11 +1331,11 @@ if (( dry_run == 1 )); then
     exit 0
 fi
 
-if [[ -z "$PR_SHEPHERD_WEBHOOK_URL" || -z "$PR_SHEPHERD_WEBHOOK_SECRET" ]]; then
+if [[ -z "$PR_SHEPHERD_WEBHOOK_URL" || -z "$webhook_secret" ]]; then
     fail_closed "PR_SHEPHERD_WEBHOOK_URL and PR_SHEPHERD_WEBHOOK_SECRET must be configured" "$checked" "$resolved_threads_total"
 fi
 
-sig=$(_pr_common_hmac_sha256_file "$payload_file")
+sig=$(PR_SHEPHERD_WEBHOOK_SECRET="$webhook_secret" _pr_common_hmac_sha256_file "$payload_file")
 
 # Exit nonzero on curl failure without updating preflight.status, daily-ticks, or fingerprints.
 "$curl_bin" --fail --silent --show-error --max-time 30 \
