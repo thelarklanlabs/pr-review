@@ -1834,6 +1834,14 @@ case "$RELIABILITY_PROVIDER_MODE" in
                 ;;
         esac
         ;;
+    wrapper-json-rate-limit)
+        printf '{"type":"result","is_error":true,"result":"You\x27ve hit your usage limit"}\n'
+        exit 1
+        ;;
+    wrapper-json-auth)
+        printf '{\n  "error": {\n    "message": "Failed to authenticate: token expired"\n  }\n}\n'
+        exit 1
+        ;;
     confirmed | diff-only)
         printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"+ token expired and invalid_jwt"}}'
         if [[ "$RELIABILITY_PROVIDER_MODE" == diff-only ]]; then exit 1; fi
@@ -2032,6 +2040,7 @@ EOF
         fail "unprefixed agy sign-in stderr unexpectedly succeeded"
     fi
     # shellcheck disable=SC2016 # Backticks are literal Markdown spans in alert output.
+    # shellcheck disable=SC2016
     grep -Fq 'Authentication diagnostic for `gemini`:' "$reliability_dir/alert.log" ||
         fail "unprefixed agy sign-in stderr did not trigger auth alert"
 }
@@ -2638,6 +2647,24 @@ wrapper_submission() {
         FAKE_PROVIDER_WRITE_WAIVER_JSON="$waiver" || fail "in-flight wrapper waiver failed"
     [[ ! -e "$reliability_dir/submitted-payload" ]] || fail "wrapper posted despite in-flight waiver"
     grep -Fq '0 confirmed, 0 failed' "$reliability_state/cron.log" || fail "wrapper waiver counted as a failure"
+
+    # JSON-mode rate-limit and multi-line pretty-printed JSON auth errors are still classified accurately.
+    setup_reliability_poll wrapper-json-rate-limit
+    if run_reliability_poll owner/another#8 wrapper-json-rate-limit PR_REVIEW_WRAPPER_SUBMIT=1 \
+        PR_REVIEW_PROVIDER=claude PR_REVIEW_CLAUDE_BIN="$reliability_provider"; then
+        fail "wrapper JSON rate-limit unexpectedly succeeded"
+    fi
+    grep -Fq ' rate-limit ' "$reliability_state/provider-failures" ||
+        fail "Claude JSON-mode rate-limit was not classified as rate-limit"
+
+    setup_reliability_poll wrapper-json-auth
+    if run_reliability_poll owner/another#8 wrapper-json-auth PR_REVIEW_WRAPPER_SUBMIT=1 \
+        PR_REVIEW_PROVIDER=gemini PR_REVIEW_GEMINI_DRIVER=gemini PR_REVIEW_GEMINI_BIN="$reliability_provider"; then
+        fail "wrapper JSON auth error unexpectedly succeeded"
+    fi
+    # shellcheck disable=SC2016
+    grep -Fq 'Authentication diagnostic for `gemini`:' "$reliability_dir/alert.log" ||
+        fail "pretty-printed Gemini JSON auth error did not emit health alert"
 }
 
 reliability_failures=0

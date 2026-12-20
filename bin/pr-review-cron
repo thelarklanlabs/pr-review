@@ -971,6 +971,20 @@ codex_error_messages() {
     ' "$1"
 }
 
+provider_json_error_messages() {
+    jq -Rsr --argjson last "${2:-false}" '
+        def extract:
+            objects | (
+                (.error | if type == "object" then .message else . end),
+                (select(.type == "result" and .is_error == true) | .result),
+                (select(((.status // "") | ascii_upcase) == "ERROR" or ((.status // "") | ascii_upcase) == "FAILED")
+                    | (.error // .message // .response))
+            ) | strings;
+        (([fromjson? | extract] + [splits("\n") | fromjson? | extract]) | unique)
+        | if $last then last // empty else .[] end
+    ' "$1"
+}
+
 is_rate_limit_failure() {
     local prov="$1" status="$2" out_file="$3" err_file="$4"
     local last_diag=""
@@ -987,6 +1001,10 @@ is_rate_limit_failure() {
         last_diag=$(grep -Eih "^$error_prefix" "$err_file" | tail -n 1 || true)
         [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"
         return $?
+    fi
+    last_diag=$(provider_json_error_messages "$out_file" true 2>/dev/null || true)
+    if [[ -n "$last_diag" ]] && grep -Eiq "$rate_limit_msg_pattern" <<<"$last_diag"; then
+        return 0
     fi
     if [[ "$prov" == "gemini" ]]; then
         last_diag=$(grep -Eih "^$agy_error_prefix" "$err_file" "$out_file" | tail -n 1 || true)
@@ -1020,10 +1038,8 @@ check_provider_auth_alert() {
             if [[ "$provider" == gemini ]]; then
                 grep -Eih 'sign-in can end' "$provider_err" || true
             fi
-            jq -Rr '
-                fromjson? | objects | .error |
-                if type == "object" then .message else . end | strings
-            ' "$provider_err" "$provider_out" 2>/dev/null || true
+            provider_json_error_messages "$provider_out" 2>/dev/null || true
+            provider_json_error_messages "$provider_err" 2>/dev/null || true
         )
     fi
     if auth_line=$(grep -Eim 1 "$auth_pattern" <<<"$diagnostics"); then
@@ -1419,6 +1435,11 @@ while IFS= read -r item; do
         prior_context_line="Prior review by $reviewer: state=$prior_review_state (full review required)"
     fi
 
+    marker_context_line="- Required final line of the GitHub review body: _reviewed from: $provider-wsl-cron_"
+    if (( wrapper_submit == 1 )); then
+        marker_context_line="- Review footer marker is added automatically by the wrapper; omit it from summary."
+    fi
+
     prompt="$(printf '%s\n' \
         "This is an autonomous scheduled pull-request review for $item, running as GitHub identity $reviewer." \
         "" \
@@ -1433,7 +1454,7 @@ while IFS= read -r item; do
         "- $prior_context_line" \
         "- Earlier change requests by $reviewer on this pull request: $earlier_change_requests" \
         "- Primary diff range: $diff_range" \
-        "- Required final line of the GitHub review body: _reviewed from: $provider-wsl-cron_" \
+        "$marker_context_line" \
         "" \
         "$delta_summary" \
         "" \

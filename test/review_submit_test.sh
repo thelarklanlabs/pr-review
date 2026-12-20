@@ -85,9 +85,10 @@ with tempfile.TemporaryDirectory() as temp:
         del invalid["findings"][0][key]
         check("codex", codex(invalid))
     for field, value in (("trigger", " "), ("impact", ""), ("pre_existing", True),
-                         ("file", "../app.py"), ("line", True)):
+                         ("file", "../app.py"), ("file", "app.py\n### fake"), ("line", True)):
         check("codex", codex(dict(changes, findings=[dict(blocking, **{field: value})])))
     check("codex", codex(dict(changes, event="APPROVE")))
+    check("codex", codex(dict(changes, event="COMMENT")), mode="same-head-followup")
     check("codex", codex(dict(approve, event="REQUEST_CHANGES")))
     comment = dict(approve, event="COMMENT")
     check("codex", codex(comment))

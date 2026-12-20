@@ -6,11 +6,12 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import sys
+import tempfile
 
 
 SHA = re.compile(r"[0-9a-fA-F]{40}")
+CTRL = re.compile(r"[\x00-\x1f\x7f]")
 FENCE = re.compile(r"\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}", re.DOTALL)
 FINDING_KEYS = ("severity", "category", "file", "line")
 
@@ -91,7 +92,7 @@ def validate_finding(finding, index):
     require(finding.get("category") in ("security", "data_loss", "correctness", "tests", "consistency"),
             f"{label}.category is invalid")
     path = finding.get("file")
-    require(isinstance(path, str) and path.strip() and "\\" not in path
+    require(isinstance(path, str) and path.strip() and "\\" not in path and not CTRL.search(path)
             and all(part not in ("", ".", "..") for part in path.split("/")),
             f"{label}.file must be a relative file path")
     line = finding.get("line")
@@ -121,6 +122,7 @@ def validate(verdict, expected_head, review_mode):
         validate_finding(finding, index)
     has_blocking = any(finding["severity"] == "blocking" for finding in findings)
     require(event != "APPROVE" or not has_blocking, "APPROVE cannot have blocking findings")
+    require(event != "COMMENT" or not has_blocking, "COMMENT cannot have blocking findings")
     require(event != "REQUEST_CHANGES" or has_blocking, "REQUEST_CHANGES requires a blocking finding")
 
 
@@ -146,15 +148,17 @@ def render(verdict, marker):
 
 
 def write_private_json(path, value):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-    fd = os.open(path, flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as output:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("output path is not a regular file")
-        os.fchmod(fd, 0o600)
-        output.truncate(0)
-        json.dump(value, output, separators=(",", ":"))
-        output.write("\n")
+    target = Path(path)
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False)
+    tmp_path = Path(tmp.name)
+    try:
+        with tmp:
+            os.fchmod(tmp.fileno(), 0o600)
+            json.dump(value, tmp, separators=(",", ":"))
+            tmp.write("\n")
+        os.replace(tmp_path, target)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def main():
