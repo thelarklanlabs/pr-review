@@ -452,9 +452,9 @@ check_sandbox() {
                 return
             fi
             if [[ -z "$id_line" ]] ||
-                ! grep -Fq "bot=${bot_name}:${bot_uid}" <<<"$id_line" ||
-                ! grep -Fq "sandbox=${crontab_user}:${expected_sb_uid}" <<<"$id_line" ||
-                { [[ -n "$crontab_proxy" ]] && ! grep -Fq "proxy=${crontab_proxy}:${expected_px_uid}" <<<"$id_line"; }; then
+                ! grep -Eq "(^|[[:space:]])bot=${bot_name}:${bot_uid}([[:space:]]|$)" <<<"$id_line" ||
+                ! grep -Eq "(^|[[:space:]])sandbox=${crontab_user}:${expected_sb_uid}([[:space:]]|$)" <<<"$id_line" ||
+                { [[ -n "$crontab_proxy" ]] && ! grep -Eq "(^|[[:space:]])proxy=${crontab_proxy}:${expected_px_uid}([[:space:]]|$)" <<<"$id_line"; }; then
                 report FAIL sandbox "root verifier identity mismatch (expected bot=${bot_name}:${bot_uid} sandbox=${crontab_user}:${expected_sb_uid}${crontab_proxy:+ proxy=${crontab_proxy}:${expected_px_uid}}); run sudo scripts/setup-sandbox.sh"
                 return
             fi

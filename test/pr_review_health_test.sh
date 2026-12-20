@@ -791,7 +791,7 @@ case "\${FAKE_SUDO_VERIFIER_MODE:-ok}" in
         exit 0
         ;;
     drift)
-        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=other-sandbox:999 proxy=pr-review-proxy:997\n'
+        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=pr-review-sandbox:9980 proxy=pr-review-proxy:997\n'
         printf 'OK   firewall  nftables active\n'
         exit 0
         ;;

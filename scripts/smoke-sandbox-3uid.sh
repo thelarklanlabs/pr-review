@@ -125,9 +125,9 @@ if ! verify_out=$("$sudo_bin" -n "$check_bin" 2>&1); then
 fi
 id_line=$(grep -E '^OK[[:space:]]+identity[[:space:]]+' <<<"$verify_out" | head -n 1 || true)
 if [[ -z "$id_line" ]] ||
-    ! grep -Fq "bot=${bot_name}:${bot_uid}" <<<"$id_line" ||
-    ! grep -Fq "sandbox=${sandbox_user}:${sandbox_uid}" <<<"$id_line" ||
-    ! grep -Fq "proxy=${proxy_user}:${proxy_uid}" <<<"$id_line"; then
+    ! grep -Eq "(^|[[:space:]])bot=${bot_name}:${bot_uid}([[:space:]]|$)" <<<"$id_line" ||
+    ! grep -Eq "(^|[[:space:]])sandbox=${sandbox_user}:${sandbox_uid}([[:space:]]|$)" <<<"$id_line" ||
+    ! grep -Eq "(^|[[:space:]])proxy=${proxy_user}:${proxy_uid}([[:space:]]|$)" <<<"$id_line"; then
     fail "verifier: identity mismatch (got: ${id_line:-missing})"
 fi
 ok "verifier  root verifier passed via sudo -n (bot=${bot_name}:${bot_uid} sandbox=${sandbox_user}:${sandbox_uid} proxy=${proxy_user}:${proxy_uid})"
@@ -333,31 +333,40 @@ else
 fi
 
 # 6. Synchronized orphan startup + verified process teardown + mode-0000 cleanup.
+orphan_pid_file="$item_dir/orphan.pid"
+: >"$orphan_pid_file"
+chgrp "$sandbox_user" "$orphan_pid_file"
+chmod 0660 "$orphan_pid_file"
 # shellcheck disable=SC2016
 "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" \
     --chdir "$item_dir/tmp" --env "PATH=$PATH" --env "HOME=$item_dir/home" --env "TMPDIR=$item_dir/tmp" -- \
     bash -c '
+        set -euo pipefail
         mkdir -p locked && printf x > locked/f && chmod 0000 locked/f locked
         sleep 60 </dev/null >/dev/null 2>&1 &
         pid=$!
         kill -0 "$pid"
-        printf "%s\n" "$pid" > orphan.pid
-    '
+        printf "%s\n" "$pid" > "$1"
+    ' _ "$orphan_pid_file"
 
-if ! pgrep -u "$sandbox_user" >/dev/null 2>&1; then
-    fail "teardown: expected live orphan process owned by $sandbox_user before pkill"
-fi
+orphan_pid=$(<"$orphan_pid_file")
+[[ "$orphan_pid" =~ ^[1-9][0-9]*$ ]] || fail "teardown: invalid orphan pid recorded: ${orphan_pid:-empty}"
+orphan_uid=$(ps -p "$orphan_pid" -o uid= 2>/dev/null | tr -d '[:space:]' || true)
+[[ "$orphan_uid" == "$sandbox_uid" ]] || fail "teardown: expected live orphan pid $orphan_pid owned by uid $sandbox_uid (got uid=${orphan_uid:-dead})"
 
 pkill_rc=0
 "$sudo_bin" -n /usr/bin/pkill -9 -u "$sandbox_user" >/dev/null 2>&1 || pkill_rc=$?
 (( pkill_rc == 0 || pkill_rc == 1 )) || fail "teardown: pkill exited $pkill_rc"
 for _ in $(seq 1 20); do
-    pgrep -u "$sandbox_user" >/dev/null 2>&1 || break
+    if ! ps -p "$orphan_pid" >/dev/null 2>&1 && ! pgrep -u "$sandbox_user" >/dev/null 2>&1; then
+        break
+    fi
     sleep 0.1
 done
-if pgrep -u "$sandbox_user" >/dev/null 2>&1; then
-    fail "teardown: processes owned by $sandbox_user survived pkill -9"
+if ps -p "$orphan_pid" >/dev/null 2>&1 || pgrep -u "$sandbox_user" >/dev/null 2>&1; then
+    fail "teardown: orphan pid $orphan_pid or another $sandbox_user process survived pkill -9"
 fi
+rm -f -- "$orphan_pid_file"
 
 "$sudo_bin" -n -u "$sandbox_user" -- "$repo_dir/bin/pr-review-sandbox-run" --cleanup "$item_dir"
 rm -rf -- "$item_dir"

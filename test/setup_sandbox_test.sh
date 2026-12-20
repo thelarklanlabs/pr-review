@@ -166,6 +166,20 @@ table inet pr_review_sandbox {
 NFT
         exit 0
         ;;
+    ok-filter-prio)
+        cat <<'NFT'
+table inet pr_review_sandbox {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid 998 oifname "lo" accept
+        meta skuid 998 ip daddr 127.0.0.0/8 accept
+        meta skuid 998 ip6 daddr ::1 accept
+        meta skuid 998 drop
+    }
+}
+NFT
+        exit 0
+        ;;
     no-hook)
         cat <<'NFT'
 table inet pr_review_sandbox {
@@ -229,6 +243,12 @@ assert_eq "$status" 0 "--check with valid fixtures must exit 0: $check_ok"
 assert_contains "$check_ok" 'OK ' "--check success output missing OK lines"
 assert_not_contains "$check_ok" 'FAIL' "--check success output must not contain FAIL"
 
+status=0
+check_ok_prio=$(PATH="$fake_bin_ok:/usr/bin:/bin" FAKE_NFT_MODE=ok-filter-prio \
+    PR_REVIEW_SANDBOX_SUDOERS_FILE="$sudoers_ok" \
+    "$setup_bin" --check --sandbox-user pr-review-sandbox --proxy-user pr-review-proxy 2>&1) || status=$?
+assert_eq "$status" 0 "--check must accept nftables symbolic priority filter: $check_ok_prio"
+
 # Missing output hook, broad accept, and predicated drop must all fail --check.
 for bad_nft_mode in no-hook broad-accept predicated-drop; do
     status=0
@@ -264,11 +284,17 @@ exit 1
 EOF
 cat >"$fake_ipt_bin/iptables" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${FAKE_IPT_PRIOR_JUMP:-0}" == "1" ]]; then
-    printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT -j CUSTOM_ALLOW' '-A OUTPUT ! -o lo -m owner --uid-owner 998 -j DROP'
-else
-    printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT ! -o lo -m owner --uid-owner 998 -j DROP'
-fi
+case "${FAKE_IPT_PRIOR_JUMP:-0}" in
+    1)
+        printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT -j CUSTOM_ALLOW' '-A OUTPUT ! -o lo -m owner --uid-owner 998 -j DROP'
+        ;;
+    2)
+        printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT -m owner ! --uid-owner 1000 -j ACCEPT' '-A OUTPUT ! -o lo -m owner --uid-owner 998 -j DROP'
+        ;;
+    *)
+        printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT ! -o lo -m owner --uid-owner 998 -j DROP'
+        ;;
+esac
 EOF
 cat >"$fake_ipt_bin/ip6tables" <<'EOF'
 #!/usr/bin/env bash
@@ -289,12 +315,14 @@ ipt_v4_only=$(PATH="$fake_ipt_bin:/usr/bin:/bin" FAKE_IP6_RULE=0 \
     "$setup_bin" --check --sandbox-user pr-review-sandbox --proxy-user pr-review-proxy 2>&1) || status=$?
 assert_eq "$status" 1 "--check must fail when IPv6 is active but ip6tables rule is missing: $ipt_v4_only"
 
-status=0
-ipt_jump=$(PATH="$fake_ipt_bin:/usr/bin:/bin" FAKE_IP6_RULE=1 FAKE_IPT_PRIOR_JUMP=1 \
-    PR_REVIEW_SANDBOX_IPV6_PROC="$fake_ipv6_proc" \
-    PR_REVIEW_SANDBOX_SUDOERS_FILE="$sudoers_ok" \
-    "$setup_bin" --check --sandbox-user pr-review-sandbox --proxy-user pr-review-proxy 2>&1) || status=$?
-assert_eq "$status" 1 "--check must reject iptables OUTPUT with earlier jump before DROP: $ipt_jump"
+for bad_ipt_mode in 1 2; do
+    status=0
+    ipt_jump=$(PATH="$fake_ipt_bin:/usr/bin:/bin" FAKE_IP6_RULE=1 FAKE_IPT_PRIOR_JUMP="$bad_ipt_mode" \
+        PR_REVIEW_SANDBOX_IPV6_PROC="$fake_ipv6_proc" \
+        PR_REVIEW_SANDBOX_SUDOERS_FILE="$sudoers_ok" \
+        "$setup_bin" --check --sandbox-user pr-review-sandbox --proxy-user pr-review-proxy 2>&1) || status=$?
+    assert_eq "$status" 1 "--check must reject unsafe earlier iptables rule (mode $bad_ipt_mode): $ipt_jump"
+done
 
 status=0
 ipt_dual=$(PATH="$fake_ipt_bin:/usr/bin:/bin" FAKE_IP6_RULE=1 \

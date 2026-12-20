@@ -199,7 +199,7 @@ verify_nft_ruleset_text() {
                 next
             }
             if (!in_chain) next
-            if (line ~ /^type filter hook output priority -?[0-9]+; policy (accept|drop);$/) {
+            if (line ~ /^type filter hook output priority (filter|-?[0-9]+); policy (accept|drop);$/) {
                 has_hook = 1
                 next
             }
@@ -239,11 +239,7 @@ verify_iptables_output_text() {
                 seen_drop = 1
                 next
             }
-            # Allow earlier rules only if strictly loopback-only or explicitly scoped to another UID.
-            if (line ~ /(^| )-o lo( |$)/ && line !~ /! -o lo/) {
-                next
-            }
-            if (line ~ /--uid-owner / && line !~ ("--uid-owner (" uid "|" user ")( |$)")) {
+            if (line ~ /^-A OUTPUT -o lo -j ACCEPT$/) {
                 next
             }
             bad_rule = 1
@@ -402,7 +398,7 @@ verify_nft_ruleset_text() {
                 next
             }
             if (!in_chain) next
-            if (line ~ /^type filter hook output priority -?[0-9]+; policy (accept|drop);$/) {
+            if (line ~ /^type filter hook output priority (filter|-?[0-9]+); policy (accept|drop);$/) {
                 has_hook = 1
                 next
             }
@@ -442,11 +438,7 @@ verify_iptables_output_text() {
                 seen_drop = 1
                 next
             }
-            # Allow earlier rules only if strictly loopback-only or explicitly scoped to another UID.
-            if (line ~ /(^| )-o lo( |$)/ && line !~ /! -o lo/) {
-                next
-            }
-            if (line ~ /--uid-owner / && line !~ ("--uid-owner (" uid "|" user ")( |$)")) {
+            if (line ~ /^-A OUTPUT -o lo -j ACCEPT$/) {
                 next
             }
             bad_rule = 1
