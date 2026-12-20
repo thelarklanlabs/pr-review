@@ -18,14 +18,19 @@ The cohort contains four accounts: `thelarklan`, `larkbot-codex`, `larkbot-claud
 - `bin/pr-review-sandbox-run`: Runs a sandboxed provider with a stripped environment inside a disposable copy.
 - `bin/pr-review-update`: Fast-forwards the repository clone from `origin/main` and runs verification.
 - `bin/pr-review-health`: Reports the health of one host role. It only reads state.
-- `hosts/`: Per-role environment configuration (`codex`, `claude`, `gemini`, `services`).
+- `bin/pr-shepherd-preflight`: Polls `bot-shepherd` pull requests every 5 minutes without LLM tokens, executes deterministic label/thread actions, reaps closed worktrees, and dispatches HMAC-signed T3 webhooks.
+- `bin/pr-shepherd-verify`: Executes Linux PR verification commands inside `pr-review-sandbox` using a working-tree snapshot without mutating `HEAD` or the Git index.
+- `lib/pr-common.sh`: Shared read-only helpers for timeout-bounded `gh` calls, secret-file mode checks, HMAC signing, and paginated review-thread GraphQL.
+- `hosts/`: Per-role environment configuration (`codex`, `claude`, `gemini`, `services`, `shepherd`).
 - `install.sh`: Prepares directories and installs the managed crontab block for a selected role.
 - `github/`: The GitHub App manifest and the repository ruleset template.
 - `scripts/create-app.sh`: Creates the GitHub App from the manifest and writes its private config.
 - `scripts/enroll-repo.sh`: Applies merge settings, bot access, and the ruleset to one repository.
-- `scripts/setup-sandbox.sh`: Provisions sandbox users, narrow `sudoers`, and loopback-only egress rules on a bot host.
+- `scripts/setup-sandbox.sh`: Provisions sandbox users, narrow `sudoers`, and loopback-only egress rules on a bot or shepherd host.
+- `scripts/windows-verify-sandbox.ps1`: Runs allowlisted `controller-*` tests under the unprivileged `pr-shepherd-sandbox` Windows account with zero GitHub writes.
 - `scripts/check-hosts.sh`: Runs `bin/pr-review-health` on each host (Proxmox SSH by default, or WSL) and lists open `[bot-health]` issues.
 - `docs/recreate.md`: Rebuilds the whole system from this repository.
+- `docs/pr-shepherd.md`: Setup and operations runbook for the `shepherd` role on `Garage-Oven` (`CT 102`) and `home-oven`.
 
 ## Install a host role
 
@@ -37,6 +42,8 @@ cd ~/projects/repos/pr-review
 bash scripts/verify.sh
 bash install.sh --role codex   # or claude, gemini, services
 ```
+
+For the `shepherd` role on `Garage-Oven` (`CT 102`), clone into the role-owned path `~/.local/share/pr-shepherd/repo` and follow [docs/pr-shepherd.md](docs/pr-shepherd.md) instead of `~/projects/repos/pr-review`.
 
 Cron jobs execute directly from the clone instead of copying binaries to `~/.local/bin`.
 Each bot reviewer runs each minute. Its lock skips a run while the previous review is still going.
@@ -66,10 +73,12 @@ A failed verification leaves the live clone and crontab unchanged.
 ## Check host health
 
 `scripts/check-hosts.sh` defaults to SSH (`--transport ssh`) targeting Proxmox hosts `garage-pr-services`, `garage-pr-codex`, `garage-pr-claude`, and `garage-pr-gemini`.
+Pass `shepherd` explicitly (`bash scripts/check-hosts.sh shepherd`) to check `Garage-Oven` (`garage-t3`, `CT 102`).
 Pass `--transport wsl` (or set `PR_REVIEW_HOST_TRANSPORT=wsl`) to check WSL distributions instead.
 
 ```bash
 bash scripts/check-hosts.sh                                             # SSH: garage-pr-{services,codex,claude,gemini}
+bash scripts/check-hosts.sh shepherd                                    # SSH: garage-t3 (CT 102)
 bash scripts/check-hosts.sh --transport wsl codex=other-distro --no-latest
 bash scripts/check-hosts.sh --check-ruleset thelarklanlabs/pr-review:5877283 codex
 ```
@@ -86,12 +95,14 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 | `updater` | all | The last result of `bin/pr-review-update`, active process liveness, and a run in the last 2 hours. |
 | `runner` | bots | The age of the current review, a log write in the last 10 minutes outside a review, and the counts of the last run. |
 | `failures` | bots | Paused and retrying pull requests in `provider-failures`. |
-| `github` | bots | The `gh` login compared with the bot account. |
+| `github` | bots, `shepherd` | The `gh` login compared with the bot account or `PR_SHEPHERD_ACCOUNT` (`thelarklan`). |
 | `cli` | bots | The AI CLI version compared with the latest npm release. `agy` has no release feed. |
 | `tools` | bots | Required core tools and optional reproduction tools (`pytest`, `node`, `npm`, `pwsh`) on the review `PATH`. |
-| `sandbox` | bots | Sandbox user, mode-`0440` `sudoers`, and active loopback-only egress firewall when configured or requested with `--check-sandbox`. |
-| `config` | `services` | Each quorum config exists with mode `600` or `400`, and at least one exists. It does not read the file. |
+| `sandbox` | bots, `shepherd` | Sandbox user, mode-`0440` `sudoers`, and active loopback-only egress firewall (unconditional for `shepherd`; when configured or `--check-sandbox` for bots). |
+| `config` | `services`, `shepherd` | Each quorum config or `~/.config/pr-shepherd/shepherd.env` exists with mode `600` or `400`. It does not read the file. |
 | `quorum` | `services` | The exit status and age of the last poll of each App installation, from its `.status` file. |
+| `preflight` | `shepherd` | Freshness (`<= 15m`) and state (`OK`, `WARN` on `RATE_LIMITED`, or `FAIL`) from `preflight.status`. |
+| `locks` | `shepherd` | Warns if any per-PR lock directory under `~/.local/state/pr-shepherd/locks/` is older than 60 minutes. |
 | `ruleset` | optional | Live `main protection` ruleset drift against `github/rulesets/main.json` when `--check-ruleset` or `PR_REVIEW_HEALTH_RULESET_REPOS` is set. |
 
 ## Default reviewer models
