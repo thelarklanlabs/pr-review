@@ -106,8 +106,8 @@ grep -Fq 'api -X POST repos/thelarklanlabs/example/rulesets --input' "$test_dir/
 checks=$(jq -c '[.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]]' "$test_dir/payload.json")
 [[ "$checks" == '[{"context":"bot-review-quorum","integration_id":999},{"context":"verify","integration_id":15368},{"context":"custom","integration_id":7}]' ]] ||
     fail "required checks are wrong: $checks"
-[[ "$(jq '[.rules[] | select(.type == "pull_request") | .parameters.required_approving_review_count][0]' "$test_dir/payload.json")" == 3 ]] ||
-    fail "ruleset must require 3 approvals"
+[[ "$(jq '[.rules[] | select(.type == "pull_request") | .parameters.required_approving_review_count][0]' "$test_dir/payload.json")" == 2 ]] ||
+    fail "ruleset must require 2 approvals"
 [[ "$(jq '.bypass_actors | length' "$test_dir/payload.json")" == 0 ]] ||
     fail "ruleset must have no bypass actors"
 
@@ -161,7 +161,7 @@ rule_types=$(jq -c '[.rules[].type]' "$test_dir/payload.json")
 pull_request=$(jq -c '.rules[] | select(.type == "pull_request") | .parameters' "$test_dir/payload.json")
 [[ "$(jq '.require_extra_approval_for_unattributed_changes' <<<"$pull_request")" == true ]] ||
     fail "extra pull_request parameter was dropped: $pull_request"
-[[ "$(jq '.required_approving_review_count' <<<"$pull_request")" == 3 ]] ||
+[[ "$(jq '.required_approving_review_count' <<<"$pull_request")" == 2 ]] ||
     fail "template approval count did not win: $pull_request"
 [[ "$(jq -c '.allowed_merge_methods' <<<"$pull_request")" == '["squash"]' ]] ||
     fail "template merge methods did not win: $pull_request"

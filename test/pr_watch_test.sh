@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-unset PR_REVIEW_NETWORK_TIMEOUT PR_WATCH_NETWORK_TIMEOUT PR_WATCH_TRUSTED_AUTHORS
+unset PR_REVIEW_NETWORK_TIMEOUT PR_WATCH_NETWORK_TIMEOUT PR_WATCH_TRUSTED_AUTHORS PR_WATCH_WAIVER_OWNER
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 
@@ -74,6 +74,7 @@ case "${GH_FAIL_STAGE:-}" in
     threads) failure_pattern=" api graphql " ;;
     thread-comments) failure_pattern=" threadId=THREAD_1 " ;;
     commands) failure_pattern=" /repos/thelarklan/repo/issues/1/comments?" ;;
+    waivers) failure_pattern=" /repos/thelarklan/repo/issues/1/comments?per_page=100 " ;;
     "") failure_pattern="" ;;
     *) exit 10 ;;
 esac
@@ -84,7 +85,7 @@ fi
 
 case "$endpoint" in
     *" /repos/thelarklan/repo/pulls/1 "*)
-        printf 'head-one\tfalse\tother-user\n'
+        printf '%s\tfalse\tother-user\n' "${GH_PR1_HEAD:-head-one}"
         ;;
     *" /repos/thelarklan/repo/pulls/2 "*)
         if [[ "$GH_SCENARIO" == "trusted-authors" ]]; then
@@ -100,9 +101,12 @@ case "$endpoint" in
     *" /repos/thelarklan/repo/pulls/3/reviews?per_page=100 "*) ;;
     *" /repos/thelarklan/repo/pulls/1/reviews?per_page=100 "*)
         case "$GH_SCENARIO" in
-            new-head) ;;
+            new-head | mixed-waiver-failure) ;;
             dismissed)
-                printf 'larkbot-codex\thead-one\t2026-08-26T10:00:00Z\tDISMISSED\t10\n'
+                printf 'larkbot-codex\t%s\t2026-08-26T10:00:00Z\tDISMISSED\t10\n' "${GH_PR1_HEAD:-head-one}"
+                ;;
+            active-cr-old)
+                printf 'larkbot-codex\toldhead0123456789abcdef0123456789abcdef0\t2026-08-26T10:00:00Z\tCHANGES_REQUESTED\t10\n'
                 ;;
             commented-only-head)
                 printf 'larkbot-codex\thead-one\t2026-08-26T10:00:00Z\tCOMMENTED\t10\n'
@@ -207,6 +211,17 @@ case "$endpoint" in
             else [] end) as $threads |
             {data: {repository: {pullRequest: {reviewThreads: {nodes: $threads, pageInfo: {hasNextPage: false}}}}}}
         ' | apply_filter "$@"
+        ;;
+    *" /repos/thelarklan/repo/issues/1/comments?per_page=100 "*)
+        if [[ -n "${GH_WAIVER_COMMENTS_JSON:-}" ]]; then
+            printf '%s\n' "$GH_WAIVER_COMMENTS_JSON"
+        else
+            printf '[]\n'
+        fi | apply_filter "$@"
+        ;;
+    *" /repos/thelarklan/repo/issues/2/comments?per_page=100 "* | \
+    *" /repos/thelarklan/repo/issues/3/comments?per_page=100 "*)
+        printf '[]\n' | apply_filter "$@"
         ;;
     *" /repos/thelarklan/repo/issues/1/comments?per_page=100&since=2026-08-26T10:05:00Z "*)
         if [[ "$GH_SCENARIO" == "approved-then-commented-head-old-cmd" ]]; then
@@ -541,5 +556,81 @@ run_watch tiered-override "$override_state" PR_WATCH_COHORT="$cohort"
 [[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "override command woke deferred bot twice"
 run_watch tiered-override-untrusted "$test_dir/tiered-override-untrusted.state" PR_WATCH_COHORT="$cohort"
 [[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "override command from an outside commenter woke deferred bot"
+
+# Exact-head owner waiver tests.
+waiver_head="abcdef0123456789abcdef0123456789abcdef01"
+waiver_head_next="1234567890abcdef1234567890abcdef12345678"
+
+# (a) Owner waiver on current head (no review & after CR dismissal) skips queueing and logs when verbose.
+owner_waiver_json='[{"user":{"login":"thelarklan"},"author_association":"OWNER","body":"Note:\r\n  /Quorum WAIVE Larkbot-Codex ABCDEF0 provider outage  \r\n"}]'
+GH_PR1_HEAD="$waiver_head" GH_WAIVER_COMMENTS_JSON="$owner_waiver_json" \
+    run_watch new-head "$test_dir/waiver-owner-new.state" PR_WATCH_VERBOSE=1
+[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "owner waiver did not skip unreviewed PR"
+grep -Fq "pr-watch: skipping thelarklan/repo#1 at $waiver_head (waived by owner)" "$test_dir/stderr" ||
+    fail "verbose waiver skip message was not logged"
+
+GH_PR1_HEAD="$waiver_head" GH_WAIVER_COMMENTS_JSON="$owner_waiver_json" \
+    run_watch dismissed "$test_dir/waiver-owner-dismissed.state"
+[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "owner waiver after dismissal did not skip PR"
+
+# Org repo case: login in PR_WATCH_OWNER with author_association MEMBER still matches when PR_WATCH_WAIVER_OWNER is unset.
+org_owner_waiver_json='[{"user":{"login":"TheLarkLan"},"author_association":"MEMBER","body":"/quorum waive larkbot-codex abcdef0 org outage"}]'
+GH_PR1_HEAD="$waiver_head" GH_WAIVER_COMMENTS_JSON="$org_owner_waiver_json" \
+    run_watch new-head "$test_dir/waiver-org-owner.state" PR_WATCH_OWNER=thelarklan,thelarklanlabs
+[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "PR_WATCH_OWNER login with MEMBER association did not waive PR"
+
+# Explicit PR_WATCH_WAIVER_OWNER allowlist authorizes listed login and blocks unlisted OWNER.
+explicit_waiver_json='[{"user":{"login":"alice"},"author_association":"MEMBER","body":"/quorum waive larkbot-codex abcdef0 outage"}]'
+GH_PR1_HEAD="$waiver_head" GH_WAIVER_COMMENTS_JSON="$explicit_waiver_json" \
+    run_watch new-head "$test_dir/waiver-explicit-allow.state" PR_WATCH_WAIVER_OWNER=alice
+[[ "$watch_status" -eq 0 && ! -s "$test_dir/stdout" ]] || fail "PR_WATCH_WAIVER_OWNER login did not waive PR"
+GH_PR1_HEAD="$waiver_head" GH_WAIVER_COMMENTS_JSON="$owner_waiver_json" \
+    run_watch new-head "$test_dir/waiver-explicit-deny.state" PR_WATCH_WAIVER_OWNER=alice
+[[ "$watch_status" -eq 0 && "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] ||
+    fail "unlisted OWNER bypassed explicit PR_WATCH_WAIVER_OWNER allowlist"
+
+# (b) Non-owner (COLLABORATOR, CONTRIBUTOR, bot) waiver does NOT skip.
+for bad_waiver_json in \
+    '[{"user":{"login":"collab-user"},"author_association":"COLLABORATOR","body":"/quorum waive larkbot-codex abcdef0 outage"}]' \
+    '[{"user":{"login":"contrib-user"},"author_association":"CONTRIBUTOR","body":"/quorum waive larkbot-codex abcdef0 outage"}]' \
+    '[{"user":{"login":"larkbot-codex"},"author_association":"OWNER","body":"/quorum waive larkbot-codex abcdef0 self-waive"}]' \
+    '[{"user":{"login":"larkbot-claude"},"author_association":"OWNER","body":"/quorum waive larkbot-codex abcdef0 peer-bot-waive"}]' \
+    '[{"user":{"login":"thelarklan"},"author_association":"OWNER","body":"/quorum waive larkbot-codex abcdef0    "}]' \
+    '[{"user":{"login":"thelarklan"},"author_association":"OWNER","body":"Please do not run /quorum waive larkbot-codex abcdef0 inline"}]' \
+    '[{"user":{"login":"thelarklan"},"author_association":"OWNER","body":"Normal review comment\nSecond line"}]'; do
+    GH_PR1_HEAD="$waiver_head" GH_WAIVER_COMMENTS_JSON="$bad_waiver_json" \
+        run_watch new-head "$test_dir/waiver-untrusted.state"
+    [[ "$watch_status" -eq 0 && "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] ||
+        fail "invalid or untrusted waiver wrongly skipped PR: $bad_waiver_json"
+done
+
+# (c) New commit pushed invalidates waiver.
+GH_PR1_HEAD="$waiver_head_next" GH_WAIVER_COMMENTS_JSON="$owner_waiver_json" \
+    run_watch new-head "$test_dir/waiver-new-head.state"
+[[ "$watch_status" -eq 0 && "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] ||
+    fail "stale waiver for older head suppressed review on new head"
+
+# (d) Active undismissed CHANGES_REQUESTED on older commit is NOT skipped by waiver.
+GH_PR1_HEAD="$waiver_head" GH_WAIVER_COMMENTS_JSON="$owner_waiver_json" \
+    run_watch active-cr-old "$test_dir/waiver-active-cr.state"
+[[ "$watch_status" -eq 0 && "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] ||
+    fail "waiver skipped bot with active undismissed CHANGES_REQUESTED"
+
+# (e) Waiver targeting another bot does NOT skip larkbot-codex.
+other_bot_waiver_json='[{"user":{"login":"thelarklan"},"author_association":"OWNER","body":"/quorum waive larkbot-gemini abcdef0 outage"}]'
+GH_PR1_HEAD="$waiver_head" GH_WAIVER_COMMENTS_JSON="$other_bot_waiver_json" \
+    run_watch new-head "$test_dir/waiver-other-bot.state"
+[[ "$watch_status" -eq 0 && "$(cat "$test_dir/stdout")" == "thelarklan/repo#1" ]] ||
+    fail "waiver targeting larkbot-gemini wrongly skipped larkbot-codex"
+
+# (f) Invalid or explicitly empty PR_WATCH_WAIVER_OWNER exits 2.
+run_watch new-head "$test_dir/bad-waiver-owner.state" 'PR_WATCH_WAIVER_OWNER=thelarklan;bad'
+[[ "$watch_status" -eq 2 ]] || fail "invalid PR_WATCH_WAIVER_OWNER was accepted"
+run_watch new-head "$test_dir/empty-waiver-owner.state" 'PR_WATCH_WAIVER_OWNER='
+[[ "$watch_status" -eq 2 ]] || fail "explicitly empty PR_WATCH_WAIVER_OWNER was accepted"
+
+# Waiver comment API failure isolates per-PR.
+GH_FAIL_STAGE=waivers run_watch mixed-waiver-failure "$test_dir/mixed-waiver.state"
+assert_isolated_failure "waiver comment"
 
 printf 'pr-watch tests passed\n'

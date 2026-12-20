@@ -153,6 +153,29 @@ if [[ "$review_path" == "CHANGE_ME" ]]; then
     printf 'pr-review-cron: replace PR_REVIEW_PATH=CHANGE_ME with the provider toolchain PATH\n' >&2
     exit 2
 fi
+owner="${PR_REVIEW_OWNER:-${PR_WATCH_OWNER:-thelarklan}}"
+if [[ ! "$owner" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_OWNER must be a GitHub account name or a comma-separated list of names\n' >&2
+    exit 2
+fi
+waiver_owner=""
+waiver_owner_set=0
+if [[ -n "${PR_REVIEW_WAIVER_OWNER+x}" ]]; then
+    waiver_owner="$PR_REVIEW_WAIVER_OWNER"
+    waiver_owner_set=1
+elif [[ -n "${PR_WATCH_WAIVER_OWNER+x}" ]]; then
+    waiver_owner="$PR_WATCH_WAIVER_OWNER"
+    waiver_owner_set=1
+fi
+if (( waiver_owner_set == 1 )) && [[ ! "$waiver_owner" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_WAIVER_OWNER must be a GitHub login or a comma-separated list of logins\n' >&2
+    exit 2
+fi
+cohort="${PR_REVIEW_COHORT:-${PR_WATCH_COHORT:-}}"
+if [[ -n "$cohort" && ! "$cohort" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_COHORT must be a comma-separated list of GitHub logins\n' >&2
+    exit 2
+fi
 export PATH="$HOME/.local/bin:$review_path"
 export LC_ALL=C
 
@@ -173,8 +196,6 @@ failure_file="$state_dir/provider-failures"
 escalation_file="$state_dir/escalations.state"
 last_alert_file="$state_dir/last-alert-key"
 cleanup_stamp_file="$state_dir/last-cleanup"
-owner="${PR_REVIEW_OWNER:-${PR_WATCH_OWNER:-thelarklan}}"
-cohort="${PR_REVIEW_COHORT:-${PR_WATCH_COHORT:-}}"
 # Opt-in label: when set, only pull requests with this label get an AI review.
 review_label="${PR_REVIEW_LABEL:-${PR_WATCH_LABEL:-}}"
 alert_repo="${PR_REVIEW_ALERT_REPO:-}"
@@ -204,6 +225,10 @@ authenticated=$(network_call gh api user --jq '.login') || {
     exit 1
 }
 reviewer="${PR_REVIEW_REVIEWER:-$authenticated}"
+if [[ ! "$reviewer" =~ ^[A-Za-z0-9-]+$ ]]; then
+    printf 'pr-review-cron: PR_REVIEW_REVIEWER must be a GitHub login\n'
+    exit 2
+fi
 if [[ "${authenticated,,}" != "${reviewer,,}" ]]; then
     printf 'pr-review-cron: authenticated as %s, expected %s\n' "$authenticated" "$reviewer"
     exit 1
@@ -238,18 +263,26 @@ trap cleanup EXIT HUP INT TERM
 sort -u -- "$state_file" >"$before_state"
 cp -- "$before_state" "$candidate_state"
 
+watch_env=(
+    "PR_WATCH_STATE=$candidate_state"
+    "DEV_TOOLS_PR_WATCH_STATE=$candidate_state"
+    "PR_WATCH_OWNER=$owner"
+    "PR_WATCH_COHORT=$cohort"
+    "PR_WATCH_LABEL=$review_label"
+    "PR_WATCH_REVIEWER=$reviewer"
+    "PR_WATCH_TRUSTED_AUTHORS=${PR_REVIEW_TRUSTED_AUTHORS:-}"
+    "PR_REVIEW_NETWORK_TIMEOUT=$network_timeout"
+    "PR_WATCH_MAX_FOLLOWUPS=${PR_REVIEW_MAX_FOLLOWUPS:-2}"
+    "PR_WATCH_VERBOSE=1"
+)
+if (( waiver_owner_set == 1 )); then
+    watch_env+=("PR_WATCH_WAIVER_OWNER=$waiver_owner")
+else
+    watch_env=(-u PR_WATCH_WAIVER_OWNER "${watch_env[@]}")
+fi
+
 set +e
-PR_WATCH_STATE="$candidate_state" \
-DEV_TOOLS_PR_WATCH_STATE="$candidate_state" \
-PR_WATCH_OWNER="$owner" \
-PR_WATCH_COHORT="$cohort" \
-PR_WATCH_LABEL="$review_label" \
-PR_WATCH_REVIEWER="$reviewer" \
-PR_WATCH_TRUSTED_AUTHORS="${PR_REVIEW_TRUSTED_AUTHORS:-}" \
-PR_REVIEW_NETWORK_TIMEOUT="$network_timeout" \
-PR_WATCH_MAX_FOLLOWUPS="${PR_REVIEW_MAX_FOLLOWUPS:-2}" \
-PR_WATCH_VERBOSE=1 \
-"$pr_watch_bin" >"$work_file" 2>"$error_file"
+env "${watch_env[@]}" "$pr_watch_bin" >"$work_file" 2>"$error_file"
 watch_status=$?
 set -e
 
@@ -465,15 +498,59 @@ inspect_reviewer_state() {
 
     # Line 7 counts all distinct head commits with CHANGES_REQUESTED.
     # Line 8 counts consecutive distinct head commits with CHANGES_REQUESTED since the last APPROVED or DISMISSED review.
-    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    # Line 9 is the latest decisive review state (APPROVED, CHANGES_REQUESTED, or DISMISSED), unaffected by later COMMENTED reviews.
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
         "$active_id" "$active_commit" "$prior_id" "$prior_commit" "$prior_state" "$active_state" \
-        "${#change_request_commits[@]}" "${#consecutive_cr_commits[@]}"
+        "${#change_request_commits[@]}" "${#consecutive_cr_commits[@]}" "$decisive_state"
 }
 
 read_pr_metadata() {
     local repo="$1" number="$2"
     network_call gh api "/repos/$repo/pulls/$number" \
         --jq '(.head.sha // ""), (.base.ref // ""), (.base.sha // ""), (.html_url // "")'
+}
+
+jq_login_list() {
+    local csv="$1" out="" item
+    local -a items=()
+    IFS=',' read -r -a items <<<"$csv"
+    for item in "${items[@]}"; do
+        [[ -n "$item" ]] || continue
+        out+="${out:+,}\"${item,,}\""
+    done
+    printf '%s' "$out"
+}
+
+waiver_excluded_csv="${reviewer},larkbot-codex,larkbot-claude,larkbot-gemini${cohort:+,$cohort}"
+waiver_excluded_jq_list=$(jq_login_list "$waiver_excluded_csv")
+if [[ -n "$waiver_owner" ]]; then
+    waiver_owner_jq_list=$(jq_login_list "$waiver_owner")
+    # shellcheck disable=SC2016 # $login is a jq variable.
+    waiver_owner_expr='($login | IN('"$waiver_owner_jq_list"'))'
+else
+    owner_jq_list=$(jq_login_list "$owner")
+    # shellcheck disable=SC2016 # $login is a jq variable.
+    waiver_owner_expr='((.author_association // "") == "OWNER" or ($login | IN('"$owner_jq_list"')))'
+fi
+# shellcheck disable=SC2016 # $login is a jq variable.
+waiver_jq_filter='.[] | ((.user.login // "") | ascii_downcase) as $login | select($login != "" and ($login | IN('"$waiver_excluded_jq_list"') | not) and '"$waiver_owner_expr"') | (.body // "" | split("\n")[]) | sub("\r$"; "") | match("^[ \t]*/quorum[ \t]+waive[ \t]+([A-Za-z0-9-]+)[ \t]+([0-9a-fA-F]{7,40})[ \t]+(.+)$"; "i") | {bot: (.captures[0].string | ascii_downcase), sha: (.captures[1].string | ascii_downcase), reason: (.captures[2].string | gsub("^[[:space:]]+|[[:space:]]+$"; ""))} | select(.reason != "" and .bot == "'"${reviewer,,}"'") | .sha'
+
+has_active_owner_waiver() {
+    local target_repo="$1" target_number="$2" target_head="$3"
+    local waiver_prefixes waiver_prefix head_lc="${target_head,,}"
+    if ! waiver_prefixes=$(network_call gh api --paginate \
+        "/repos/$target_repo/issues/$target_number/comments?per_page=100" \
+        --jq "$waiver_jq_filter"); then
+        printf 'pr-review-cron: warning: could not read waiver comments for %s#%s; continuing without waiver skip\n' \
+            "$target_repo" "$target_number"
+        return 1
+    fi
+    while IFS= read -r waiver_prefix; do
+        if [[ "$waiver_prefix" =~ ^[0-9a-f]{7,40}$ && "$head_lc" == "$waiver_prefix"* ]]; then
+            return 0
+        fi
+    done <<<"$waiver_prefixes"
+    return 1
 }
 
 read_skill_body() {
@@ -956,6 +1033,7 @@ query_after_review() {
     after_review_id="${after_review[0]:-}"
     after_review_commit="${after_review[1]:-}"
     after_review_state="${after_review[5]:-}"
+    after_decisive_state="${after_review[8]:-}"
 }
 
 is_review_confirmed() {
@@ -1114,6 +1192,17 @@ while IFS= read -r item; do
             paused=$((paused + 1))
             continue
         fi
+    fi
+    if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" ]] &&
+        has_active_owner_waiver "$repo" "$number" "$current_head"; then
+        if [[ -s "$escalation_file" ]]; then
+            write_escalation_state "$item"
+        fi
+        commit_item_state "$item"
+        clear_failures "$item" "$current_head"
+        printf '[%s] skipping %s at %s: active owner waiver for %s\n' \
+            "$(date --iso-8601=seconds)" "$item" "$current_head" "$reviewer"
+        continue
     fi
     read -r attempt_count next_retry failure_kind recorded_max < <(failure_state "$item" "$current_head")
     item_max_failures="$max_failures"
@@ -1298,13 +1387,20 @@ while IFS= read -r item; do
     item_auth_alert=0
     query_after_review "$repo" "$number"
 
+    waived_in_flight=0
     fallback_kind=""
     if ! is_review_confirmed; then
-        check_provider_auth_alert
-        if can_retry_codex_fallback; then
-            fallback_kind=codex
-        elif can_retry_gemini_fallback; then
-            fallback_kind=gemini
+        if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" &&
+            "$after_review_state" != "CHANGES_REQUESTED" && "$after_decisive_state" != "CHANGES_REQUESTED" ]] &&
+            has_active_owner_waiver "$repo" "$number" "$current_head"; then
+            waived_in_flight=1
+        else
+            check_provider_auth_alert
+            if can_retry_codex_fallback; then
+                fallback_kind=codex
+            elif can_retry_gemini_fallback; then
+                fallback_kind=gemini
+            fi
         fi
     fi
 
@@ -1347,7 +1443,13 @@ while IFS= read -r item; do
 
         query_after_review "$repo" "$number"
         if ! is_review_confirmed; then
-            check_provider_auth_alert
+            if [[ "$prior_review_state" != "CHANGES_REQUESTED" && "$prior_review_commit" != "$current_head" &&
+                "$after_review_state" != "CHANGES_REQUESTED" && "$after_decisive_state" != "CHANGES_REQUESTED" ]] &&
+                has_active_owner_waiver "$repo" "$number" "$current_head"; then
+                waived_in_flight=1
+            else
+                check_provider_auth_alert
+            fi
         fi
     fi
 
@@ -1366,6 +1468,14 @@ while IFS= read -r item; do
         if ! log_review_telemetry; then
             printf 'pr-review-cron: could not write telemetry for confirmed review %s\n' "$after_review_id"
         fi
+    elif (( waived_in_flight == 1 )); then
+        if [[ -s "$escalation_file" ]]; then
+            write_escalation_state "$item"
+        fi
+        commit_item_state "$item"
+        clear_failures "$item" "$current_head"
+        printf '[%s] skipping %s at %s: waived by owner while review was in flight (%s)\n' \
+            "$(date --iso-8601=seconds)" "$item" "$current_head" "$reviewer"
     else
         failed=$((failed + 1))
         next_attempt=$((attempt_count + 1))

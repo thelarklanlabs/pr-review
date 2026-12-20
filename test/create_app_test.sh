@@ -70,6 +70,21 @@ if run_app exchange --code 'x;y' >/dev/null 2>&1; then
     fail "unsafe code was accepted"
 fi
 
+printf '%s\n' 'existing key marker' >"$key_file"
+if run_app exchange --code good-code >"$test_dir/overwrite.out" 2>&1; then
+    fail 'exchange overwrote an existing key without --force'
+fi
+grep -Fq -- '--force' "$test_dir/overwrite.out" || fail 'exchange did not explain how to overwrite'
+grep -Fxq 'existing key marker' "$key_file" || fail 'exchange modified the existing key'
+saved_key=$(find "$config_dir" -maxdepth 1 -name 'thelarklanlabs-bot-review-quorum.pem.new.*' -print -quit)
+[[ -n "$saved_key" && -f "$saved_key" ]] || fail 'exchange discarded the new key on no-clobber refusal'
+[[ "$(stat -c %a "$saved_key")" == 600 ]] || fail 'saved fallback key mode is not 600'
+grep -Fq 'BEGIN RSA PRIVATE KEY' "$saved_key" || fail 'saved fallback key content is wrong'
+grep -Fq "$saved_key" "$test_dir/overwrite.out" || fail 'exchange did not report the saved fallback key path'
+rm -f -- "$saved_key"
+run_app exchange --code good-code --force >/dev/null
+grep -Fq 'BEGIN RSA PRIVATE KEY' "$key_file" || fail 'forced exchange did not replace the key'
+
 # installation: sign a JWT and select the installation for the organization.
 real_key="$test_dir/app.pem"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$real_key" 2>/dev/null
@@ -94,7 +109,13 @@ done
 # Relative key and policy paths are stored as absolute paths.
 cp "$real_key" "$test_dir/relative.pem"
 cp "$config_dir/repo-policy.json" "$test_dir/relative-policy.json"
-(cd "$test_dir" && run_app config --org thelarklanlabs --app-id 12345 --installation-id 222 \
+if run_app config --org thelarklanlabs --app-id 54321 --installation-id 222 \
+    --key "$real_key" --repository-owner-ids 323226749 >"$test_dir/overwrite.out" 2>&1; then
+    fail 'config overwrote an existing file without --force'
+fi
+grep -Fq -- '--force' "$test_dir/overwrite.out" || fail 'config did not explain how to overwrite'
+grep -Fxq 'QUORUM_APP_ID=12345' "$env_file" || fail 'config modified the existing file'
+(cd "$test_dir" && run_app config --force --org thelarklanlabs --app-id 12345 --installation-id 222 \
     --key ./relative.pem --policy ./relative-policy.json --repository-owner-ids 323226749 >/dev/null)
 grep -Fxq "QUORUM_PRIVATE_KEY_FILE=\"$test_dir/relative.pem\"" "$env_file" || fail "relative key path was not resolved"
 grep -Fxq "QUORUM_REPO_POLICY_FILE=\"$test_dir/relative-policy.json\"" "$env_file" || fail "relative policy path was not resolved"

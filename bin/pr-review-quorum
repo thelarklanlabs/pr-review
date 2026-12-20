@@ -34,8 +34,15 @@ if [[ -n "$config_file" ]]; then
     set +a
 fi
 
+default_bot_logins='larkbot-codex,larkbot-claude,larkbot-gemini'
 check_name="${QUORUM_CHECK_NAME:-bot-review-quorum}"
 api_url="${QUORUM_API_URL:-https://api.github.com}"
+quorum_state_dir="${QUORUM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pr-review-quorum}"
+quorum_events_file="${QUORUM_EVENTS_FILE:-$quorum_state_dir/quorum-events.jsonl}"
+audit_cursor_file="${QUORUM_AUDIT_CURSOR_FILE:-$quorum_state_dir/audit-cursor.json}"
+audit_interval="${QUORUM_AUDIT_INTERVAL_SECONDS:-900}"
+etag_cache_enabled="${QUORUM_ETAG_CACHE:-1}"
+etag_cache_dir="${QUORUM_ETAG_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pr-review-quorum/etag}"
 curl_bin="${QUORUM_CURL_BIN:-curl}"
 auto_merge_enabled="${QUORUM_AUTO_MERGE:-0}"
 log_unchanged="${QUORUM_LOG_UNCHANGED:-0}"
@@ -77,11 +84,19 @@ make_app_jwt() {
 github_request() {
     local method="$1" path="$2" token="$3" body="${4:-}"
     local -a args
-    args=(-fsS -X "$method"
+    args=(-sS --connect-timeout 15 --max-time 60 -X "$method"
         -H 'Accept: application/vnd.github+json'
         -H 'X-GitHub-Api-Version: 2022-11-28'
         -H @-
         -H 'User-Agent: thelarklan-bot-review-quorum')
+    if [[ -n "${etag_headers:-}" ]]; then
+        args+=(-D "$etag_headers" -o "$etag_body" -w '%{http_code}')
+        if [[ -n "$cached_etag" ]]; then
+            args+=(-H "If-None-Match: $cached_etag")
+        fi
+    else
+        args+=(-f)
+    fi
     if [[ "$method" == GET ]]; then
         args+=(--retry 2 --retry-delay 1)
     fi
@@ -92,16 +107,96 @@ github_request() {
         "$curl_bin" "${args[@]}" "$api_url$path"
 }
 
+github_request_cached() (
+    local path="$1" cache_key cache_prefix cached_etag='' etag_headers etag_body temporary
+    local response status etag cache_lock
+    if [[ "$etag_cache_enabled" == 0 ]]; then
+        github_request GET "$path" "$installation_token"
+        return
+    fi
+
+    umask 077
+    install -d -m 700 -- "$etag_cache_dir" || return 1
+    cache_key=$(printf '%s\n' "$api_url" "${QUORUM_APP_ID:-}" "${QUORUM_INSTALLATION_ID:-}" "$path" |
+        sha256sum) || return 1
+    cache_prefix="$etag_cache_dir/${cache_key%% *}"
+    exec {cache_lock}>"$cache_prefix.lock" || return 1
+    flock -w 60 "$cache_lock" || return 1
+    temporary=$(mktemp -d -- "$etag_cache_dir/request.XXXXXX") || return 1
+    trap 'rm -rf -- "$temporary"' EXIT
+    etag_headers="$temporary/headers"
+    etag_body="$temporary/response-body"
+    if [[ -f "$cache_prefix.etag" && -f "$cache_prefix.body" ]]; then
+        IFS= read -r cached_etag <"$cache_prefix.etag" || return 1
+    fi
+    response=$(github_request GET "$path" "$installation_token") || return 1
+    status="${response##*$'\n'}"
+    if [[ ! -f "$etag_body" && ! "$status" =~ ^[0-9]{3}$ ]]; then
+        # Test doubles overriding github_request may return only the response body on stdout.
+        printf '%s\n' "$response"
+        return
+    fi
+
+    case "$status" in
+        304)
+            [[ -n "$cached_etag" ]] || return 1
+            cat -- "$cache_prefix.body"
+            ;;
+        200)
+            [[ -f "$etag_body" ]] || return 1
+            if ! jq -e 'arrays' "$etag_body" >/dev/null 2>&1; then
+                quorum_error "GET $path returned invalid JSON array; refusing to cache"
+                return 1
+            fi
+            etag=$(awk '
+                /^HTTP\// { etag = "" }
+                tolower($0) ~ /^etag:/ {
+                    sub(/^[^:]+:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); etag = $0
+                }
+                END { print etag }
+            ' "$etag_headers") || return 1
+            # Remove the previous validator before replacing its body.
+            rm -f -- "$cache_prefix.etag" || return 1
+            if [[ -n "$etag" ]]; then
+                cp -- "$etag_body" "$temporary/body" &&
+                    printf '%s\n' "$etag" >"$temporary/etag" &&
+                    mv -fT -- "$temporary/body" "$cache_prefix.body" &&
+                    mv -fT -- "$temporary/etag" "$cache_prefix.etag" || return 1
+            fi
+            cat -- "$etag_body"
+            ;;
+        *)
+            quorum_error "GET $path returned HTTP $status"
+            return 1
+            ;;
+    esac
+)
+
 collect_pages() {
-    local path="$1" filter="$2" page=1 response items count combined='[]'
-    local separator='?'
+    local path="$1" filter="$2" cutoff="${3:-}" page=1 response items count combined='[]'
+    local request_path separator='?'
     [[ "$path" == *'?'* ]] && separator='&'
 
     while :; do
-        response=$(github_request GET "${path}${separator}per_page=100&page=$page" \
-            "$installation_token") || return 1
-        items=$(jq -ce "$filter" <<<"$response") || return 1
+        request_path="${path}${separator}per_page=100&page=$page"
+        case "$path" in
+            /repos/*/pulls\?state=open|/repos/*/pulls/*/reviews)
+                response=$(github_request_cached "$request_path") || return 1
+                ;;
+            *)
+                response=$(github_request GET "$request_path" "$installation_token") || return 1
+                ;;
+        esac
+        items=$(jq -ce "$filter | arrays" <<<"$response") || return 1
         count=$(jq -r 'length' <<<"$items") || return 1
+        if [[ -n "$cutoff" ]]; then
+            jq -e 'all(.[]; (.updated_at | type == "string" and length > 0))' \
+                >/dev/null <<<"$items" || return 1
+            items=$(jq -c --arg cutoff "$cutoff" '[.[] | select(.updated_at > $cutoff)]' <<<"$items") || return 1
+            if [[ "$(jq -r 'length' <<<"$items")" != "$count" ]]; then
+                count=0
+            fi
+        fi
         # Pass the pages on standard input. A command argument is limited to 128 KiB,
         # and a pull request with many long reviews is larger than that.
         combined=$(printf '%s\n%s\n' "$combined" "$items" | jq -cs '.[0] + .[1]') || return 1
@@ -114,7 +209,14 @@ collect_pages() {
 
 evaluate_quorum() {
     local pull_file="$1" reviews_file="$2" default_branch="$3" bot_ids_json="$4" owner_id="$5"
+    local waivers_file="${6:-/dev/null}" bot_logins_json="${7:-}" merge_cutoff="${8:-}"
+    if [[ -z "$bot_logins_json" ]]; then
+        bot_logins_json=$(jq -cn --arg logins "$default_bot_logins" '$logins | split(",")') || return 1
+    fi
     jq -cn \
+        --slurpfile comments "$waivers_file" \
+        --argjson logins "$bot_logins_json" \
+        --arg cutoff "$merge_cutoff" \
         --slurpfile pull "$pull_file" \
         --slurpfile reviews "$reviews_file" \
         --arg default_branch "$default_branch" \
@@ -132,7 +234,8 @@ evaluate_quorum() {
               submitted_at: (.submitted_at // "")
             };
         ($pull[0]) as $pr
-        | ($reviews[0] | map(decisive) | sort_by(.submitted_at, .id)
+        | ($reviews[0] | map(decisive | select($cutoff == "" or
+            (.submitted_at != "" and .submitted_at <= $cutoff))) | sort_by(.submitted_at, .id)
             | reduce .[] as $review ({}; .[($review.user_id | tostring)] = $review)) as $latest
         | ($pr.head.sha // "") as $head
         | ($pr.user.id // 0) as $author
@@ -149,6 +252,25 @@ evaluate_quorum() {
             | . + {exact_head: ($head != "" and .state == "APPROVED" and .commit_id == $head)}
           )) as $observed
         | ($observed | map(select(.exact_head)) | length) as $approval_count
+        | ($observed | map(select(.state == "CHANGES_REQUESTED")) | length) as $change_count
+        | ($observed | map(select(.exact_head | not)) | first | .user_id) as $missing
+        | ($bots | index($missing)) as $missing_bot
+        | ($approval_count == 2 and $change_count == 0 and $missing_bot != null) as $can_waive
+        | (if $can_waive then
+            [$comments[0][]?
+            | select(.user.id == $owner and ($cutoff == "" or
+                (.created_at != null and .created_at <= $cutoff and
+                 (.updated_at // .created_at) <= $cutoff)))
+            | (.body // "" | split("\n")[])
+            | sub("\r$"; "")
+            | capture("^[ \t]*/quorum[ \t]+waive[ \t]+(?<bot>[A-Za-z0-9-]+)[ \t]+(?<sha>[0-9a-fA-F]{7,40})[ \t]+(?<reason>.+)$"; "i")
+            | .bot |= ascii_downcase
+            | .reason |= gsub("^[[:space:]]+|[[:space:]]+$"; "")
+            | (.sha | ascii_downcase) as $prefix
+            | select(.reason != "" and .bot == ($logins[$missing_bot] | ascii_downcase)
+                and ($head | ascii_downcase | startswith($prefix)))]
+            | last
+          else null end) as $waiver
         | if $head == "" then
             {conclusion:"failure", title:"Pull request head is missing", summary:"The quorum gate cannot validate approvals without a non-empty pull-request head SHA."}
           elif ($pr.state // "" | ascii_downcase) != "open" then
@@ -161,8 +283,12 @@ evaluate_quorum() {
             {conclusion:"failure", title:"Author is outside the trusted author set", summary:("Author ID " + ($author | tostring) + " is neither the configured repository owner nor one of the three bot accounts.")}
           elif $approval_count == 3 then
             {conclusion:"success", title:"Exact-head review quorum satisfied", summary:((if $author == $owner then "All three configured bot accounts" else "Both non-author bot accounts and the repository owner" end) + " approved head " + $head + ".")}
+          elif $waiver != null then
+            {conclusion:"success", title:"Exact-head review quorum satisfied with owner waiver",
+             summary:("Two eligible reviewers approved head " + $head + ". Owner waived " + $waiver.bot + ": " + ($waiver.reason | .[:1000])),
+             waived:true, waiver_bot:$waiver.bot, waiver_reason:$waiver.reason}
           else
-            {conclusion:"failure", title:"Exact-head review quorum is incomplete", summary:("Required review state: " + ($observed | map((.user_id | tostring) + "=" + .state + (if .commit_id == "" then "" else "@" + .commit_id end)) | join(", ")) + ". Approvals from the author or any account outside the trusted cohort do not count.")}
+            {waiver_eligible:$can_waive, conclusion:"failure", title:"Exact-head review quorum is incomplete", summary:("Required review state: " + ($observed | map((.user_id | tostring) + "=" + .state + (if .commit_id == "" then "" else "@" + .commit_id end)) | join(", ")) + ". Approvals from the author or any account outside the trusted cohort do not count.")}
           end
         | . + {
             head_sha:$head,
@@ -173,6 +299,161 @@ evaluate_quorum() {
           }
     '
 }
+
+# Read comments only when the current reviews could qualify for a waiver.
+evaluate_with_comments() {
+    local cutoff="${1:-}" evaluation comments
+    evaluation=$(evaluate_quorum "$pull_file" "$reviews_file" "$default_branch" \
+        "$bot_ids_json" "$QUORUM_OWNER_ID" /dev/null "$bot_logins_json" "$cutoff") || return 1
+    if jq -e '.waiver_eligible == true' >/dev/null <<<"$evaluation"; then
+        comments=$(collect_pages "/repos/$full_name/issues/$pull_number/comments" '.') || return 1
+        printf '%s\n' "$comments" >"$quorum_work_dir/comments.json" || return 1
+        evaluate_quorum "$pull_file" "$reviews_file" "$default_branch" \
+            "$bot_ids_json" "$QUORUM_OWNER_ID" "$quorum_work_dir/comments.json" "$bot_logins_json" "$cutoff"
+    else
+        printf '%s\n' "$evaluation"
+    fi
+}
+
+evaluate_open_pull() {
+    local pull_json="$1" head collision listed_head
+    head=$(jq -er '.head.sha | select(type == "string" and length > 0)' <<<"$pull_json") || return 1
+    collision=$(jq -r --arg head "$head" --argjson number "$pull_number" '
+        [.[] | select(.head.sha == $head or .number == $number) | .number]
+        | unique | if length > 1 then join(", ") else empty end' <<<"$pulls") || return 1
+    listed_head=$(jq -r --argjson number "$pull_number" '
+        .[] | select(.number == $number) | .head.sha // empty' <<<"$pulls") || return 1
+    printf '%s\n' "$pull_json" >"$pull_file" || return 1
+    if [[ -n "$collision" ]]; then
+        jq -cn --arg head "$head" --arg numbers "$collision" --argjson author "$(jq '.user.id // 0' <<<"$pull_json")" '
+            {head_sha:$head, author_id:$author, eligible_reviewer_ids:[], observed:[],
+             required_approval_count:3, conclusion:"failure",
+             title:"Multiple open pull requests share this head commit",
+             summary:("Open pull requests sharing head " + $head + ": " + $numbers + ".")}'
+    elif [[ -n "$listed_head" && "$listed_head" != "$head" ]]; then
+        jq -cn --arg head "$head" --argjson author "$(jq '.user.id // 0' <<<"$pull_json")" '
+            {head_sha:$head, author_id:$author, eligible_reviewer_ids:[], observed:[],
+             required_approval_count:3, conclusion:"failure",
+             title:"Pull request head changed during the poll",
+             summary:"The quorum gate could not confirm that the new head belongs to a single open pull request."}'
+    else
+        evaluate_with_comments
+    fi
+}
+
+append_quorum_event() (
+    local event="$1" event_fd prior
+    umask 077
+    install -d -m 700 -- "$quorum_state_dir" || return 1
+    exec {event_fd}>>"$quorum_events_file" || return 1
+    flock -w 60 "$event_fd" || return 1
+    chmod 600 -- "$quorum_events_file" || return 1
+    prior=$(jq -Rc --slurpfile candidate <(printf '%s\n' "$event") '
+        $candidate[0] as $event
+        | fromjson? | objects
+        | select(.event == $event.event and .repo == $event.repo and
+            .pr == $event.pr and .head == $event.head and .bot == $event.bot and
+            .reason == $event.reason and .merged_at == $event.merged_at) | true
+    ' "$quorum_events_file") || return 1
+    if [[ -z "$prior" ]]; then
+        printf '%s\n' "$event" >&"$event_fd"
+    fi
+)
+
+record_waiver() {
+    local evaluation="$1" event
+    event=$(jq -ce --arg ts "$(date -u +%FT%TZ)" --arg repo "$full_name" --argjson pr "$pull_number" '
+        {ts:$ts,event:"waived",repo:$repo,pr:$pr,head:.head_sha,bot:.waiver_bot,reason:.waiver_reason}
+    ' <<<"$evaluation") || return 1
+    append_quorum_event "$event"
+}
+
+audit_repository() {
+    local saved_cursor="$1" start_time="$2" private="$3" closed pull merged_at updated_at
+    local pull_number reviews evaluation event cursor
+    if [[ -z "$saved_cursor" ]]; then
+        printf '%s\n' "$start_time"
+        return
+    fi
+
+    closed=$(collect_pages "/repos/$full_name/pulls?state=closed&sort=updated&direction=desc" \
+        '.' "$saved_cursor") || return 1
+    cursor="$saved_cursor"
+    while IFS= read -r pull; do
+        updated_at=$(jq -er '.updated_at' <<<"$pull") || return 1
+        if [[ "$updated_at" > "$cursor" ]]; then
+            cursor="$updated_at"
+        fi
+        merged_at=$(jq -r '.merged_at // empty' <<<"$pull") || return 1
+        [[ "$merged_at" > "$saved_cursor" ]] || continue
+        [[ "$(jq -r '.base.ref // ""' <<<"$pull")" == "$default_branch" ]] || continue
+        pull_number=$(jq -er '.number | numbers' <<<"$pull") || return 1
+        reviews=$(etag_cache_enabled=0 collect_pages "/repos/$full_name/pulls/$pull_number/reviews" '.') || return 1
+        printf '%s\n' "$reviews" >"$reviews_file" || return 1
+        jq -ce '.state = "open"' <<<"$pull" >"$pull_file" || return 1
+        evaluation=$(evaluate_with_comments "$merged_at") || return 1
+        if [[ "$(jq -r '.conclusion' <<<"$evaluation")" != success ]]; then
+            event=$(jq -ce --arg ts "$(date -u +%FT%TZ)" --arg repo "$full_name" --argjson pr "$pull_number" \
+                --argjson private "$private" --arg merged_at "$merged_at" '
+                {ts:$ts,event:"non_quorum_merge",repo:$repo,pr:$pr,head:.head_sha,
+                 private:$private,merged_at:$merged_at,reason:.summary}
+            ' <<<"$evaluation") || return 1
+            append_quorum_event "$event" || return 1
+        fi
+    done < <(jq -c '.[]' <<<"$closed")
+    printf '%s\n' "$cursor"
+}
+
+audit_closed_pulls() (
+    local now start_time audit_lock state last_audit failures=0 cursor temporary
+    local repository full_name owner_id default_branch private saved_cursor
+    ((audit_interval > 0)) || return 0
+    umask 077
+    install -d -m 700 -- "$quorum_state_dir" || return 1
+    exec {audit_lock}>"$audit_cursor_file.lock" || return 1
+    flock -w 60 "$audit_lock" || return 1
+    state='{}'
+    if [[ -f "$audit_cursor_file" ]]; then
+        state=$(jq -ce 'objects' "$audit_cursor_file") || return 1
+    fi
+    last_audit=$(jq -er --arg installation "$QUORUM_INSTALLATION_ID" '
+        (if has("installations") then .installations[$installation]
+         else .last_audit_epoch end) // 0 | select(type == "number" and . >= 0 and . == floor)
+    ' <<<"$state") || return 1
+    now=$(date +%s) || return 1
+    (( now - last_audit >= audit_interval )) || return 0
+    start_time=$(date -u -d "@$now" +%FT%TZ) || return 1
+
+    while IFS= read -r repository; do
+        [[ "$(jq -r '.archived // false' <<<"$repository")" != true ]] || continue
+        owner_id=$(jq -er '.owner.id' <<<"$repository") || return 1
+        [[ ",$repository_owner_ids," == *",$owner_id,"* ]] || continue
+        full_name=$(jq -er '.full_name' <<<"$repository") || return 1
+        default_branch=$(jq -er '.default_branch' <<<"$repository") || return 1
+        private=$(jq -r '.private // false' <<<"$repository") || return 1
+        saved_cursor=$(jq -r --arg repo "$full_name" --arg initial "${QUORUM_AUDIT_INITIAL_SINCE:-}" '
+            .repositories[$repo].cursor // $initial
+        ' <<<"$state") || return 1
+        if ! cursor=$(audit_repository "$saved_cursor" "$start_time" "$private"); then
+            quorum_error "could not audit closed pull requests for $full_name"
+            failures=$((failures + 1))
+            continue
+        fi
+        state=$(jq -c --arg repo "$full_name" --arg cursor "$cursor" '
+            .repositories[$repo].cursor = $cursor
+        ' <<<"$state") || return 1
+    done < <(jq -c '.[]' <<<"$repositories")
+
+    if ((failures == 0)); then
+        state=$(jq -c --arg installation "$QUORUM_INSTALLATION_ID" --argjson now "$now" '
+            .last_audit_epoch = $now | .installations[$installation] = $now
+        ' <<<"$state") || return 1
+    fi
+    temporary=$(mktemp -- "$audit_cursor_file.XXXXXX") || return 1
+    trap 'rm -f -- "$temporary"' EXIT
+    printf '%s\n' "$state" >"$temporary" && mv -fT -- "$temporary" "$audit_cursor_file" || return 1
+    ((failures == 0))
+)
 
 repository_auto_merge_enabled() {
     local repository="$1" repo_policy_json="$2"
@@ -267,7 +548,8 @@ reconcile_auto_merge() {
         jq -e '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest != null' \
             >/dev/null <<<"$response" || return 1
     else
-        jq -e '.data.disablePullRequestAutoMerge.pullRequest.autoMergeRequest == null' \
+        jq -e '.data.disablePullRequestAutoMerge.pullRequest |
+            objects | has("autoMergeRequest") and .autoMergeRequest == null' \
             >/dev/null <<<"$response" || return 1
     fi
     printf '%s\n' "$action"
@@ -275,7 +557,8 @@ reconcile_auto_merge() {
 
 validate_configuration() {
     local key_permissions bot_ids_json
-    for command_name in "$curl_bin" jq openssl date find mktemp; do
+    local command_name
+    for command_name in "$curl_bin" jq openssl date find mktemp flock sha256sum; do
         require_command "$command_name" || return 1
     done
     [[ "${QUORUM_APP_ID:-}" =~ ^[0-9]+$ ]] || {
@@ -346,10 +629,27 @@ validate_configuration() {
 }
 
 main() {
-    local bot_ids_json repo_policy_json jwt token_response installation_token repositories failures=0
-    local repository full_name default_branch owner_id pulls pull_number pull_file reviews_file reviews evaluation fresh_pull fresh_reviews fresh_head pull_url check_output check_changed auto_merge_action repository_auto_merge
+    local bot_ids_json bot_logins_json bot_logins repo_policy_json jwt token_response installation_token repositories failures=0
+    local repository full_name default_branch owner_id pulls pull_number pull_file reviews_file
+    local reviews evaluation fresh_pull fresh_head fresh_evaluation pull_url check_output check_changed
+    local auto_merge_action repository_auto_merge pull_json
 
+    [[ "$audit_interval" =~ ^(0|[1-9][0-9]{0,8})$ ]] || {
+        quorum_error 'QUORUM_AUDIT_INTERVAL_SECONDS must be a nonnegative number of seconds'
+        return 1
+    }
+    umask 077
     bot_ids_json=$(validate_configuration) || return 1
+    bot_logins="${QUORUM_BOT_LOGINS-$default_bot_logins}"
+    [[ "$bot_logins" =~ ^[A-Za-z0-9-]+,[A-Za-z0-9-]+,[A-Za-z0-9-]+$ ]] || {
+        quorum_error 'QUORUM_BOT_LOGINS must contain three comma-separated GitHub logins'
+        return 1
+    }
+    bot_logins_json=$(jq -cen --arg logins "$bot_logins" '
+        $logins | ascii_downcase | split(",") | select(unique | length == 3)') || {
+        quorum_error 'QUORUM_BOT_LOGINS must contain three distinct logins'
+        return 1
+    }
     repo_policy_json=$(jq -ce '.' "$repo_policy_file") || return 1
     jwt=$(make_app_jwt) || {
         quorum_error 'could not sign a GitHub App JWT'
@@ -370,7 +670,10 @@ main() {
     quorum_work_dir=$(mktemp -d)
     trap 'quorum_exit $?' EXIT
 
+    pull_file="$quorum_work_dir/pull.json"
+    reviews_file="$quorum_work_dir/reviews.json"
     while IFS= read -r repository; do
+        [[ "$(jq -r '.archived // false' <<<"$repository")" != true ]] || continue
         full_name=$(jq -er '.full_name' <<<"$repository") || {
             failures=$((failures + 1))
             continue
@@ -396,80 +699,94 @@ main() {
             continue
         }
         while IFS= read -r pull_number; do
-            pull_file="$quorum_work_dir/pull.json"
-            reviews_file="$quorum_work_dir/reviews.json"
-            if ! github_request GET "/repos/$full_name/pulls/$pull_number" \
-                "$installation_token" >"$pull_file"; then
-                quorum_error "could not read $full_name#$pull_number"
+            if ! pull_json=$(github_request GET "/repos/$full_name/pulls/$pull_number" "$installation_token"); then
+                quorum_error "could not read $full_name#$pull_number before publishing"
                 failures=$((failures + 1))
                 continue
             fi
-            pull_url=$(jq -r '.html_url // ""' "$pull_file")
             if ! reviews=$(collect_pages "/repos/$full_name/pulls/$pull_number/reviews" '.'); then
                 reviews='[]'
                 quorum_error "could not read reviews for $full_name#$pull_number; publishing failure"
                 failures=$((failures + 1))
             fi
             printf '%s\n' "$reviews" >"$reviews_file"
-            evaluation=$(evaluate_quorum "$pull_file" "$reviews_file" \
-                "$default_branch" "$bot_ids_json" "$QUORUM_OWNER_ID") || {
-                quorum_error "could not evaluate $full_name#$pull_number"
+            if ! evaluation=$(evaluate_open_pull "$pull_json"); then
+                quorum_error "could not evaluate $full_name#$pull_number; publishing failure"
                 failures=$((failures + 1))
-                continue
-            }
-            fresh_pull=$(github_request GET "/repos/$full_name/pulls/$pull_number" \
-                "$installation_token") || {
-                quorum_error "could not re-read $full_name#$pull_number before publishing"
-                failures=$((failures + 1))
-                continue
-            }
-            jq -er '.head.sha' <<<"$fresh_pull" >/dev/null || {
-                failures=$((failures + 1))
-                continue
-            }
-            if ! fresh_reviews=$(collect_pages "/repos/$full_name/pulls/$pull_number/reviews" '.'); then
-                fresh_reviews='[]'
-                quorum_error "could not re-read reviews for $full_name#$pull_number; publishing failure"
-                failures=$((failures + 1))
+                # Preserve fail-closed publishing if the comment endpoint is unavailable.
+                printf '%s\n' "$pull_json" >"$pull_file"
+                evaluation=$(evaluate_quorum "$pull_file" "$reviews_file" \
+                    "$default_branch" "$bot_ids_json" "$QUORUM_OWNER_ID") || continue
+                [[ "$(jq -r '.conclusion' <<<"$evaluation")" == failure ]] || continue
             fi
-            printf '%s\n' "$fresh_pull" >"$pull_file"
-            printf '%s\n' "$fresh_reviews" >"$reviews_file"
-            evaluation=$(evaluate_quorum "$pull_file" "$reviews_file" \
-                "$default_branch" "$bot_ids_json" "$QUORUM_OWNER_ID") || {
-                quorum_error "could not re-evaluate $full_name#$pull_number"
-                failures=$((failures + 1))
-                continue
-            }
+            pull_url=$(jq -r '.html_url // ""' <<<"$pull_json")
             check_output=$(publish_check "$full_name" "$pull_number" "$pull_url" "$evaluation") || {
                 quorum_error "could not publish the check for $full_name#$pull_number"
                 failures=$((failures + 1))
                 continue
             }
+            if jq -e '.waived == true' >/dev/null <<<"$evaluation" && ! record_waiver "$evaluation"; then
+                quorum_error "could not record the waiver for $full_name#$pull_number"
+                failures=$((failures + 1))
+            fi
             auto_merge_action=not-configured
-            if [[ "$auto_merge_enabled" == 1 && "$repository_auto_merge" == true ]]; then
-                fresh_pull=$(github_request GET "/repos/$full_name/pulls/$pull_number" \
-                    "$installation_token") || {
-                    quorum_error "could not re-read $full_name#$pull_number before auto-merge reconciliation"
-                    failures=$((failures + 1))
-                    continue
-                }
-                fresh_head=$(jq -er '.head.sha' <<<"$fresh_pull") || {
-                    failures=$((failures + 1))
-                    continue
-                }
-                if [[ "$fresh_head" != "$(jq -r '.head_sha' <<<"$evaluation")" || \
-                    "$(jq -r '.state' <<<"$fresh_pull")" != open ]]; then
-                    quorum_error "$full_name#$pull_number changed before auto-merge reconciliation"
-                    failures=$((failures + 1))
-                    continue
+            if [[ "$auto_merge_enabled" == 1 ]]; then
+                fresh_pull="$pull_json"
+                fresh_evaluation="$evaluation"
+                if [[ "$repository_auto_merge" != true ]]; then
+                    fresh_evaluation='{"conclusion":"failure"}'
+                elif jq -e '.conclusion == "success"' >/dev/null <<<"$evaluation" &&
+                    jq -e '.auto_merge == null' >/dev/null <<<"$pull_json"; then
+                    if ! fresh_pull=$(github_request GET "/repos/$full_name/pulls/$pull_number" "$installation_token"); then
+                        quorum_error "could not re-read $full_name#$pull_number before arming"
+                        failures=$((failures + 1))
+                        continue
+                    fi
+                    fresh_head=$(jq -r '.head.sha // ""' <<<"$fresh_pull")
+                    if ! reviews=$(collect_pages "/repos/$full_name/pulls/$pull_number/reviews" '.'); then
+                        quorum_error "could not re-read reviews for $full_name#$pull_number before arming"
+                        reviews='[]'
+                        failures=$((failures + 1))
+                    fi
+                    printf '%s\n' "$reviews" >"$reviews_file"
+                    if ! fresh_evaluation=$(evaluate_open_pull "$fresh_pull"); then
+                        quorum_error "could not re-evaluate $full_name#$pull_number before arming"
+                        failures=$((failures + 1))
+                        printf '%s\n' "$fresh_pull" >"$pull_file"
+                        printf '[]\n' >"$reviews_file"
+                        fresh_evaluation=$(evaluate_quorum "$pull_file" "$reviews_file" \
+                            "$default_branch" "$bot_ids_json" "$QUORUM_OWNER_ID") || continue
+                    fi
+                    if [[ "$fresh_head" != "$(jq -r '.head_sha' <<<"$evaluation")" ]] ||
+                        [[ "$(jq -r '.state' <<<"$fresh_pull")" != open ]]; then
+                        quorum_error "$full_name#$pull_number changed before arming"
+                        failures=$((failures + 1))
+                        continue
+                    fi
+                    if [[ "$(jq -c '[.conclusion, .title, .summary]' <<<"$fresh_evaluation")" != \
+                        "$(jq -c '[.conclusion, .title, .summary]' <<<"$evaluation")" ]]; then
+                        check_output=$(publish_check "$full_name" "$pull_number" "$pull_url" "$fresh_evaluation") || {
+                            quorum_error "could not refresh the check for $full_name#$pull_number"
+                            failures=$((failures + 1))
+                            continue
+                        }
+                        if jq -e '.waived == true' >/dev/null <<<"$fresh_evaluation" &&
+                            ! record_waiver "$fresh_evaluation"; then
+                            quorum_error "could not record the refreshed waiver for $full_name#$pull_number"
+                            failures=$((failures + 1))
+                        fi
+                    fi
                 fi
-                auto_merge_action=$(reconcile_auto_merge "$fresh_pull" "$evaluation") || {
-                    quorum_error "could not reconcile auto-merge for $full_name#$pull_number"
-                    failures=$((failures + 1))
-                    continue
-                }
-            elif [[ "$auto_merge_enabled" == 1 ]]; then
-                auto_merge_action=disabled-for-repository
+                if [[ "$(jq -r '.state' <<<"$fresh_pull")" == open &&
+                    ( "$repository_auto_merge" == true || "$(jq -r '.auto_merge == null' <<<"$fresh_pull")" == false ) ]]; then
+                    auto_merge_action=$(reconcile_auto_merge "$fresh_pull" "$fresh_evaluation") || {
+                        quorum_error "could not reconcile auto-merge for $full_name#$pull_number"
+                        failures=$((failures + 1))
+                        continue
+                    }
+                elif [[ "$repository_auto_merge" != true ]]; then
+                    auto_merge_action=disabled-for-repository
+                fi
             fi
             check_changed=$(jq -r '.check_changed' <<<"$check_output")
             [[ "$check_changed" == true || "$check_changed" == false ]] || {
@@ -484,6 +801,10 @@ main() {
         done < <(jq -r '.[].number' <<<"$pulls")
     done < <(jq -c '.[]' <<<"$repositories")
 
+    if ! audit_closed_pulls; then
+        quorum_error 'closed pull request audit did not complete'
+        failures=$((failures + 1))
+    fi
     ((failures == 0)) || return 1
 }
 
