@@ -98,7 +98,7 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 
 | Role | Provider | First-pass model and effort | Delta model and effort |
 | --- | --- | --- | --- |
-| `codex` | `codex` | `gpt-6.1-terra` / `medium` | `gpt-6.1-terra` / `medium` |
+| `codex` | `codex` | `gpt-6.2-sol` / `medium` | `gpt-6.1-terra` / `medium` |
 | `claude` | `claude` | `opus` / `medium` | `sonnet` / `medium` |
 | `gemini` | `agy` | `gemini-4-neon-medium` / model default | `gemini-helium-medium` / model default |
 

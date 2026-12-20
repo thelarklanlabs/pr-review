@@ -28,8 +28,10 @@ git -C "$install_dir" remote add origin https://github.com/thelarklan/pr-review.
 
 codex_cron=$("$install_dir/install.sh" --role codex --print-crontab)
 assert_contains "$codex_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "codex must run each minute"
-assert_contains "$codex_cron" 'PR_REVIEW_CODEX_MODEL=gpt-6.1-terra' "codex model mismatch"
+assert_contains "$codex_cron" 'PR_REVIEW_CODEX_MODEL=gpt-6.2-sol' "codex model mismatch"
 assert_contains "$codex_cron" 'PR_REVIEW_CODEX_EFFORT=medium' "codex effort mismatch"
+assert_contains "$codex_cron" 'PR_REVIEW_CODEX_DELTA_MODEL=gpt-6.1-terra' "codex delta model mismatch"
+assert_contains "$codex_cron" 'PR_REVIEW_CODEX_DELTA_EFFORT=medium' "codex delta effort mismatch"
 assert_contains "$codex_cron" 'PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT=low' "codex clean-merge effort mismatch"
 assert_contains "$codex_cron" "$install_dir/bin/pr-review-cron" "codex runner path mismatch"
 assert_contains "$codex_cron" '19 * * * * ' "codex updater schedule missing"
@@ -109,7 +111,11 @@ assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_EFFORT=""' "gemini effort 
 assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_MODEL=gemini-helium-medium' "gemini delta model mismatch"
 assert_contains "$gemini_cron" 'PR_REVIEW_ANTIGRAVITY_DELTA_EFFORT=""' "gemini delta effort should be empty"
 assert_contains "$gemini_cron" 'PR_REVIEW_GEMINI_FALLBACK_MODEL="gemini-4-hydrogen"' "gemini fallback model mismatch"
-[[ "$codex_cron" != *"_DELTA_"* ]] || fail "unset delta options appeared in codex crontab"
+cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env.bak"
+grep -v '^PR_REVIEW_CODEX_DELTA_' "$install_dir/hosts/codex.env.bak" >"$install_dir/hosts/codex.env"
+codex_no_delta_cron=$("$install_dir/install.sh" --role codex --print-crontab)
+[[ "$codex_no_delta_cron" != *"_DELTA_"* ]] || fail "unset delta options appeared in codex crontab"
+mv -f -- "$install_dir/hosts/codex.env.bak" "$install_dir/hosts/codex.env"
 cp -- "$project_dir/hosts/gemini.env" "$install_dir/hosts/gemini.env.bak"
 grep -v '^PR_REVIEW_ANTIGRAVITY_DELTA_' "$install_dir/hosts/gemini.env.bak" >"$install_dir/hosts/gemini.env"
 gemini_no_delta_cron=$("$install_dir/install.sh" --role gemini --print-crontab)

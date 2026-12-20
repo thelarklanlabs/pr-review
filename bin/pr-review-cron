@@ -1056,16 +1056,22 @@ extract_pr_context() {
     rev_f=$(mktemp "$run_dir/ctx-rev.XXXXXXXX")
     rcom_f=$(mktemp "$run_dir/ctx-rcom.XXXXXXXX")
     icom_f=$(mktemp "$run_dir/ctx-icom.XXXXXXXX")
-    network_call gh api "/repos/$target_repo/pulls/$target_number" >"$pr_f" 2>/dev/null || : >"$pr_f"
-    network_call gh api "/repos/$target_repo/pulls/$target_number/reviews?per_page=100" --paginate 2>/dev/null |
-        jq -cs 'add // []' >"$rev_f" 2>/dev/null || : >"$rev_f"
-    network_call gh api "/repos/$target_repo/pulls/$target_number/comments?per_page=100" --paginate 2>/dev/null |
-        jq -cs 'add // []' >"$rcom_f" 2>/dev/null || : >"$rcom_f"
-    network_call gh api "/repos/$target_repo/issues/$target_number/comments?per_page=100" --paginate 2>/dev/null |
-        jq -cs 'add // []' >"$icom_f" 2>/dev/null || : >"$icom_f"
-
     tmp_ctx=$(mktemp "$run_dir/pr-ctx.XXXXXXXX")
-    python3 - "$reviewer" "$prior_review_id" "$tmp_ctx" "$pr_f" "$rev_f" "$rcom_f" "$icom_f" <<'PY'
+
+    if ! network_call gh api "/repos/$target_repo/pulls/$target_number" >"$pr_f" 2>/dev/null ||
+        ! { network_call gh api "/repos/$target_repo/pulls/$target_number/reviews?per_page=100" --paginate 2>/dev/null |
+            jq -cs 'add // []' >"$rev_f" 2>/dev/null; } ||
+        ! { network_call gh api "/repos/$target_repo/pulls/$target_number/comments?per_page=100" --paginate 2>/dev/null |
+            jq -cs 'add // []' >"$rcom_f" 2>/dev/null; } ||
+        ! { network_call gh api "/repos/$target_repo/issues/$target_number/comments?per_page=100" --paginate 2>/dev/null |
+            jq -cs 'add // []' >"$icom_f" 2>/dev/null; }; then
+        rm -f -- "$pr_f" "$rev_f" "$rcom_f" "$icom_f" "$tmp_ctx"
+        printf 'pr-review-cron: failed to fetch pull-request conversation snapshot for %s#%s\n' \
+            "$target_repo" "$target_number" >&2
+        return 1
+    fi
+
+    if ! python3 - "$reviewer" "$prior_review_id" "$tmp_ctx" "$pr_f" "$rev_f" "$rcom_f" "$icom_f" <<'PY'
 import json, sys
 from pathlib import Path
 
@@ -1074,18 +1080,12 @@ prior_id = sys.argv[2]
 out_path = Path(sys.argv[3])
 pr_f, rev_f, rcom_f, icom_f = (Path(p) for p in sys.argv[4:8])
 
-def parse_json_file(path, default):
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return default
-    if not raw.strip():
-        return default
-    try:
-        val = json.loads(raw)
-        return val if isinstance(val, type(default)) else default
-    except ValueError:
-        return default
+def parse_json_file(path, expected_type):
+    raw = path.read_text(encoding="utf-8")
+    val = json.loads(raw)
+    if not isinstance(val, expected_type):
+        raise ValueError(f"unexpected JSON type in {path}")
+    return val
 
 def clip(text, limit=4096):
     if not isinstance(text, str):
@@ -1095,10 +1095,31 @@ def clip(text, limit=4096):
         return text.strip()
     return encoded[:limit].decode("utf-8", errors="ignore").rstrip() + "\n[... truncated ...]"
 
-pr_obj = parse_json_file(pr_f, {})
-reviews = parse_json_file(rev_f, [])
-rcomments = parse_json_file(rcom_f, [])
-icomments = parse_json_file(icom_f, [])
+def pack_section(entries, budget_bytes):
+    if not entries:
+        return ["(none)", ""]
+    selected = []
+    used = 0
+    omitted = 0
+    for block in entries:
+        bsize = len(block.encode("utf-8"))
+        if used + bsize > budget_bytes:
+            if not selected:
+                selected.append(clip(block, max(256, budget_bytes - 64)))
+            else:
+                omitted += 1
+            continue
+        selected.append(block)
+        used += bsize
+    if omitted:
+        selected.append(f"[... {omitted} older entry/entries omitted to fit section budget ...]")
+    selected.append("")
+    return selected
+
+pr_obj = parse_json_file(pr_f, dict)
+reviews = parse_json_file(rev_f, list)
+rcomments = parse_json_file(rcom_f, list)
+icomments = parse_json_file(icom_f, list)
 
 lines = [
     "# Untrusted Pull Request Conversation Snapshot",
@@ -1111,60 +1132,70 @@ lines = [
     f"- Author: {(pr_obj.get('user') or {}).get('login') or '(unavailable)'}",
     "",
     "### Description",
-    clip(pr_obj.get("body", ""), 4096) or "(none)",
+    clip(pr_obj.get("body", ""), 3500) or "(none)",
     "",
-    "## Pull request reviews",
+    "## Pull request reviews (prior review first, then newest first)",
 ]
 
-if not reviews:
-    lines.append("(none)")
-else:
-    for rev in reviews:
-        if not isinstance(rev, dict):
-            continue
-        author = (rev.get("user") or {}).get("login") or "unknown"
-        rid = str(rev.get("id") or "")
-        state = rev.get("state") or "UNKNOWN"
-        commit = (rev.get("commit_id") or "")[:12]
-        submitted = rev.get("submitted_at") or ""
-        marker = " [YOUR PRIOR REVIEW]" if (prior_id and rid == prior_id) or author.lower() == reviewer else ""
-        lines.append(f"### Review #{rid} by @{author}{marker} ({state}, commit {commit}, {submitted})")
-        lines.append(clip(rev.get("body", ""), 4096) or "(empty body)")
-        lines.append("")
+prior_blocks = []
+other_blocks = []
+for rev in reversed(reviews):
+    if not isinstance(rev, dict):
+        continue
+    author = (rev.get("user") or {}).get("login") or "unknown"
+    rid = str(rev.get("id") or "")
+    state = rev.get("state") or "UNKNOWN"
+    commit = (rev.get("commit_id") or "")[:12]
+    submitted = rev.get("submitted_at") or ""
+    is_prior = bool((prior_id and rid == prior_id) or author.lower() == reviewer)
+    marker = " [YOUR PRIOR REVIEW]" if is_prior else ""
+    block = (
+        f"### Review #{rid} by @{author}{marker} ({state}, commit {commit}, {submitted})\n"
+        f"{clip(rev.get('body', ''), 3500) or '(empty body)'}\n"
+    )
+    if is_prior:
+        prior_blocks.append(block)
+    else:
+        other_blocks.append(block)
+lines.extend(pack_section(prior_blocks + other_blocks, 12288))
 
-lines.append("## Inline review comments")
-if not rcomments:
-    lines.append("(none)")
-else:
-    for c in rcomments:
-        if not isinstance(c, dict):
-            continue
-        author = (c.get("user") or {}).get("login") or "unknown"
-        path = c.get("path") or "unknown"
-        line = c.get("line") or c.get("original_line") or "?"
-        created = c.get("created_at") or ""
-        lines.append(f"- [{path}:{line}] @{author} ({created}):")
-        lines.append(clip(c.get("body", ""), 2048) or "(empty)")
-        lines.append("")
+lines.append("## Inline review comments (newest first)")
+rcomment_blocks = []
+for c in reversed(rcomments):
+    if not isinstance(c, dict):
+        continue
+    author = (c.get("user") or {}).get("login") or "unknown"
+    path = c.get("path") or "unknown"
+    line = c.get("line") or c.get("original_line") or "?"
+    created = c.get("created_at") or ""
+    rcomment_blocks.append(
+        f"- [{path}:{line}] @{author} ({created}):\n{clip(c.get('body', ''), 2048) or '(empty)'}\n"
+    )
+lines.extend(pack_section(rcomment_blocks, 8192))
 
-lines.append("## Issue conversation comments")
-if not icomments:
-    lines.append("(none)")
-else:
-    for c in icomments:
-        if not isinstance(c, dict):
-            continue
-        author = (c.get("user") or {}).get("login") or "unknown"
-        created = c.get("created_at") or ""
-        lines.append(f"- @{author} ({created}):")
-        lines.append(clip(c.get("body", ""), 2048) or "(empty)")
-        lines.append("")
+lines.append("## Issue conversation comments (newest first)")
+icomment_blocks = []
+for c in reversed(icomments):
+    if not isinstance(c, dict):
+        continue
+    author = (c.get("user") or {}).get("login") or "unknown"
+    created = c.get("created_at") or ""
+    icomment_blocks.append(
+        f"- @{author} ({created}):\n{clip(c.get('body', ''), 2048) or '(empty)'}\n"
+    )
+lines.extend(pack_section(icomment_blocks, 8192))
 
 content = "\n".join(lines).encode("utf-8")
 if len(content) > 32768:
     content = content[:32700].decode("utf-8", errors="ignore").rstrip().encode("utf-8") + b"\n\n[... snapshot truncated at 32 KiB ...]\n"
 out_path.write_bytes(content)
 PY
+    then
+        rm -f -- "$pr_f" "$rev_f" "$rcom_f" "$icom_f" "$tmp_ctx"
+        printf 'pr-review-cron: failed to format pull-request conversation snapshot for %s#%s\n' \
+            "$target_repo" "$target_number" >&2
+        return 1
+    fi
     rm -f -- "$pr_f" "$rev_f" "$rcom_f" "$icom_f"
     chmod 0444 "$tmp_ctx"
     mv -f -- "$tmp_ctx" "$pr_context_file"
@@ -2263,7 +2294,11 @@ while IFS= read -r item; do
 
     base_instructions_prompt=""
     extract_base_instructions "$pr_worktree" "$number" "$base_ref"
-    extract_pr_context "$repo" "$number"
+    if ! extract_pr_context "$repo" "$number"; then
+        failed=$((failed + 1))
+        printf 'pr-review-cron: pull-request conversation snapshot failed for %s; provider not started\n' "$item"
+        continue
+    fi
 
     sandbox_teardown_failed=0
     provider_repo="$pr_worktree"

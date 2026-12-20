@@ -178,11 +178,26 @@ elif [[ "$1" == "api" && "$2" =~ ^/repos/([^/]+/[^/]+)/pulls/([0-9]+)$ ]]; then
     row=$(awk -F'\t' -v key="$repo#$number" '$1 == key { print; exit }' "$PR_META_FILE")
     [[ -n "$row" ]] || exit 1
     IFS=$'\t' read -r _key head base_ref base_sha pr_state <<<"$row"
-    if [[ "$4" == *'.state //'* ]]; then
+    if [[ "${3:-}" != "--jq" ]]; then
+        if [[ "${PR_CONTEXT_FAIL:-}" == "pull" ]]; then
+            printf 'simulated pull context API failure\n' >&2
+            exit 9
+        fi
+        jq -cn --arg title "PR #$number" --arg body "${PR_CONTEXT_BODY:-Test PR body}" \
+            '{title:$title,body:$body,user:{login:"owner"}}'
+        exit 0
+    fi
+    if [[ "${4:-}" == *'.state //'* ]]; then
         printf '%s\n%s\n%s\n' "$head" "${WRAPPER_LIVE_BASE:-$base_ref}" "${pr_state,,}"
         exit 0
     fi
     printf '%s\n%s\n%s\nhttps://github.com/%s/pull/%s\n' "$head" "$base_ref" "$base_sha" "$repo" "$number"
+elif [[ "$1" == "api" && "$2" =~ ^/repos/[^/]+/[^/]+/pulls/[0-9]+/comments\?per_page=100$ ]]; then
+    if [[ "${PR_CONTEXT_FAIL:-}" == "review_comments" ]]; then
+        printf 'simulated review comments API failure\n' >&2
+        exit 9
+    fi
+    printf '%s\n' "${PR_CONTEXT_REVIEW_COMMENTS_JSON:-[]}"
 elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+/comments\?per_page=100$ ]]; then
     if [[ -n "${WRAPPER_ENVELOPE:-}" ]]; then
         touch "$RELIABILITY_DIR/fetched-review-details"
@@ -195,6 +210,14 @@ elif [[ "$1" == "api" && "$2" =~ /reviews/[0-9]+$ ]]; then
     fi
     printf '%s\n' '{"body":"- Fix token handling at app.txt:42-45\n- Duplicate app.txt:42\n\n### Non-blocking notes\n- Update tests at tests/check.sh:9"}'
 elif [[ "$1" == "api" && "$*" == */reviews* ]]; then
+    if [[ "$*" != *"--jq"* ]]; then
+        if [[ "${PR_CONTEXT_FAIL:-}" == "reviews" ]]; then
+            printf 'simulated reviews context API failure\n' >&2
+            exit 9
+        fi
+        printf '%s\n' "${PR_CONTEXT_REVIEWS_JSON:-[]}"
+        exit 0
+    fi
     if [[ -n "${AFTER_REVIEWS_TSV:-}" && -e "${RELIABILITY_DIR:-/nonexistent}/provider-calls" ]] &&
         { [[ -z "${AFTER_REVIEWS_ON_CALL:-}" ]] || (( $(wc -l <"$RELIABILITY_DIR/provider-calls") >= AFTER_REVIEWS_ON_CALL )); }; then
         printf '%s\n' "$AFTER_REVIEWS_TSV"
@@ -235,6 +258,10 @@ elif [[ "$1" == "api" && "$*" == */issues/*/comments\?per_page=100* ]]; then
     if [[ -n "$jq_filter" ]]; then
         jq -r "$jq_filter" <<<"$comments_json"
     else
+        if [[ "${PR_CONTEXT_FAIL:-}" == "issue_comments" ]]; then
+            printf 'simulated issue comments context API failure\n' >&2
+            exit 9
+        fi
         printf '%s\n' "$comments_json"
     fi
 elif [[ "$1" == "api" && "$*" == */timeline* ]]; then
@@ -3131,6 +3158,30 @@ EOF
     fi
     [[ "$(wc -l <"$rl_calls")" == "1" ]] ||
         fail "proxy mode ran redundant Codex fallback retry ($(wc -l <"$rl_calls") calls)"
+
+    # Verify extract_pr_context fails closed on ANY GitHub API failure (never launches provider with partial snapshot).
+    for fail_kind in pull reviews review_comments issue_comments; do
+        rm -f -- "$reliability_dir/review" "$reliability_dir/submitted-payload" \
+            "$reliability_state/provider-failures" "$reliability_state/escalations.state" "$reliability_state/pr-watch.seen" \
+            "$reliability_dir/provider-calls"
+        if run_reliability_poll owner/sandboxrepo#21 unused \
+            PR_REVIEW_PROVIDER=claude \
+            PR_REVIEW_GIT_BASE_URL="file://$sb_remotes" \
+            PR_REVIEW_CLAUDE_BIN="$claude_provider" \
+            PR_REVIEW_WRAPPER_SUBMIT=1 \
+            PR_REVIEW_SANDBOX_USER=pr-review-sandbox \
+            PR_REVIEW_SANDBOX_EXEC="$exec_hook" \
+            PR_REVIEW_TEARDOWN_CMD="$teardown_hook" \
+            PR_REVIEW_EGRESS_CHECK_CMD=true \
+            PR_CONTEXT_FAIL="$fail_kind" \
+            CONFIRM_HEAD_SHA="$sb_head_sha"; then
+            fail "extract_pr_context succeeded despite $fail_kind API failure"
+        fi
+        [[ ! -e "$reliability_dir/submitted-payload" ]] ||
+            fail "provider submitted a verdict despite $fail_kind snapshot failure"
+        grep -Fq 'pull-request conversation snapshot failed' "$reliability_state/cron.log" ||
+            fail "cron did not log snapshot failure for $fail_kind"
+    done
 
     # Verify cross-UID proxy startup uses sudo -n -u pr-review-proxy with /var/lib/pr-review-proxy and /etc/pr-review-proxy/secrets.env
     # and communicates via stdout readiness + stdin EOF shutdown (never requiring proxy access to $run_dir).
