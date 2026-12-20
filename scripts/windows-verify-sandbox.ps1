@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Runs controller-* Windows addon tests inside an OS-enforced, credential-free sandbox.
 
@@ -100,42 +100,95 @@ function Test-SandboxIsolation {
     }
     $userSid = $localUser.SID.Value
 
-    foreach ($privGroup in @("Administrators", "Backup Operators")) {
-        $members = Get-LocalGroupMember -Group $privGroup -ErrorAction SilentlyContinue
+    # Fail closed on privileged group checks using well-known SIDs (Administrators, Backup Operators).
+    foreach ($priv in @(
+        @{ Name = "Administrators"; Sid = "S-1-5-32-544"; Required = $true },
+        @{ Name = "Backup Operators"; Sid = "S-1-5-32-551"; Required = $false }
+    )) {
+        $groupObj = $null
+        try {
+            $groupObj = Get-LocalGroup -SID $priv.Sid -ErrorAction Stop
+        } catch [Microsoft.PowerShell.Commands.GroupNotFoundException] {
+            if ($priv.Required) {
+                throw "Required privileged group '$($priv.Name)' ($($priv.Sid)) could not be resolved"
+            }
+            continue
+        }
+        $members = Get-LocalGroupMember -SID $groupObj.SID -ErrorAction Stop
         foreach ($member in $members) {
             if ($member.SID.Value -eq $userSid) {
-                throw "Sandbox user '$UserName' must not be a member of $privGroup"
+                throw "Sandbox user '$UserName' must not be a member of $($priv.Name)"
             }
         }
     }
 
     # Require an explicit inherited Deny ACE for SandboxUser covering ReadData/ListDirectory on the maintainer
-    # profile and all child folders/files. NTFS evaluates explicit Deny before any Allow regardless of groups.
+    # profile (this folder, subfolders, and files — rejecting NoPropagateInherit and InheritOnly), and verify
+    # sensitive child directories do not break inheritance or grant explicit Allow overrides.
     if (-not [string]::IsNullOrWhiteSpace($ProfilePath) -and (Test-Path -LiteralPath $ProfilePath)) {
-        $acl = Get-Acl -LiteralPath $ProfilePath
         $readMask = [int][System.Security.AccessControl.FileSystemRights]::ReadData
         $inheritMask = [int]([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
-        $hasReadDeny = $false
-        foreach ($rule in $acl.Access) {
-            $id = $rule.IdentityReference.Value
-            if ($id -like "*\$UserName" -or $id -eq $UserName -or $id -eq $userSid) {
-                if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny) {
-                    $rightsInt = [int]$rule.FileSystemRights
-                    $inhInt = [int]$rule.InheritanceFlags
-                    $noProp = ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::NoPropagateInherit) -ne 0
-                    if (($rightsInt -band $readMask) -eq $readMask -and ($inhInt -band $inheritMask) -eq $inheritMask -and -not $noProp) {
-                        $hasReadDeny = $true
+
+        $testExplicitReadDeny = {
+            param($AclObj, [bool]$RequireInheritAll)
+            foreach ($rule in $AclObj.Access) {
+                $id = $rule.IdentityReference.Value
+                if ($id -like "*\$UserName" -or $id -eq $UserName -or $id -eq $userSid) {
+                    if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny -and -not $rule.IsInherited) {
+                        $rightsInt = [int]$rule.FileSystemRights
+                        if (($rightsInt -band $readMask) -ne $readMask) { continue }
+                        if ($RequireInheritAll) {
+                            $inhInt = [int]$rule.InheritanceFlags
+                            $propNone = ($rule.PropagationFlags -eq [System.Security.AccessControl.PropagationFlags]::None)
+                            if (($inhInt -band $inheritMask) -eq $inheritMask -and $propNone) {
+                                return $true
+                            }
+                        } else {
+                            $inheritOnly = ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0
+                            if (-not $inheritOnly) {
+                                return $true
+                            }
+                        }
                     }
                 }
             }
+            return $false
         }
-        if (-not $hasReadDeny) {
-            throw "Maintainer profile '$ProfilePath' lacks an explicit inherited Read Deny ACE (OI)(CI) for sandbox user '$UserName'"
+
+        $acl = Get-Acl -LiteralPath $ProfilePath
+        if (-not (& $testExplicitReadDeny $acl $true)) {
+            throw "Maintainer profile '$ProfilePath' lacks an explicit inherited Read Deny ACE (OI)(CI) applying to this folder and children for '$UserName'"
+        }
+
+        $sensitiveSubdirs = @(
+            ".config", ".config\gh", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".codex", ".claude", ".gemini"
+        )
+        foreach ($rel in $sensitiveSubdirs) {
+            $subPath = Join-Path $ProfilePath $rel
+            if (-not (Test-Path -LiteralPath $subPath)) { continue }
+            $subAcl = Get-Acl -LiteralPath $subPath
+            if (& $testExplicitReadDeny $subAcl $false) {
+                continue
+            }
+            if ($subAcl.AreAccessRulesProtected) {
+                throw "Sensitive directory '$subPath' has protected inheritance without an explicit Read Deny ACE for '$UserName'"
+            }
+            foreach ($rule in $subAcl.Access) {
+                if ($rule.IsInherited) { continue }
+                if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+                $id = $rule.IdentityReference.Value
+                if (
+                    $id -like "*\$UserName" -or $id -eq $UserName -or $id -eq $userSid -or
+                    $id -eq "BUILTIN\Users" -or $id -eq "Everyone" -or $id -eq "NT AUTHORITY\Authenticated Users"
+                ) {
+                    throw "Sensitive directory '$subPath' has an explicit Allow ACE for '$id' that overrides inherited Deny"
+                }
+            }
         }
     }
 
-    # Verify effective active-store outbound firewall block rule covers every active network profile
-    # and Windows Firewall is enabled on every active profile.
+    # Verify effective active-store outbound firewall block rule covers every active network profile,
+    # Windows Firewall is explicitly enabled on every active profile, and no filter narrows the block.
     $fwRule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $RuleName -ErrorAction SilentlyContinue
     if ($null -eq $fwRule) {
         $fwRule = Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName $RuleName -ErrorAction SilentlyContinue
@@ -143,12 +196,29 @@ function Test-SandboxIsolation {
     if ($null -eq $fwRule) {
         throw "Effective ActiveStore outbound Windows Firewall block rule '$RuleName' is missing"
     }
-    if ($fwRule.Enabled -ne "True" -or $fwRule.Direction -ne "Outbound" -or $fwRule.Action -ne "Block") {
+    if ($fwRule.Enabled.ToString() -ne "True" -or $fwRule.Direction.ToString() -ne "Outbound" -or $fwRule.Action.ToString() -ne "Block") {
         throw "Firewall rule '$RuleName' must be enabled, Outbound, and Block"
     }
     $secFilter = $fwRule | Get-NetFirewallSecurityFilter -ErrorAction Stop
     if ([string]::IsNullOrWhiteSpace($secFilter.LocalUser) -or ($secFilter.LocalUser -notlike "*$userSid*")) {
         throw "Firewall rule '$RuleName' does not bind LocalUser to SID $userSid"
+    }
+
+    $appFilter = $fwRule | Get-NetFirewallApplicationFilter -ErrorAction Stop
+    if (-not [string]::IsNullOrWhiteSpace($appFilter.Program) -and $appFilter.Program.ToString() -ne "Any") {
+        throw "Firewall rule '$RuleName' must apply to Program=Any (got $($appFilter.Program))"
+    }
+    $addrFilter = $fwRule | Get-NetFirewallAddressFilter -ErrorAction Stop
+    if (($addrFilter.LocalAddress -join ",") -ne "Any" -or ($addrFilter.RemoteAddress -join ",") -ne "Any") {
+        throw "Firewall rule '$RuleName' must apply to LocalAddress=Any and RemoteAddress=Any"
+    }
+    $portFilter = $fwRule | Get-NetFirewallPortFilter -ErrorAction Stop
+    if ($portFilter.Protocol.ToString() -ne "Any" -or ($portFilter.LocalPort -join ",") -ne "Any" -or ($portFilter.RemotePort -join ",") -ne "Any") {
+        throw "Firewall rule '$RuleName' must apply to Protocol=Any, LocalPort=Any, and RemotePort=Any"
+    }
+    $ifFilter = $fwRule | Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop
+    if ($ifFilter.InterfaceType.ToString() -ne "Any") {
+        throw "Firewall rule '$RuleName' must apply to InterfaceType=Any (got $($ifFilter.InterfaceType))"
     }
 
     $activeProfiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
@@ -164,8 +234,8 @@ function Test-SandboxIsolation {
     $ruleProfileText = $fwRule.Profile.ToString()
     foreach ($prof in $activeProfiles) {
         $fwProf = Get-NetFirewallProfile -Name $prof -ErrorAction Stop
-        if (-not $fwProf.Enabled) {
-            throw "Windows Firewall profile '$prof' is disabled"
+        if ($fwProf.Enabled.ToString() -ne "True") {
+            throw "Windows Firewall profile '$prof' is not explicitly enabled (Enabled=$($fwProf.Enabled))"
         }
         if ($ruleProfileText -ne "Any" -and ($ruleProfileText -notmatch "\b$prof\b")) {
             throw "Firewall rule '$RuleName' (Profile=$ruleProfileText) does not cover active profile '$prof'"

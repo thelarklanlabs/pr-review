@@ -814,12 +814,14 @@ PY
     prs_handoff_tid=$(jq -r '.handoff_thread_id // ""' <<<"$prs_state")
     pf_handoff_sha=$(jq -r '.preflight_handoff_sha // ""' <<<"$pf_state")
     pf_handoff_reason=$(jq -r '.preflight_handoff_reason // ""' <<<"$pf_state")
+    pf_handoff_label_applied=$(jq -r 'if .preflight_handoff_label_applied == false then "false" else "true" end' <<<"$pf_state")
     pf_handoff_comment_posted=$(jq -r 'if .preflight_handoff_comment_posted == true then "true" else "false" end' <<<"$pf_state")
     pf_ready_sha=$(jq -r '.ready_head_sha // ""' <<<"$pf_state")
 
     # Step 6a: Re-entry after needs-human (MUST run before active needs-human skip).
+    # Only treat absent needs-human as an owner removal if the handoff label was actually applied.
     reentry_reset=0
-    if [[ "$prs_status" == "needs_human" || -n "$pf_handoff_sha" ]]; then
+    if [[ "$prs_status" == "needs_human" || ( -n "$pf_handoff_sha" && "$pf_handoff_label_applied" == "true" ) ]]; then
         if [[ "$has_escalate" != "true" ]]; then
             reentry_reset=1
         elif [[ "$pr_author_is_bot" == "true" && "$pf_handoff_reason" == "awaiting_owner_approval" && "$owner_approved" == "true" ]]; then
@@ -843,7 +845,7 @@ PY
                 write_atomic_file "$prs_file" "${prs_state}"$'\n'
             fi
             # Clear preflight dedupe fields too so same-head re-entry immediately re-dispatches.
-            pf_state=$(jq -c '.preflight_handoff_sha = null | .preflight_handoff_reason = null | .preflight_handoff_comment_posted = false | .last_fingerprint = null | .last_dispatched_at = null | .retry_epoch = 0' <<<"$pf_state")
+            pf_state=$(jq -c '.preflight_handoff_sha = null | .preflight_handoff_reason = null | .preflight_handoff_label_applied = false | .preflight_handoff_comment_posted = false | .last_fingerprint = null | .last_dispatched_at = null | .retry_epoch = 0' <<<"$pf_state")
             write_atomic_file "$pf_file" "${pf_state}"$'\n'
         fi
         prs_status="active"
@@ -851,6 +853,7 @@ PY
         prs_handoff_tid=""
         pf_handoff_sha=""
         pf_handoff_reason=""
+        pf_handoff_label_applied="false"
         pf_handoff_comment_posted="false"
     fi
 
@@ -910,13 +913,19 @@ PY
                     else
                         # Persist handoff state BEFORE mutating labels so a crash/comment failure retries on next poll.
                         if [[ "$pf_handoff_sha" != "$head_sha" || "$pf_handoff_reason" != "unsafe_controller_automerge" ]]; then
-                            pf_state=$(jq -c --arg sha "$head_sha" '.preflight_handoff_sha = $sha | .preflight_handoff_reason = "unsafe_controller_automerge" | .preflight_handoff_comment_posted = false' <<<"$pf_state")
+                            pf_state=$(jq -c --arg sha "$head_sha" '.preflight_handoff_sha = $sha | .preflight_handoff_reason = "unsafe_controller_automerge" | .preflight_handoff_label_applied = false | .preflight_handoff_comment_posted = false' <<<"$pf_state")
                             write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                            pf_handoff_label_applied="false"
                             pf_handoff_comment_posted="false"
                         fi
                         if [[ "$has_escalate" != "true" ]]; then
                             _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/labels" \
                                 -f "labels[]=$PR_SHEPHERD_ESCALATE_LABEL" </dev/null >/dev/null
+                        fi
+                        if [[ "$pf_handoff_label_applied" != "true" ]]; then
+                            pf_state=$(jq -c '.preflight_handoff_label_applied = true' <<<"$pf_state")
+                            write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                            pf_handoff_label_applied="true"
                         fi
                         if [[ "$pf_handoff_comment_posted" != "true" ]]; then
                             _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/comments" \
@@ -1000,13 +1009,19 @@ PY
                 else
                     # Persist handoff state BEFORE mutating labels so a crash/comment failure retries on next poll.
                     if [[ "$pf_handoff_sha" != "$head_sha" || "$pf_handoff_reason" != "awaiting_owner_approval" ]]; then
-                        pf_state=$(jq -c --arg sha "$head_sha" '.preflight_handoff_sha = $sha | .preflight_handoff_reason = "awaiting_owner_approval" | .preflight_handoff_comment_posted = false' <<<"$pf_state")
+                        pf_state=$(jq -c --arg sha "$head_sha" '.preflight_handoff_sha = $sha | .preflight_handoff_reason = "awaiting_owner_approval" | .preflight_handoff_label_applied = false | .preflight_handoff_comment_posted = false' <<<"$pf_state")
                         write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                        pf_handoff_label_applied="false"
                         pf_handoff_comment_posted="false"
                     fi
                     if [[ "$has_escalate" != "true" ]]; then
                         _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/labels" \
                             -f "labels[]=$PR_SHEPHERD_ESCALATE_LABEL" </dev/null >/dev/null
+                    fi
+                    if [[ "$pf_handoff_label_applied" != "true" ]]; then
+                        pf_state=$(jq -c '.preflight_handoff_label_applied = true' <<<"$pf_state")
+                        write_atomic_file "$pf_file" "${pf_state}"$'\n'
+                        pf_handoff_label_applied="true"
                     fi
                     if [[ "$pf_handoff_comment_posted" != "true" ]]; then
                         _pr_common_timeout_gh api -X POST "/repos/$repo/issues/$number/comments" \
