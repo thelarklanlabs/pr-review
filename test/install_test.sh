@@ -87,7 +87,7 @@ assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_MODEL=opus' "claude model misma
 assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_EFFORT=medium' "claude effort mismatch"
 assert_contains "$claude_cron" 'PR_REVIEW_PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"' "claude PATH missing"
 
-assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_MODEL=sonnet' "claude delta model mismatch"
+assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_MODEL=opus' "claude delta model mismatch"
 assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_EFFORT=medium' "claude delta effort mismatch"
 
 for invalid in 'two words' 'opus;false'; do
