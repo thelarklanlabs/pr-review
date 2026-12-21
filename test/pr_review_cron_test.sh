@@ -398,6 +398,16 @@ if [[ -n "${PROVIDER_HEAD_FILE:-}" ]]; then
     done
     set -- "${args[@]}"
 fi
+if [[ -n "${PROVIDER_BUILD_CAPTURE:-}" ]]; then
+    printf '%s\n' "${CARGO_TARGET_DIR:-}" >"$PROVIDER_BUILD_CAPTURE"
+    while [[ "$1" != --add-dir ]]; do shift; done
+    for build_dir in "$CARGO_TARGET_DIR/debug" "$PWD/target/locked" "$2/target/debug"; do
+        mkdir -p "$build_dir"
+        printf 'object\n' >"$build_dir/lib.rlib"
+    done
+    chmod 0500 "$PWD/target/locked" "$2/target/debug"
+    if [[ "${PROVIDER_BUILD_FAIL:-0}" == 1 ]]; then exit 1; fi
+fi
 printf '%s\n' "$@" >"$PROVIDER_ARGS"
 touch "$REVIEW_SUBMITTED"
 printf 'submitted test review\n'
@@ -566,8 +576,17 @@ grep -Fq '## Blocking bar' "$provider_args" ||
     fail "review prompt does not define the blocking bar"
 grep -Fq 'Non-blocking notes' "$provider_args" ||
     fail "review prompt does not put non-blocking findings in the approval"
-grep -Fq 'however rare the trigger' "$provider_args" ||
-    fail "review prompt lets rarity override security, data-loss, or required-check impact"
+grep -Fq 'reachable under the actual deployment and threat model' "$provider_args" ||
+    fail "review prompt does not require realistic reachability for a blocking finding"
+if grep -Fq 'however rare the trigger' "$provider_args"; then
+    fail "review prompt still lets any rare trigger block"
+fi
+grep -Fq 'Do not inflate an advisory idea into a blocking finding' "$provider_args" ||
+    fail "review prompt does not calibrate advisory severity"
+grep -Fq 'Do not repeat a heavy suite locally' "$provider_args" ||
+    fail "review prompt does not rely on CI for the full workspace suite"
+grep -Fq "build caches (such as CARGO_TARGET_DIR) inside $expected_scratch; do not write build artifacts to /tmp" "$provider_args" ||
+    fail "review prompt does not keep build output in the scratch directory"
 grep -Fq '## Review rounds' "$provider_args" ||
     fail "SKILL.md review prompt does not include ## Review rounds"
 if grep -Fqx 'name: pr-code-review' "$provider_args"; then
@@ -617,10 +636,12 @@ grep -Fq 'Earlier change requests by review-bot on this pull request: 0' "$provi
     fail "change-request count was not zero without earlier change requests"
 grep -Fq 'A concern is resolved when the fix handles the reported case' "$provider_args" ||
     fail "delta review does not limit prior concerns to the reported case"
-grep -Fq 'Report rare or contrived cases in the fix as non-blocking notes, unless they have a security' "$provider_args" ||
+grep -Fq 'Report rare or contrived cases in the fix as non-blocking notes, even when they have a security' "$provider_args" ||
     fail "delta review does not make contrived cases non-blocking"
 grep -Fq '## Review rounds' "$provider_args" ||
     fail "delta review does not include the review-round scope limit"
+grep -Fq 'when earlier change requests are 1 or more' "$provider_args" ||
+    fail "delta review does not narrow the blocking scope after one change request"
 
 # The prompt counts distinct head commits where this reviewer requested changes.
 rm -- "$review_marker"
@@ -948,6 +969,54 @@ PROVIDER_ARGS="$provider_args" \
 assert_arg_pair "$provider_args" --effort high \
     "Antigravity did not pass explicit PR_REVIEW_ANTIGRAVITY_EFFORT"
 
+# 6b. Without a sandbox, build output stays in scratch and is removed after a failed or a confirmed review.
+gemini_effort="$home_dir/.local/share/pr-review/work/prs/owner__gemini__pr-9"
+build_capture="$test_dir/provider-build"
+run_build_case() {
+    local build_fail="$1"
+    rm -f -- "$review_marker" "$build_capture" "$home_dir/.local/state/pr-review/provider-failures"
+    HOME="$home_dir" \
+    PATH="$fake_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_PROVIDER=codex \
+    PR_REVIEW_PATH="$fake_bin:$toolchain_bin:/usr/local/bin:/usr/bin:/bin" \
+    PR_REVIEW_WATCH_BIN="$fake_bin/pr-watch" \
+    PR_REVIEW_CODEX_BIN="$fake_bin/codex" \
+    PR_REVIEW_GIT_BASE_URL="file://$remotes_root" \
+    PR_REVIEW_TIMEOUT=5s \
+    PR_WATCH_ITEM=owner/gemini#9 \
+    PR_WATCH_RECORD_STATE=0 \
+    PR_META_FILE="$pr_meta_file" \
+    ACTIVE_HEAD_SHA="$gemini_head" \
+    REVIEW_SUBMITTED="$review_marker" \
+    PROVIDER_ARGS="$provider_args" \
+    PROVIDER_BUILD_CAPTURE="$build_capture" \
+    PROVIDER_BUILD_FAIL="$build_fail" \
+        "$project_dir/bin/pr-review-cron"
+}
+assert_clean_workspace() {
+    local effort_dir="$1" label="$2"
+    [[ -d "$effort_dir/scratch" && -z "$(ls -A "$effort_dir/scratch")" ]] ||
+        fail "$label left files in the scratch directory"
+    [[ -f "$effort_dir/repo/app.txt" && ! -e "$effort_dir/repo/target" ]] ||
+        fail "$label left build output in the worktree or removed the checkout"
+}
+for build_fail in 1 0; do
+    build_status=0
+    run_build_case "$build_fail" || build_status=$?
+    [[ "$build_status" == "$build_fail" ]] || fail "build case $build_fail exited $build_status"
+    [[ "$(cat "$build_capture")" == "$gemini_effort/scratch/cargo-target" ]] ||
+        fail "unsandboxed provider did not receive CARGO_TARGET_DIR inside scratch"
+    assert_clean_workspace "$gemini_effort" "build case $build_fail"
+done
+[[ -f "$gemini_effort/pr.meta" && -s "$gemini_effort/review-baseline" ]] ||
+    fail "workspace cleanup removed the review state"
+rm -f -- "$home_dir/.local/state/pr-review/provider-failures"
+
+# Simulate build output from an interrupted run. The hourly pass in step 7 must remove it from the OPEN workspace.
+mkdir -p "$gemini_effort/scratch/target" "$gemini_effort/repo/target"
+printf 'object\n' >"$gemini_effort/scratch/target/lib.rlib"
+printf 'object\n' >"$gemini_effort/repo/target/lib.rlib"
+
 # 7. Cleanup removes MERGED/CLOSED PR workspaces while keeping OPEN workspaces and bare repos.
 sed -i 's|^owner/repository#7\(.*\)OPEN$|owner/repository#7\1MERGED|' "$pr_meta_file"
 sed -i 's|^owner/claude#8\(.*\)OPEN$|owner/claude#8\1CLOSED|' "$pr_meta_file"
@@ -969,6 +1038,7 @@ PR_META_FILE="$pr_meta_file" \
     fail "CLOSED PR workspace was not cleaned up"
 [[ -d "$home_dir/.local/share/pr-review/work/prs/owner__gemini__pr-9/repo" ]] ||
     fail "OPEN PR workspace was wrongly removed"
+assert_clean_workspace "$gemini_effort" "hourly cleanup"
 [[ -d "$home_dir/.local/share/pr-review/work/repos/owner/repository.git" ]] ||
     fail "bare repo cache was wrongly removed during PR cleanup"
 grep -Fq 'cleaned up MERGED PR workspace owner/repository#7' \
@@ -2869,6 +2939,8 @@ git diff --stat "refs/pr-review/bases/21...HEAD" >"$repro_capture"
 # Write ephemeral files in HOME and TMPDIR.
 printf 'ephemeral-home-marker\n' >"\$HOME/marker.txt"
 printf 'ephemeral-tmp-marker\n' >"\$TMPDIR/marker.txt"
+mkdir -p "\$CARGO_TARGET_DIR/debug"
+printf 'object\n' >"\$CARGO_TARGET_DIR/debug/lib.rlib"
 [[ -f "\$TMPDIR/pr-context.md" ]]
 stat -c '%a' "\$TMPDIR/pr-context.md" >>"$repro_capture"
 grep -Fq 'Untrusted Pull Request Conversation Snapshot' "\$TMPDIR/pr-context.md"
@@ -2999,6 +3071,11 @@ EOF
     used_home=$(<"$home_path_file")
     [[ "$used_home" != "$home_dir" ]] || fail "sandboxed provider used real HOME instead of ephemeral HOME"
     [[ ! -e "$used_home" ]] || fail "ephemeral HOME directory survived after run"
+    local used_cargo_target
+    used_cargo_target=$(sed -n 's/^CARGO_TARGET_DIR=//p' "$env_capture")
+    [[ "$used_cargo_target" == "$(dirname -- "$used_home")/tmp/cargo-target" ]] ||
+        fail "sandboxed provider did not receive CARGO_TARGET_DIR inside its disposable scratch"
+    [[ ! -e "$used_cargo_target" ]] || fail "sandboxed Cargo build output survived after run"
 
     # (d) Base-ref AGENTS.md extracted into prompt; malicious PR-head AGENTS.md NOT in prompt.
     grep -Fq 'Trusted base-branch repository instructions (from origin/main)' "$args_capture" ||

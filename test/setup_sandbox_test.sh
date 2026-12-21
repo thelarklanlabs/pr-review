@@ -348,10 +348,12 @@ run_cwd="$test_dir/run-cwd"
 mkdir -p "$run_cwd"
 env_out=$(GH_TOKEN=secret-gh ANTHROPIC_API_KEY=secret-anth \
     "$runner_bin" --chdir "$run_cwd" --env "PATH=$PATH" --env "HOME=$run_cwd" --env "LC_ALL=C" \
+    --env "CARGO_TARGET_DIR=$run_cwd/cargo-target" \
     --env "CODEX_API_KEY=pr-review-proxy-placeholder" -- \
     bash -c 'pwd; env | sort')
 assert_contains "$env_out" "$run_cwd" "sandbox-run did not switch to --chdir"
 assert_contains "$env_out" "HOME=$run_cwd" "sandbox-run did not set allowlisted HOME"
+assert_contains "$env_out" "CARGO_TARGET_DIR=$run_cwd/cargo-target" "sandbox-run did not set allowlisted CARGO_TARGET_DIR"
 assert_contains "$env_out" "CODEX_API_KEY=pr-review-proxy-placeholder" "sandbox-run did not pass placeholder key"
 assert_not_contains "$env_out" 'GH_TOKEN' "sandbox-run leaked GH_TOKEN"
 assert_not_contains "$env_out" 'ANTHROPIC_API_KEY' "sandbox-run leaked ANTHROPIC_API_KEY"

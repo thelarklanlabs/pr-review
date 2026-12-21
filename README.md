@@ -63,7 +63,9 @@ On a repository with a ruleset, a pull request without the label stays blocked, 
 
 Each bot host maintains a bare repository cache under `~/.local/share/pr-review/work/repos/` and one detached worktree per active pull request under `~/.local/share/pr-review/work/prs/`.
 `bin/pr-review-cron` updates the worktree to the exact head commit, passes the incremental diff range (`<prior_sha>..HEAD`) when available, and inlines the `pr-code-review` skill.
-Closed and merged pull-request worktrees are removed automatically on an hourly cleanup pass.
+Each provider gets a `CARGO_TARGET_DIR` inside its scratch directory, so build output does not go to `/tmp`.
+After each review, `bin/pr-review-cron` empties the scratch directory and removes untracked files from the worktree.
+The hourly cleanup pass does the same for idle open pull requests, and removes the worktrees of closed and merged pull requests.
 When upgrading an older host that has ad-hoc clones directly under `~/.local/share/pr-review/work/`, remove those legacy directories manually after verifying the new layout.
 All roles run `bin/pr-review-update` hourly at minute `19` (`19 * * * *`).
 The updater shares the review lock and waits up to 50 minutes for a running review to finish.
