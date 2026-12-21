@@ -37,7 +37,7 @@ validate_env_pair() {
     value="${BASH_REMATCH[2]}"
     case "$key" in
         PATH | HOME | TMPDIR | LC_ALL | LANG | TERM | CI | NO_COLOR | \
-        PIP_INDEX_URL | npm_config_registry | \
+        CARGO_TARGET_DIR | PIP_INDEX_URL | npm_config_registry | \
         ANTHROPIC_BASE_URL | GOOGLE_GEMINI_BASE_URL | \
         GEMINI_CLI_TRUST_WORKSPACE | GEMINI_CLI_HOME | \
         NODE_EXTRA_CA_CERTS | SSL_CERT_FILE | REQUESTS_CA_BUNDLE)

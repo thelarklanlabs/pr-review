@@ -22,8 +22,9 @@ Use this branch for a `delta-re-review` after new commits or a `same-head-follow
    Identify the highest-risk behavior added or changed since `<prior_sha>`.
    Check whether that behavior fails in normal use, or whether tests could pass while documented behavior still fails.
    Classify each finding with the blocking bar in `SKILL.md`.
-   Apply the [Review rounds](SKILL.md#review-rounds) limits in `SKILL.md` when earlier change requests are 2 or more.
-   Report rare or contrived cases in the fix as non-blocking notes, unless they have a security, data-loss, or required-check impact.
-   A required-check impact is a failure on the files, tests, or realistic inputs of the pull request.
+   For a `delta-re-review`, apply the [Review rounds](SKILL.md#review-rounds) limits in `SKILL.md` when earlier change requests are 1 or more.
+   Apply these limits without exception when earlier change requests are 2 or more.
+   Report rare or contrived cases in the fix as non-blocking notes, even when they have a security or data-loss label.
+   A required-check failure is blocking only on the files, tests, or realistic inputs of the pull request.
    A synthetic variant for syntax or features that the repository does not use is a non-blocking note.
    Done when each changed behavior that normal use reaches is verified.

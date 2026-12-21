@@ -19,6 +19,8 @@ Re-read live pull request state directly from GitHub via `gh` before taking any 
 - Keep verification credential-free. Do not run PR-controlled test or build commands directly as `thelarklan` or `thela`; always run them through `bin/pr-shepherd-verify` or `scripts/windows-verify-sandbox.ps1`.
 - Protect host secrets. Do not read `.env`, `.pem`, or key files, and do not print credentials.
 - Prefix every GitHub comment and inline reply with `🤖 [pr-shepherd]`.
+- Address only blocking findings and required non-quorum CI failures.
+  Never edit code for an `advisory` finding or an item under `Non-blocking notes`, even when the change is small.
 
 ## Steps
 
@@ -89,10 +91,30 @@ Before taking any fix or pushback action, read `round_count` from `prs/<key>.jso
 - If `round_count >= 3`, skip Step 5 fixes and pushbacks and continue to Step 6 and Step 7.
 
 Inspect required non-quorum CI failures (`bot-review-quorum` failures are not CI failures) and all unresolved bot review threads or blocking bot review bodies.
+Leave `advisory` findings and `Non-blocking notes` for the maintainer, without a code change or a reply.
 
-Classify each finding as **Fix**, **Pushback**, or **Escalate**:
+Before you implement a fix, check the complexity circuit breaker.
+It trips when one of these conditions is true:
 
-- **Fix:** Concrete, evidence-backed defect or required CI failure within PR scope.
+- One bot finding needs disproportionate new machinery.
+  An example is more than about 100 lines of new transactional, parser, or platform-specific infrastructure.
+- All shepherd fix commits together, with this fix, would grow the net diff of the PR by more than 30%.
+  Measure size as insertions plus deletions from `git diff --shortstat origin/<base>...HEAD`.
+  Growth is `shepherd_growth_lines` from `prs/<key>.json` (0 when absent) plus the size increase from this fix.
+  Compare growth with the current size minus `shepherd_growth_lines`.
+  Ignore this condition while total growth is 20 lines or less, so that a small PR can still get a small fix.
+
+When the circuit breaker trips, do not implement the fix:
+
+- Use **Pushback** if the finding is esoteric, hypothetical, or outside the deployment model of the repository.
+- Use **Escalate** for all other findings, including genuine in-scope defects, architectural trade-offs, and required CI failures.
+
+When two of three bots approve and one bot insists on an obscure edge case, do not add code for that case.
+Use **Pushback** first, then **Escalate** so that a human can decide on `/quorum waive`.
+
+Classify each blocking finding or required CI failure as **Fix**, **Pushback**, or **Escalate**:
+
+- **Fix:** Concrete, evidence-backed blocking defect or required CI failure within PR scope that does not trip the circuit breaker.
   1. Make the minimal code change in the worktree.
   2. Discover the verification command in order:
      - `bash scripts/verify.sh` if present.
@@ -103,18 +125,19 @@ Classify each finding as **Fix**, **Pushback**, or **Escalate**:
   4. Commit with a plain commit message using standard `thelarklan` Git identity and zero AI trailers.
   5. Recheck live `bot-shepherd` label and `head_sha`, then push `git push origin HEAD:<head_branch>`.
      Abort and release the lock on non-fast-forward rejection.
+     After the push, add the size increase from this fix to `shepherd_growth_lines` in `prs/<key>.json`.
   6. Post a concise `🤖 [pr-shepherd]` inline reply via:
      `gh api -X POST repos/$owner/$repo/pulls/$num/comments/$comment_id/replies -F body=@$reply_file`.
      Leave the thread unresolved so `bin/pr-watch` wakes the bot for re-review.
 
-- **Pushback:** False positive, out-of-scope refactor, or unnecessary churn.
+- **Pushback:** False positive, out-of-scope refactor, unnecessary churn, or a hypothetical case outside the deployment model of the repository.
   1. Key the finding as `thread:<thread_id>` (inline) or `top:<bot>:<file_or_global>:<normalized_slug>` (top-level).
   2. Check `prs/<key>.json:pushbacks`. Escalate if the bot already insisted on the same key or if another reply would exceed `PR_WATCH_MAX_FOLLOWUPS=2`.
   3. Post a concise `🤖 [pr-shepherd]` inline reply (leaving the thread open).
      For top-level-only review bodies, post a PR comment with `🤖 [pr-shepherd]` on line 1 and `@<bot> review` on line 2.
   4. Record the pushback in `prs/<key>.json:pushbacks` and append `{record_type:"pushback", entry_id, timestamp, repo, pr_number, head_sha, bot, key, finding_summary, pushback_reason}` to `~/.local/state/pr-shepherd/feedback-log.jsonl`.
 
-- **Escalate:** Architectural, security, or policy judgment, repeated insistence, merge conflict, untrusted PR, or circuit breaker hit.
+- **Escalate:** Architectural, security, or policy judgment, repeated insistence, merge conflict, untrusted PR, or a circuit breaker hit that does not qualify for **Pushback**.
 
 Done when every blocking finding is fixed, pushed back, or marked for escalation.
 
@@ -151,6 +174,7 @@ Done when Windows verification passed, failed into triage, deferred cleanly, or 
    - While any check or bot review remains pending, record `last_tick_result: "waiting_round3_settle"` without incrementing `no_progress_count`.
    - Once settled, escalate immediately (Step 8) if any check failed or any bot still requests changes.
 3. Skip `no_progress_count` during intentional waits (`waiting_round3_settle` or `home-oven` deferral).
+   If only `advisory` findings or `Non-blocking notes` remain, record `last_tick_result: "advisory_only"` and do not increment `no_progress_count`.
    Otherwise, increment `no_progress_count` and record `last_tick_result: "no_progress"` on zero-action repeats of `(head_sha, condition)`.
    Escalate if `no_progress_count >= 2`.
 4. Atomically write updated `prs/<key>.json` (`schema_version`, `repo`, `number`, `head_sha`, `head_branch`, `status`, `updated_at`, `last_tick_at`, `last_tick_fingerprint`, `last_tick_result`, counters, `pushbacks`, `windows_verification`, `probe_mismatch_until`, `pending_transition`, `handoff_thread_id`).

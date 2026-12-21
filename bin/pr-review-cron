@@ -872,6 +872,28 @@ read_skill_body() {
     ' "$file"
 }
 
+# Empty the scratch directory and remove untracked files from the worktree of one pull request.
+# Keep the checkout, pr.meta, and review-baseline, because the next review uses them.
+clean_pr_workspace() {
+    local effort_dir="$1" dir rc=0
+    local worktree="$effort_dir/repo" scratch="$effort_dir/scratch"
+
+    # Build tools can leave read-only directories, which block deletion.
+    for dir in "$worktree" "$scratch"; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        find "$dir" -type d ! -perm -u=rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
+    done
+    rm -rf -- "$scratch" || rc=1
+    mkdir -p -- "$scratch" || rc=1
+    if [[ -f "$worktree/.git" ]]; then
+        git -C "$worktree" clean -ffdxq >&2 || rc=1
+    fi
+    if (( rc != 0 )); then
+        printf 'pr-review-cron: warning: could not clean pull-request workspace %s\n' "$effort_dir" >&2
+    fi
+    return "$rc"
+}
+
 prepare_pr_worktree() {
     local repo="$1" number="$2" base_ref="$3" current_head="$4"
     local repo_owner repo_name bare_repo effort_dir pr_worktree pr_scratch remote_url
@@ -939,7 +961,7 @@ prepare_pr_worktree() {
     fi
 
     git -C "$pr_worktree" reset --hard "$current_head" >&2 || return 1
-    git -C "$pr_worktree" clean -ffdx >&2 || return 1
+    clean_pr_workspace "$effort_dir" || return 1
 
     actual_head=$(git -C "$pr_worktree" rev-parse HEAD 2>/dev/null || true)
     if [[ "$actual_head" != "$current_head" ]]; then
@@ -1486,6 +1508,10 @@ cleanup_closed_pr_worktrees() {
                 printf '[%s] cleaned up %s PR workspace %s#%s\n' \
                     "$(date --iso-8601=seconds)" "$pr_state" "$meta_repo" "$meta_number"
                 ;;
+            *)
+                # Remove build output that an interrupted run left in an idle workspace.
+                clean_pr_workspace "$entry" || true
+                ;;
         esac
     done
 }
@@ -1618,7 +1644,7 @@ run_provider() {
     local -a timeout_args=(--signal=TERM "--kill-after=${kill_after_s}s" "$effective_timeout")
     local -a codex_args claude_args agy_args gemini_args gemini_env
     local -a provider_cmd=() sandbox_env=() isolated_args=()
-    local target_cwd="$pr_scratch"
+    local target_cwd="$pr_scratch" cargo_target_dir="$provider_scratch/cargo-target"
 
     if (( provider_sandbox_active == 1 )); then
         if (( disposable_copy == 1 )) && [[ -n "$disposable_repo" ]]; then
@@ -1628,6 +1654,7 @@ run_provider() {
             "PATH=$PATH"
             "HOME=$ephemeral_home"
             "TMPDIR=$ephemeral_tmp"
+            "CARGO_TARGET_DIR=$cargo_target_dir"
             "LC_ALL=C"
         )
         if (( proxy_enabled == 1 )); then
@@ -1723,7 +1750,11 @@ run_provider() {
                         provider_cmd=("$executable" "${gemini_args[@]}")
                     else
                         # Headless runs need a trusted folder, or the CLI drops yolo mode and stops.
-                        gemini_env=(GEMINI_CLI_TRUST_WORKSPACE=true)
+                        gemini_env=(
+                            GEMINI_CLI_TRUST_WORKSPACE=true
+                            "TMPDIR=$provider_scratch"
+                            "CARGO_TARGET_DIR=$cargo_target_dir"
+                        )
                         if [[ -n "${GEMINI_API_KEY:-}" ]]; then
                             write_gemini_cli_home "$gemini_cli_home"
                             gemini_env+=("GEMINI_CLI_HOME=$gemini_cli_home")
@@ -1776,7 +1807,7 @@ run_provider() {
 
     (
         cd -- "$target_cwd"
-        timeout "${timeout_args[@]}" "${provider_cmd[@]}"
+        TMPDIR="$provider_scratch" CARGO_TARGET_DIR="$cargo_target_dir" timeout "${timeout_args[@]}" "${provider_cmd[@]}"
     )
 }
 
@@ -2437,7 +2468,7 @@ while IFS= read -r item; do
         "" \
         "$delta_summary" \
         "${base_instructions_prompt:+$'\n'"$base_instructions_prompt"$'\n'}" \
-        "Use the prepared worktree directly; do not re-clone the repository. Keep any temporary files in $provider_scratch or /tmp." \
+        "Use the prepared worktree directly; do not re-clone the repository. Keep all temporary files and build caches (such as CARGO_TARGET_DIR) inside $provider_scratch; do not write build artifacts to /tmp or the persistent worktree." \
         "" \
         "$skill_main_body" \
         "" \
@@ -2539,6 +2570,8 @@ while IFS= read -r item; do
     if ! cleanup_item_sandbox; then
         sandbox_teardown_failed=1
     fi
+    # Without a sandbox, the provider builds inside the persistent workspace. The hourly pass retries a failed clean.
+    clean_pr_workspace "$(dirname -- "$pr_worktree")" || true
 
     if is_review_confirmed; then
         if [[ "$after_review_state" == "APPROVED" || "$after_review_state" == "CHANGES_REQUESTED" ]]; then
