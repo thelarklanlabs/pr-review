@@ -7,6 +7,11 @@ project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 
+# Isolate HOME and override env so a host's live ~/.config/pr-review/host.env cannot leak into fixture runs.
+export HOME="$test_dir/isolated-home"
+mkdir -p "$HOME"
+unset PR_REVIEW_HOST_OVERRIDE_FILE
+
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
     exit 1

@@ -131,6 +131,7 @@ done
 chmod +x "$fake_bin"/*
 
 export HOME="$home_dir"
+unset PR_REVIEW_HOST_OVERRIDE_FILE
 export XDG_STATE_HOME="$state_dir"
 export PATH="$fake_bin:/usr/bin:/bin"
 export PR_REVIEW_HEALTH_REPO="$clone"
