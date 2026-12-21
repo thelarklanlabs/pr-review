@@ -33,7 +33,7 @@ cat >"$stub_bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Check that PR_SHEPHERD_WEBHOOK_SECRET is never leaked into gh or curl child environments.
+# Check that PR_SHEPHERD_WEBHOOK_SECRET is never leaked into gh or t3 child environments.
 if [[ -n "${PR_SHEPHERD_WEBHOOK_SECRET:-}" ]]; then
     printf 'SECRET_LEAKED_TO_GH\n' >&2
     exit 99
@@ -218,6 +218,11 @@ chmod 0755 "$stub_bin/gh"
 cat >"$stub_bin/t3" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+
+if [[ -n "${PR_SHEPHERD_WEBHOOK_SECRET:-}" ]]; then
+    printf 'SECRET_LEAKED_TO_T3\n' >&2
+    exit 99
+fi
 
 printf '%s\n' "$*" >>"$T3_CALLS_LOG"
 [[ "${1:-}" == "thread" ]] || { printf 'unexpected t3 subcommand: %s\n' "$*" >&2; exit 2; }
@@ -1153,5 +1158,40 @@ write_pr_fixture "thelarklanlabs__pr-review__98" "$SHA1" "BEHIND" "thelarklan" '
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
 assert_eq "$(t3_dispatches)" "1" "mid-batch cap should dispatch only the 1 remaining tick"
 assert_contains "$(<"$STATE_DIR/preflight.status")" "state=RATE_LIMITED checked=2 triggered=1 resolved_threads=0 daily_ticks=40" "mid-batch cap status mismatch"
+
+# 13h: Busy threads do not consume PR_SHEPHERD_MAX_PRS_PER_TICK slots ahead of later idle eligible PRs.
+new_case busy_does_not_starve_cap
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[
+  {"number":99,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false},
+  {"number":100,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false},
+  {"number":101,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}
+]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__99" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+write_pr_fixture "thelarklanlabs__pr-review__100" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+write_pr_fixture "thelarklanlabs__pr-review__101" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+printf '{"shepherd_thread_id":"mcp:busy-thread-99"}\n' >"$STATE_DIR/preflight/thelarklanlabs__pr-review__99.json"
+printf 'busy\n' >"$T3_SHOW_MAP_DIR/mcp:busy-thread-99"
+
+dry_out=$(PR_SHEPHERD_MAX_PRS_PER_TICK=1 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf --dry-run 2>/dev/null)
+assert_not_contains "$dry_out" '"number":99' "dry-run must skip busy #99"
+assert_contains "$dry_out" '"number":100' "dry-run must skip busy #99 and select #100"
+assert_not_contains "$dry_out" '"number":101' "dry-run must still honor PR_SHEPHERD_MAX_PRS_PER_TICK=1 after #100"
+
+PR_SHEPHERD_MAX_PRS_PER_TICK=1 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf 2>/dev/null
+assert_eq "$(t3_dispatches)" "1" "busy first PR must not prevent dispatching later eligible PR within cap"
+assert_contains "$(<"$STATE_DIR/preflight.status")" "state=OK checked=3 triggered=1 resolved_threads=0 daily_ticks=1" "busy skip + cap status mismatch"
+assert_eq "$(jq -r '.shepherd_thread_id // ""' "$STATE_DIR/preflight/thelarklanlabs__pr-review__100.json")" "mcp:test-thread-1" "#100 should have been dispatched"
+assert_eq "$(test -f "$STATE_DIR/preflight/thelarklanlabs__pr-review__101.json" && echo yes || echo no)" "no" "#101 must not exceed PR_SHEPHERD_MAX_PRS_PER_TICK=1"
+
+# 13i: Legacy PR_SHEPHERD_WEBHOOK_SECRET exported in caller env is cleared before launching gh or t3.
+new_case legacy_secret_cleared
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[{"number":102,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__102" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+PR_SHEPHERD_WEBHOOK_SECRET="legacy-exported-secret" PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
+assert_eq "$(t3_dispatches)" "1" "exported legacy PR_SHEPHERD_WEBHOOK_SECRET must be cleared before child processes"
 
 printf 'pr_shepherd_preflight_test.sh: all tests passed\n'

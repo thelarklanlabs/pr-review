@@ -888,6 +888,21 @@ if [[ "${FAKE_T3_MODE:-ok}" == "fail" ]]; then
     printf 't3 server unreachable\n' >&2
     exit 1
 fi
+if [[ -n "${FAKE_T3_EXPECT_PROJECT:-}" ]]; then
+    got_proj=""
+    while (($# > 0)); do
+        if [[ "$1" == "--project" ]]; then
+            got_proj="${2:-}"
+            shift 2
+        else
+            shift
+        fi
+    done
+    if [[ "$got_proj" != "$FAKE_T3_EXPECT_PROJECT" ]]; then
+        printf 'project not found: %s (expected %s)\n' "$got_proj" "$FAKE_T3_EXPECT_PROJECT" >&2
+        exit 1
+    fi
+fi
 printf '[]\n'
 EOF
 chmod +x "$sh_home/.local/bin/t3"
@@ -936,6 +951,23 @@ if FAKE_T3_MODE=fail run_shepherd_health --role shepherd; then
     fail "unreachable t3 server must fail shepherd health check"
 fi
 assert_contains "$output" 'FAIL t3        t3 thread list failed' "shepherd t3 failure diagnostic missing"
+
+# Custom PR_SHEPHERD_T3_PROJECT in shepherd.env overrides hosts/shepherd.env default.
+printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\nPR_SHEPHERD_T3_PROJECT="$HOME/custom-projects"\n' >"$sh_cfg"
+chmod 0600 "$sh_cfg"
+FAKE_T3_EXPECT_PROJECT="$sh_home/custom-projects" run_shepherd_health --role shepherd ||
+    fail "shepherd health must honor PR_SHEPHERD_T3_PROJECT from shepherd.env: $output"
+assert_contains "$output" "OK   t3        t3 server reachable ($sh_home/custom-projects)" "shepherd health did not use shepherd.env PR_SHEPHERD_T3_PROJECT"
+
+# Explicit empty PR_SHEPHERD_T3_PROJECT in shepherd.env -> FAIL t3.
+printf 'PR_SHEPHERD_T3_PROJECT=""\n' >"$sh_cfg"
+chmod 0600 "$sh_cfg"
+if run_shepherd_health --role shepherd; then
+    fail "empty PR_SHEPHERD_T3_PROJECT in shepherd.env must fail shepherd health check"
+fi
+assert_contains "$output" 'FAIL t3        PR_SHEPHERD_T3_PROJECT is empty' "empty PR_SHEPHERD_T3_PROJECT diagnostic missing"
+printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\n' >"$sh_cfg"
+chmod 0600 "$sh_cfg"
 
 # RATE_LIMITED preflight -> WARN (exits 0).
 printf 'ts=%s state=RATE_LIMITED checked=2 triggered=0 resolved_threads=0 daily_ticks=40\n' "$sh_now_iso" >"$sh_state/pr-shepherd/preflight.status"

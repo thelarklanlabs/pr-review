@@ -29,6 +29,9 @@ while (($# > 0)); do
     esac
 done
 
+# Clear legacy webhook secret from caller environment before launching any child process.
+unset PR_SHEPHERD_WEBHOOK_SECRET
+
 # Load non-secret defaults from hosts/shepherd.env without overwriting caller overrides.
 load_env_defaults() {
     local file="$1" line key val
@@ -1307,9 +1310,6 @@ PY
     if [[ "$(jq -r '.eligible' <<<"$decision_json")" != "true" ]]; then
         continue
     fi
-    if (( ${#dispatch_targets[@]} >= PR_SHEPHERD_MAX_PRS_PER_TICK )); then
-        continue
-    fi
 
     fp=$(jq -r '.fingerprint' <<<"$decision_json")
     r_epoch=$(jq -r '.retry_epoch' <<<"$decision_json")
@@ -1338,6 +1338,9 @@ rate_limited=0
 skill_path="$PR_SHEPHERD_REPO_DIR/.agents/skills/pr-shepherd/SKILL.md"
 
 for (( idx = 0; idx < ${#dispatch_targets[@]}; idx++ )); do
+    if (( dispatched_count >= PR_SHEPHERD_MAX_PRS_PER_TICK )); then
+        break
+    fi
     if (( daily_ticks >= PR_SHEPHERD_MAX_DAILY_TICKS )); then
         rate_limited=1
         break
@@ -1404,6 +1407,7 @@ EOF
         else
             printf 'dry-run: t3 thread start --title %q payload=%s\n' "PR Shepherd: ${target_repo}#${target_num}" "$wake_payload"
         fi
+        dispatched_count=$((dispatched_count + 1))
         continue
     fi
 

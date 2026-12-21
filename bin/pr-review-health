@@ -477,14 +477,51 @@ check_shepherd_locks() {
     fi
 }
 
+shepherd_t3_project_from_config() {
+    local cfg_raw="${PR_SHEPHERD_CONFIG_FILE:-\$HOME/.config/pr-shepherd/shepherd.env}"
+    local cfg_file="${cfg_raw//\$HOME/$HOME}"
+    local mode line val found=0 result=""
+    [[ ! -L "$cfg_file" && -f "$cfg_file" ]] || return 1
+    mode=$(stat -c %a -- "$cfg_file" 2>/dev/null || printf 'unknown')
+    if [[ "$mode" != "600" && "$mode" != "0600" && "$mode" != "400" && "$mode" != "0400" ]]; then
+        return 1
+    fi
+    # Parse only the non-secret PR_SHEPHERD_T3_PROJECT override without shell eval.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        if [[ "$line" =~ ^(export[[:space:]]+)?PR_SHEPHERD_T3_PROJECT=(.*)$ ]]; then
+            val="${BASH_REMATCH[2]}"
+            if [[ "$val" =~ ^\'(.*)\'$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            elif [[ "$val" =~ ^\"(.*)\"$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            fi
+            result="$val"
+            found=1
+        fi
+    done <"$cfg_file"
+    (( found == 1 )) || return 1
+    printf '%s\n' "$result"
+}
+
 check_shepherd_t3() {
     local review_path="${PR_REVIEW_PATH//\$HOME/$HOME}"
     local t3_search_path="$HOME/.local/bin:$PATH${review_path:+:$review_path}"
     local t3_cmd="${PR_SHEPHERD_T3_BIN:-t3}"
     local t3_exec=""
+    local cfg_project=""
     local t3_project_raw="${PR_SHEPHERD_T3_PROJECT:-\$HOME/projects}"
+    if cfg_project=$(shepherd_t3_project_from_config); then
+        t3_project_raw="$cfg_project"
+    fi
     local t3_project="${t3_project_raw//\$HOME/$HOME}"
     local list_out=""
+
+    if [[ -z "$t3_project" ]]; then
+        report FAIL t3 "PR_SHEPHERD_T3_PROJECT is empty"
+        return
+    fi
 
     t3_exec=$(PATH="$t3_search_path" command -v "$t3_cmd" 2>/dev/null || true)
     if [[ -z "$t3_exec" ]]; then
