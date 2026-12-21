@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 head = "a" * 40
-marker = "_reviewed from: claude-wsl-cron_"
+marker = "_reviewed with: claude (model: opus, reasoning: medium)_"
 advisory = dict(severity="advisory", category="consistency", file="docs/guide.md",
                 line=7, trigger="", impact="Stale instructions", pre_existing=True)
 blocking = dict(severity="blocking", category="correctness", file="app.py",
