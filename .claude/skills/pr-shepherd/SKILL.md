@@ -85,9 +85,7 @@ Done when the branch is up to date with `origin/<base>` or escalation is trigger
 
 Before taking any fix or pushback action, read `round_count` from `prs/<key>.json`:
 
-- If `round_count >= 3`, do not push new commits or post pushbacks.
-- While round-3 checks or bot reviews remain pending, record `last_tick_result: "waiting_round3_settle"` without incrementing `no_progress_count` and release the lock.
-- Once round-3 checks and bot reviews settle, escalate immediately (Step 8) if checks fail or bots still request changes.
+- If `round_count >= 3`, skip Step 5 fixes and pushbacks and continue to Step 6 and Step 7.
 
 Inspect required non-quorum CI failures (`bot-review-quorum` failures are not CI failures) and all unresolved bot review threads or blocking bot review bodies.
 
@@ -148,12 +146,12 @@ Done when Windows verification passed, failed into triage, deferred cleanly, or 
 ### 7. Update counters and check circuit breakers
 
 1. Increment `round_count` by 1 if this tick pushed fix commits or posted pushback replies.
-2. Skip `no_progress_count` during intentional waits (`waiting_round3_settle` or `home-oven` deferral).
+2. If `round_count >= 3`, check whether all required checks, `shepherd/windows-verify` (for `controller-*`), and bot reviews have settled:
+   - While any check or bot review remains pending, record `last_tick_result: "waiting_round3_settle"` without incrementing `no_progress_count`.
+   - Once settled, escalate immediately (Step 8) if any check failed or any bot still requests changes.
+3. Skip `no_progress_count` during intentional waits (`waiting_round3_settle` or `home-oven` deferral).
    Otherwise, increment `no_progress_count` and record `last_tick_result: "no_progress"` on zero-action repeats of `(head_sha, condition)`.
    Escalate if `no_progress_count >= 2`.
-3. Once `round_count >= 3`, do not start another remediation round.
-   Wait for round-3 checks and bot reviews to settle.
-   Step 5 escalates when settled checks fail or bots still request changes.
 4. Atomically write updated `prs/<key>.json` (`schema_version`, `repo`, `number`, `head_sha`, `head_branch`, `status`, `updated_at`, `last_tick_at`, `last_tick_fingerprint`, `last_tick_result`, counters, `pushbacks`, `windows_verification`, `probe_mismatch_until`, `pending_transition`, `handoff_thread_id`).
 
 Done when `prs/<key>.json` reflects the tick outcome and lock release is ready.
