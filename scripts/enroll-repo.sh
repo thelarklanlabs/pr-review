@@ -121,7 +121,18 @@ fi
 existing_id=""
 existing='null'
 kept_json='[]'
+label_err_file=""
 ruleset_file=""
+# shellcheck disable=SC2317,SC2329 # Invoked via trap EXIT.
+cleanup() {
+    if [[ -n "$label_err_file" ]]; then
+        rm -f -- "$label_err_file"
+    fi
+    if [[ -n "$ruleset_file" ]]; then
+        rm -f -- "$ruleset_file"
+    fi
+}
+trap cleanup EXIT
 if [[ "$visibility" == public ]]; then
     # Read every page, and leave out rulesets inherited from the organization.
     existing_id=$(gh api --paginate "repos/$repo/rulesets?includes_parents=false" \
@@ -136,17 +147,22 @@ managed_labels=(
     "shepherd-ready|0e8a16|All required checks and bot reviews passed under PR Shepherd"
     "needs-human|d93f0b|PR Shepherd escalated this PR for human review"
 )
+label_err_file=$(mktemp)
 missing_labels=()
 managed_label_names=()
 for label_spec in "${managed_labels[@]}"; do
     IFS='|' read -r label_name _ _ <<<"$label_spec"
     managed_label_names+=("$label_name")
-    label_status=$(gh api "repos/$repo/labels/$label_name" --jq .name 2>&1) && label_exists=1 || label_exists=0
-    if ((label_exists == 0)) && [[ "$label_status" != *"404"* && "$label_status" != *"Not Found"* ]]; then
-        fail "cannot read label $label_name on $repo: $label_status"
+    if label_response=$(gh api -i "repos/$repo/labels/$label_name" 2>"$label_err_file"); then
+        continue
     fi
-    if ((label_exists == 0)); then
+    label_status_line="${label_response%%$'\n'*}"
+    label_status_line="${label_status_line%$'\r'}"
+    if [[ "$label_status_line" =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+404([[:space:]]|$) ]]; then
         missing_labels+=("$label_spec")
+    else
+        label_error=$(<"$label_err_file")
+        fail "cannot read label $label_name on $repo: ${label_error:-$label_status_line}"
     fi
 done
 
@@ -203,7 +219,6 @@ ruleset=$(jq -c --argjson app_id "$app_id" --argjson kept "$kept_json" --argjson
 
 if [[ "$visibility" == public ]]; then
     ruleset_file=$(mktemp)
-    trap 'rm -f -- "$ruleset_file"' EXIT
     printf '%s\n' "$ruleset" >"$ruleset_file"
     if ((dry_run == 1)); then
         jq . "$ruleset_file"

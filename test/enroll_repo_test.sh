@@ -42,28 +42,41 @@ case "$*" in
         default_installations='{"installations":[{"app_id":999,"repository_selection":"all","suspended_at":null,"permissions":{"checks":"write","metadata":"read","pull_requests":"write"}}]}'
         printf '%s\n' "${FAKE_INSTALLATIONS:-$default_installations}" | jq -r "$jq_filter"
         ;;
-    "api repos/thelarklanlabs/example --jq .visibility")
+    "api repos/thelarklanlabs/"*" --jq .visibility")
         printf '%s\n' "$FAKE_VISIBILITY"
         ;;
-    "api repos/thelarklanlabs/example/labels/"*" --jq .name")
+    "api -i repos/thelarklanlabs/"*"/labels/"*)
         all_args="$*"
-        label_name="${all_args#api repos/thelarklanlabs/example/labels/}"
-        label_name="${label_name% --jq .name}"
+        path="${all_args#api -i }"
+        label_name="${path##*/}"
+        if [[ "${FAKE_TIMEOUT_LABEL:-}" == "$label_name" ]]; then
+            printf 'Get "https://api.github.com/%s": net/http: TLS handshake timeout\n' "$path" >&2
+            exit 1
+        fi
         if [[ "${FAKE_ERROR_LABEL:-}" == "$label_name" ]]; then
+            printf 'HTTP/2.0 500 Internal Server Error\r\n\r\n{"message":"Server Error"}\n'
             printf 'gh: Server Error (HTTP 500)\n' >&2
             exit 1
         fi
         if [[ -n "${FAKE_EXISTING_LABELS:-}" && ",${FAKE_EXISTING_LABELS}," == *",${label_name},"* ]]; then
-            printf '%s\n' "$label_name"
+            printf 'HTTP/2.0 200 OK\r\n\r\n{"name":"%s"}\n' "$label_name"
         else
             case "${FAKE_LABEL:-missing}" in
-                exists) printf '%s\n' "$label_name" ;;
-                missing) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
-                error) printf 'gh: Server Error (HTTP 500)\n' >&2; exit 1 ;;
+                exists) printf 'HTTP/2.0 200 OK\r\n\r\n{"name":"%s"}\n' "$label_name" ;;
+                missing)
+                    printf 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found","status":"404"}\n'
+                    printf 'gh: Not Found (HTTP 404)\n' >&2
+                    exit 1
+                    ;;
+                error)
+                    printf 'HTTP/2.0 500 Internal Server Error\r\n\r\n{"message":"Not Found"}\n'
+                    printf 'gh: Server Error (HTTP 500)\n' >&2
+                    exit 1
+                    ;;
             esac
         fi
         ;;
-    "api --paginate repos/thelarklanlabs/example/rulesets?includes_parents=false --jq "*)
+    "api --paginate repos/thelarklanlabs/"*"/rulesets?includes_parents=false --jq "*)
         if [[ -n "${FAKE_EXISTING_ID:-}" ]]; then
             printf '%s\n' "$FAKE_EXISTING_ID"
         fi
@@ -304,6 +317,12 @@ assert_refused_without_writes "label read error was ignored" \
     FAKE_LABEL=error "$enroll" thelarklanlabs/example --app-id 999
 assert_refused_without_writes "shepherd label read error was ignored" \
     FAKE_LABEL=missing FAKE_ERROR_LABEL=bot-shepherd "$enroll" thelarklanlabs/example --app-id 999
+assert_refused_without_writes "timeout on repo containing 404 was treated as missing label" \
+    FAKE_LABEL=missing FAKE_TIMEOUT_LABEL=bot-shepherd "$enroll" thelarklanlabs/project-404 --app-id 999
+grep -Fq 'cannot read label bot-shepherd on thelarklanlabs/project-404' "$test_dir/err" ||
+    fail "timeout error on project-404 was not reported"
+grep -Fq 'TLS handshake timeout' "$test_dir/err" ||
+    fail "timeout reason was missing from project-404 error"
 
 # Invalid input.
 if run_enroll FAKE_VISIBILITY=public "$enroll" thelarklanlabs/example --app-id abc >/dev/null 2>&1; then
