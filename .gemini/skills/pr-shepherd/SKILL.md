@@ -107,7 +107,7 @@ It trips when one of these conditions is true:
 When the circuit breaker trips, do not implement the fix:
 
 - Use **Pushback** if the finding is esoteric, hypothetical, or outside the deployment model of the repository.
-- Use **Escalate** if the finding is a genuine architectural trade-off or a required CI failure.
+- Use **Escalate** for all other findings, including genuine in-scope defects, architectural trade-offs, and required CI failures.
 
 When two of three bots approve and one bot insists on an obscure edge case, do not add code for that case.
 Use **Pushback** first, then **Escalate** so that a human can decide on `/quorum waive`.
@@ -137,7 +137,7 @@ Classify each blocking finding or required CI failure as **Fix**, **Pushback**, 
      For top-level-only review bodies, post a PR comment with `🤖 [pr-shepherd]` on line 1 and `@<bot> review` on line 2.
   4. Record the pushback in `prs/<key>.json:pushbacks` and append `{record_type:"pushback", entry_id, timestamp, repo, pr_number, head_sha, bot, key, finding_summary, pushback_reason}` to `~/.local/state/pr-shepherd/feedback-log.jsonl`.
 
-- **Escalate:** Architectural, security, or policy judgment, repeated insistence, merge conflict, untrusted PR, or circuit breaker hit.
+- **Escalate:** Architectural, security, or policy judgment, repeated insistence, merge conflict, untrusted PR, or a circuit breaker hit that does not qualify for **Pushback**.
 
 Done when every blocking finding is fixed, pushed back, or marked for escalation.
 

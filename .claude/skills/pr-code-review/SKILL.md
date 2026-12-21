@@ -23,12 +23,14 @@ Review one pull request in a prepared checkout and submit one evidence-backed Gi
 3. Run proportionate verification.
    Run fast, relevant local tests or linters for the changed files when the environment supports them.
    Read `.github/workflows/` to learn what GitHub Actions CI covers for the target head.
-   When CI covers the full build, lint, and test suite, rely on the CI results for the full workspace suite.
+   When CI covers the full build, lint, and test suite, leave full-suite verification to GitHub Actions.
    Do not repeat a heavy suite locally, such as `cargo test --workspace`, `cargo clippy --workspace`, or a conformance suite.
    Compile or test locally only to check a specific suspected defect.
    Use one narrow command, for example `cargo test -p <crate> --test <name>`, or a focused reproduction.
    Keep all build output in the scratch directory from the run context (`CARGO_TARGET_DIR`).
-   A green CI run does not replace the defect-seeking pass or the test-gap audit.
+   Sandboxed reviews do not include live CI status.
+   Do not report CI as passing or failing unless you observe the check result.
+   CI coverage does not replace the defect-seeking pass or the test-gap audit.
    Done when each relevant check finishes or you record why it could not run.
 4. Classify each finding and choose one decisive verdict.
    Mark each finding as blocking or non-blocking with the [blocking bar](#blocking-bar).

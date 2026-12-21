@@ -1750,7 +1750,11 @@ run_provider() {
                         provider_cmd=("$executable" "${gemini_args[@]}")
                     else
                         # Headless runs need a trusted folder, or the CLI drops yolo mode and stops.
-                        gemini_env=(GEMINI_CLI_TRUST_WORKSPACE=true "CARGO_TARGET_DIR=$cargo_target_dir")
+                        gemini_env=(
+                            GEMINI_CLI_TRUST_WORKSPACE=true
+                            "TMPDIR=$provider_scratch"
+                            "CARGO_TARGET_DIR=$cargo_target_dir"
+                        )
                         if [[ -n "${GEMINI_API_KEY:-}" ]]; then
                             write_gemini_cli_home "$gemini_cli_home"
                             gemini_env+=("GEMINI_CLI_HOME=$gemini_cli_home")
@@ -1803,7 +1807,7 @@ run_provider() {
 
     (
         cd -- "$target_cwd"
-        CARGO_TARGET_DIR="$cargo_target_dir" timeout "${timeout_args[@]}" "${provider_cmd[@]}"
+        TMPDIR="$provider_scratch" CARGO_TARGET_DIR="$cargo_target_dir" timeout "${timeout_args[@]}" "${provider_cmd[@]}"
     )
 }
 

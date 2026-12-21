@@ -399,7 +399,8 @@ if [[ -n "${PROVIDER_HEAD_FILE:-}" ]]; then
     set -- "${args[@]}"
 fi
 if [[ -n "${PROVIDER_BUILD_CAPTURE:-}" ]]; then
-    printf '%s\n' "${CARGO_TARGET_DIR:-}" >"$PROVIDER_BUILD_CAPTURE"
+    printf '%s\n%s\n' "${CARGO_TARGET_DIR:-}" "${TMPDIR:-}" >"$PROVIDER_BUILD_CAPTURE"
+    mktemp -d >/dev/null
     while [[ "$1" != --add-dir ]]; do shift; done
     for build_dir in "$CARGO_TARGET_DIR/debug" "$PWD/target/locked" "$2/target/debug"; do
         mkdir -p "$build_dir"
@@ -1004,8 +1005,8 @@ for build_fail in 1 0; do
     build_status=0
     run_build_case "$build_fail" || build_status=$?
     [[ "$build_status" == "$build_fail" ]] || fail "build case $build_fail exited $build_status"
-    [[ "$(cat "$build_capture")" == "$gemini_effort/scratch/cargo-target" ]] ||
-        fail "unsandboxed provider did not receive CARGO_TARGET_DIR inside scratch"
+    [[ "$(cat "$build_capture")" == "$gemini_effort/scratch/cargo-target"$'\n'"$gemini_effort/scratch" ]] ||
+        fail "unsandboxed provider did not receive CARGO_TARGET_DIR and TMPDIR inside scratch"
     assert_clean_workspace "$gemini_effort" "build case $build_fail"
 done
 [[ -f "$gemini_effort/pr.meta" && -s "$gemini_effort/review-baseline" ]] ||
@@ -1768,14 +1769,22 @@ include_state=missing
 if [[ -n "$include" && -f "$include/.git" && "$(dirname -- "$include")" == "$(dirname -- "$PWD")" && "$include" != "$PWD" ]]; then
     include_state=worktree
 fi
+tmp_state=outside
+if [[ "${TMPDIR:-}" == "$PWD" ]]; then
+    tmp_state=scratch
+fi
+cargo_state=outside
+if [[ "${CARGO_TARGET_DIR:-}" == "$PWD/cargo-target" ]]; then
+    cargo_state=scratch
+fi
 settings=$(jq -c '{
     trust: .security.folderTrust.enabled,
     redact: .security.environmentVariableRedaction.enabled,
     blocked: (.security.environmentVariableRedaction.blocked | index("GEMINI_API_KEY") != null),
     auth: .security.auth.selectedType
 }' "$GEMINI_CLI_HOME/.gemini/settings.json")
-printf 'gemini gemini_key=%s fallback_var=%s trust_env=%s model=%s include=%s settings=%s\n' \
-    "${GEMINI_API_KEY:-}" "${PR_REVIEW_GEMINI_FALLBACK_API_KEY:-}" "${GEMINI_CLI_TRUST_WORKSPACE:-}" "$model" "$include_state" "$settings" >>"$GEMINI_FALLBACK_LOG"
+printf 'gemini gemini_key=%s fallback_var=%s trust_env=%s model=%s include=%s tmp=%s cargo=%s settings=%s\n' \
+    "${GEMINI_API_KEY:-}" "${PR_REVIEW_GEMINI_FALLBACK_API_KEY:-}" "${GEMINI_CLI_TRUST_WORKSPACE:-}" "$model" "$include_state" "$tmp_state" "$cargo_state" "$settings" >>"$GEMINI_FALLBACK_LOG"
 if [[ "${FAKE_GEMINI_MODE:-ok}" == "quota" ]]; then
     printf 'Error: [429] RESOURCE_EXHAUSTED: quota exceeded\n' >&2
     exit 1
@@ -1810,7 +1819,7 @@ run_gemini_fallback_case() {
         "$project_dir/bin/pr-review-cron"
 }
 
-expected_gemini_call='gemini gemini_key=gemini-fallback-test-key fallback_var= trust_env=true model=gemini-test-pro include=worktree settings={"trust":false,"redact":true,"blocked":true,"auth":"gemini-api-key"}'
+expected_gemini_call='gemini gemini_key=gemini-fallback-test-key fallback_var= trust_env=true model=gemini-test-pro include=worktree tmp=scratch cargo=scratch settings={"trust":false,"redact":true,"blocked":true,"auth":"gemini-api-key"}'
 
 # 12g-1. agy succeeds: no fallback, and agy never sees the key.
 run_gemini_fallback_case ok "$gemini_fallback_env_file" || fail "agy ok run failed"
