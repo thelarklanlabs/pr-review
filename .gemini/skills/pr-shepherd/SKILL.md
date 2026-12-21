@@ -33,7 +33,8 @@ Process each target PR from the webhook hint sequentially (at most 3 targets per
    - Author is in `{thelarklan, larkbot-codex, larkbot-claude, larkbot-gemini}`.
    - Label `bot-shepherd` is present.
    - Label `needs-human` is absent (except when `pending_handoff` is the only action).
-3. For a bot-authored PR, verify via GitHub issue events that `thelarklan` applied `bot-shepherd`. Escalate and skip code work if not.
+3. For a bot-authored PR, verify via GitHub issue events that `thelarklan` applied `bot-shepherd`.
+   Skip the PR without mutating GitHub or launching a handoff if not.
 4. Acquire the atomic lock directory `~/.local/state/pr-shepherd/locks/<owner>__<repo>__<num>.lock.d` with `mkdir`.
    Write `meta.json` containing `tick_id`, `started_at` (UTC ISO-8601), and `ttl_seconds: 2700`.
    If `mkdir` fails, skip the PR because another tick holds the lock.
@@ -57,9 +58,10 @@ Done when the handoff thread is launched and recorded, or no pending handoff exi
 ### 3. Prepare the isolated worktree
 
 1. Ensure a bare repository cache exists at `~/.local/share/pr-shepherd/repos/<repo>.git`.
-2. Fetch `refs/pull/<num>/head` and `<base>` from `origin`.
-3. Confirm the fetched PR head SHA equals live `head_sha`. Abort the tick and release the lock if it differs.
-4. Create or update the worktree at `~/projects/efforts/pr-shepherd/<repo>-pr-<num>/` checked out on `<head_branch>`.
+2. Fetch the PR head and base with explicit refspecs:
+   `git -C ~/.local/share/pr-shepherd/repos/<repo>.git fetch origin "+refs/pull/<num>/head:refs/remotes/origin/pr/<num>" "+refs/heads/<base>:refs/remotes/origin/<base>"`.
+3. Confirm `refs/remotes/origin/pr/<num>` equals live `head_sha`. Abort the tick and release the lock if it differs.
+4. Create or update the worktree at `~/projects/efforts/pr-shepherd/<repo>-pr-<num>/` on `<head_branch>` at `refs/remotes/origin/pr/<num>`.
 
 Done when the worktree matches live `head_sha` with a clean working tree.
 
@@ -80,6 +82,11 @@ If `mergeStateStatus` is `BEHIND`:
 Done when the branch is up to date with `origin/<base>` or escalation is triggered.
 
 ### 5. Triage CI failures and bot findings
+
+Before taking any fix or pushback action, read `round_count` from `prs/<key>.json`:
+
+- If `round_count >= 3`, do not push new commits or post pushbacks.
+- Wait if round-3 checks or bot reviews are still pending; escalate immediately (Step 8) once settled checks fail or bots still request changes.
 
 Inspect required non-quorum CI failures (`bot-review-quorum` failures are not CI failures) and all unresolved bot review threads or blocking bot review bodies.
 
@@ -142,8 +149,8 @@ Done when Windows verification passed, failed into triage, deferred cleanly, or 
 1. Increment `round_count` by 1 if this tick pushed fix commits or posted pushback replies.
 2. If this tick took zero action on the same `(head_sha, condition)`, increment `no_progress_count` and record `last_tick_result: "no_progress"`.
    Escalate if `no_progress_count >= 2`.
-3. After `round_count >= 3`, wait for round-3 checks and bot reviews to settle.
-   Escalate only if settled checks fail or bots still request changes.
+3. Once `round_count >= 3`, do not start another remediation round.
+   Wait for round-3 checks and bot reviews to settle; Step 5 escalates when settled checks fail or bots still request changes.
 4. Atomically write updated `prs/<key>.json` (`schema_version`, `repo`, `number`, `head_sha`, `head_branch`, `status`, `updated_at`, `last_tick_at`, `last_tick_fingerprint`, `last_tick_result`, counters, `pushbacks`, `windows_verification`, `probe_mismatch_until`, `pending_transition`, `handoff_thread_id`).
 
 Done when `prs/<key>.json` reflects the tick outcome and lock release is ready.

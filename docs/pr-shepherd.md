@@ -24,9 +24,10 @@ bash scripts/verify.sh
 
 PR Shepherd executes Linux verification commands strictly as `pr-review-sandbox` through `bin/pr-shepherd-verify`.
 
-1. Lock down private and sibling directories before granting home traversal:
+1. Create and lock down private and sibling directories before granting home traversal:
 
    ```bash
+   mkdir -p ~/.config ~/.ssh ~/.cache ~/.local/state ~/.local/share/pr-shepherd/repos ~/projects
    chmod 0700 ~/.config ~/.ssh ~/.cache ~/.local/state ~/.local/share/pr-shepherd/repos ~/projects
    chmod 0751 "$HOME"
    ```
@@ -61,7 +62,7 @@ PR Shepherd executes Linux verification commands strictly as `pr-review-sandbox`
      --base HEAD \
      --number 1 \
      -- bash -c '
-       for p in "$HOME" /home/thelarklan/.config/gh/hosts.yml /home/thelarklan/.ssh /home/thelarklan/.config/pr-shepherd/shepherd.env /home/thelarklan/projects; do
+       for p in "$HOME" /home/thelarklan/.config/gh/hosts.yml /home/thelarklan/.ssh /home/thelarklan/.config/pr-shepherd/shepherd.env /home/thelarklan/.local/share/pr-shepherd/repos /home/thelarklan/projects; do
          if [ "$p" != "$HOME" ] && test -r "$p"; then echo "BREACH: $p"; exit 1; fi
        done
        echo "LINUX_ISOLATION_OK"
@@ -112,7 +113,7 @@ Run these commands in an elevated PowerShell session on `home-oven`:
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-windows-verify-sandbox.ps1 -Live
    ```
 
-   Confirm every line reports `OK` and `LIVE_WIN_ISOLATION_OK`.
+   Confirm every line reports `OK` (including `OK   live isolation probe verified credential, egress, tmp, and AddOns boundaries`).
 
 ## 4. Configure the T3 webhook and private config
 
