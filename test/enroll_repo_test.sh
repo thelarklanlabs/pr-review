@@ -42,17 +42,41 @@ case "$*" in
         default_installations='{"installations":[{"app_id":999,"repository_selection":"all","suspended_at":null,"permissions":{"checks":"write","metadata":"read","pull_requests":"write"}}]}'
         printf '%s\n' "${FAKE_INSTALLATIONS:-$default_installations}" | jq -r "$jq_filter"
         ;;
-    "api repos/thelarklanlabs/example --jq .visibility")
+    "api repos/thelarklanlabs/"*" --jq .visibility")
         printf '%s\n' "$FAKE_VISIBILITY"
         ;;
-    "api repos/thelarklanlabs/example/labels/bot-review --jq .name")
-        case "${FAKE_LABEL:-missing}" in
-            exists) printf 'bot-review\n' ;;
-            missing) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
-            error) printf 'gh: Server Error (HTTP 500)\n' >&2; exit 1 ;;
-        esac
+    "api -i repos/thelarklanlabs/"*"/labels/"*)
+        all_args="$*"
+        path="${all_args#api -i }"
+        label_name="${path##*/}"
+        if [[ "${FAKE_TIMEOUT_LABEL:-}" == "$label_name" ]]; then
+            printf 'Get "https://api.github.com/%s": net/http: TLS handshake timeout\n' "$path" >&2
+            exit 1
+        fi
+        if [[ "${FAKE_ERROR_LABEL:-}" == "$label_name" ]]; then
+            printf 'HTTP/2.0 500 Internal Server Error\r\n\r\n{"message":"Server Error"}\n'
+            printf 'gh: Server Error (HTTP 500)\n' >&2
+            exit 1
+        fi
+        if [[ -n "${FAKE_EXISTING_LABELS:-}" && ",${FAKE_EXISTING_LABELS}," == *",${label_name},"* ]]; then
+            printf 'HTTP/2.0 200 OK\r\n\r\n{"name":"%s"}\n' "$label_name"
+        else
+            case "${FAKE_LABEL:-missing}" in
+                exists) printf 'HTTP/2.0 200 OK\r\n\r\n{"name":"%s"}\n' "$label_name" ;;
+                missing)
+                    printf 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found","status":"404"}\n'
+                    printf 'gh: Not Found (HTTP 404)\n' >&2
+                    exit 1
+                    ;;
+                error)
+                    printf 'HTTP/2.0 500 Internal Server Error\r\n\r\n{"message":"Not Found"}\n'
+                    printf 'gh: Server Error (HTTP 500)\n' >&2
+                    exit 1
+                    ;;
+            esac
+        fi
         ;;
-    "api --paginate repos/thelarklanlabs/example/rulesets?includes_parents=false --jq "*)
+    "api --paginate repos/thelarklanlabs/"*"/rulesets?includes_parents=false --jq "*)
         if [[ -n "${FAKE_EXISTING_ID:-}" ]]; then
             printf '%s\n' "$FAKE_EXISTING_ID"
         fi
@@ -201,6 +225,10 @@ if grep -Eq -- '-X (PATCH|PUT|POST)' "$test_dir/calls"; then
 fi
 grep -Fq 'would run: gh api -X POST repos/thelarklanlabs/example/rulesets' "$test_dir/out" ||
     fail "dry run did not show the planned ruleset call"
+for expected_label in bot-review bot-shepherd shepherd-ready needs-human; do
+    grep -Fq "would run: gh api -X POST repos/thelarklanlabs/example/labels -f name=$expected_label" "$test_dir/out" ||
+        fail "dry run did not show planned creation of label $expected_label"
+done
 
 # The App must be installed for the owner before the ruleset requires its check.
 assert_refused_without_writes() {
@@ -254,18 +282,47 @@ grep -Fq 'does not change branch coverage' "$test_dir/err" || fail "branch cover
 assert_refused_without_writes "failed ruleset read still changed settings" \
     FAKE_EXISTING_ID=59 "$enroll" thelarklanlabs/example --app-id 999
 
-# The opt-in label is created once and reused after that.
+# Managed labels (bot-review and PR Shepherd) are created once and reused after that.
 run_enroll FAKE_VISIBILITY=private FAKE_LABEL=missing "$enroll" thelarklanlabs/example --app-id 999 >"$test_dir/out" ||
-    fail "enrollment failed when the label was missing"
-grep -Fq 'api -X POST repos/thelarklanlabs/example/labels -f name=bot-review' "$test_dir/calls" ||
-    fail "missing opt-in label was not created"
+    fail "enrollment failed when managed labels were missing"
+grep -Fq 'api -X POST repos/thelarklanlabs/example/labels -f name=bot-review -f color=0e8a16 -f description=Ask the review bots to review this pull request --silent' "$test_dir/calls" ||
+    fail "missing bot-review label was not created with expected metadata"
+grep -Fq 'api -X POST repos/thelarklanlabs/example/labels -f name=bot-shepherd -f color=1d76db -f description=Opt this PR into automated PR Shepherd handling --silent' "$test_dir/calls" ||
+    fail "missing bot-shepherd label was not created with expected metadata"
+grep -Fq 'api -X POST repos/thelarklanlabs/example/labels -f name=shepherd-ready -f color=0e8a16 -f description=All required checks and bot reviews passed under PR Shepherd --silent' "$test_dir/calls" ||
+    fail "missing shepherd-ready label was not created with expected metadata"
+grep -Fq 'api -X POST repos/thelarklanlabs/example/labels -f name=needs-human -f color=d93f0b -f description=PR Shepherd escalated this PR for human review --silent' "$test_dir/calls" ||
+    fail "missing needs-human label was not created with expected metadata"
+grep -Fq 'labels: bot-review, bot-shepherd, shepherd-ready, needs-human' "$test_dir/out" ||
+    fail "label summary was missing from enrollment output"
+
 run_enroll FAKE_VISIBILITY=private FAKE_LABEL=exists "$enroll" thelarklanlabs/example --app-id 999 >"$test_dir/out" ||
-    fail "enrollment failed when the label existed"
+    fail "enrollment failed when managed labels existed"
 if grep -Fq 'repos/thelarklanlabs/example/labels -f' "$test_dir/calls"; then
-    fail "existing opt-in label was created again"
+    fail "existing managed labels were created again"
 fi
+
+# Partial backfill: only missing labels are created.
+run_enroll FAKE_VISIBILITY=private FAKE_LABEL=missing FAKE_EXISTING_LABELS=bot-review "$enroll" thelarklanlabs/example --app-id 999 >"$test_dir/out" ||
+    fail "enrollment failed when backfilling shepherd labels"
+if grep -Fq 'name=bot-review' "$test_dir/calls"; then
+    fail "existing bot-review label was created again during partial backfill"
+fi
+for expected_label in bot-shepherd shepherd-ready needs-human; do
+    grep -Fq "api -X POST repos/thelarklanlabs/example/labels -f name=$expected_label " "$test_dir/calls" ||
+        fail "missing label $expected_label was not created during partial backfill"
+done
+
 assert_refused_without_writes "label read error was ignored" \
     FAKE_LABEL=error "$enroll" thelarklanlabs/example --app-id 999
+assert_refused_without_writes "shepherd label read error was ignored" \
+    FAKE_LABEL=missing FAKE_ERROR_LABEL=bot-shepherd "$enroll" thelarklanlabs/example --app-id 999
+assert_refused_without_writes "timeout on repo containing 404 was treated as missing label" \
+    FAKE_LABEL=missing FAKE_TIMEOUT_LABEL=bot-shepherd "$enroll" thelarklanlabs/project-404 --app-id 999
+grep -Fq 'cannot read label bot-shepherd on thelarklanlabs/project-404' "$test_dir/err" ||
+    fail "timeout error on project-404 was not reported"
+grep -Fq 'TLS handshake timeout' "$test_dir/err" ||
+    fail "timeout reason was missing from project-404 error"
 
 # Invalid input.
 if run_enroll FAKE_VISIBILITY=public "$enroll" thelarklanlabs/example --app-id abc >/dev/null 2>&1; then

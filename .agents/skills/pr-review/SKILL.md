@@ -39,8 +39,8 @@ For code-review rules, use the `pr-code-review` skill.
    ```
 
 3. Run the same command without `--dry-run`.
-   The script sets squash merge only, gives the three bots write access, creates the `bot-review` label,
-   and writes the "main protection" ruleset.
+   The script sets squash merge only, grants bot write access, and writes the "main protection" ruleset.
+   It creates `bot-review`, `bot-shepherd`, `shepherd-ready`, and `needs-human` when absent.
 4. If a bot is not an organization member, accept its repository invitation on its WSL distribution.
 5. Keep `OWNER/REPO` out of `~/.config/pr-review/repo-policy.json` on `services` unless auto-merge is wanted.
 
