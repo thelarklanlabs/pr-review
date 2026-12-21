@@ -33,9 +33,9 @@ cat >"$upstream_work/scripts/verify.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ ! -e "$UPDATE_VERIFY_FAIL" ]] || exit 42
-if [[ -n "${PR_REVIEW_ROLE:-}" || -n "${PR_REVIEW_UPDATE_SOURCE:-}" ]]; then
-    printf 'leaked PR_REVIEW env: role=%s source=%s\n' \
-        "${PR_REVIEW_ROLE:-}" "${PR_REVIEW_UPDATE_SOURCE:-}" >&2
+if [[ -n "${PR_REVIEW_ROLE:-}" || -n "${PR_REVIEW_UPDATE_SOURCE:-}" || -n "${PR_SHEPHERD_TEST_LEAK:-}" ]]; then
+    printf 'leaked env: role=%s source=%s shepherd=%s\n' \
+        "${PR_REVIEW_ROLE:-}" "${PR_REVIEW_UPDATE_SOURCE:-}" "${PR_SHEPHERD_TEST_LEAK:-}" >&2
     exit 43
 fi
 printf 'verify\n' >>"$UPDATE_TRACE"
@@ -207,6 +207,59 @@ run_update
     fail "fast-forwarded commit was not recorded"
 [[ "$(grep -Fc 'install:--role codex' "$trace_file")" == 2 ]] || \
     fail "verified fast-forward did not run role install"
+
+# shepherd role defaults source_dir to ~/.local/share/pr-shepherd/repo, lock to preflight.lock,
+# and scrubs PR_SHEPHERD_* during candidate verification.
+shepherd_home="$test_dir/shepherd-home"
+shepherd_state="$test_dir/shepherd-state"
+shepherd_cache="$test_dir/shepherd-cache"
+shepherd_trace="$test_dir/shepherd-trace"
+mkdir -p "$shepherd_home" "$shepherd_state" "$shepherd_cache"
+
+PR_REVIEW_ROLE=shepherd \
+PR_SHEPHERD_TEST_LEAK="should-be-scrubbed" \
+PR_REVIEW_UPDATE_LOCK_WAIT=0 \
+HOME="$shepherd_home" \
+XDG_STATE_HOME="$shepherd_state" \
+XDG_CACHE_HOME="$shepherd_cache" \
+PR_REVIEW_UPDATE_UPSTREAM="$upstream_repo" \
+PR_REVIEW_UPDATE_BRANCH=main \
+UPDATE_TRACE="$shepherd_trace" \
+UPDATE_VERIFY_FAIL="$verify_fail" \
+UPDATE_PRECHECK_FAIL="$precheck_fail" \
+UPDATE_INSTALL_FAIL="$install_fail" \
+    "$project_dir/bin/pr-review-update"
+
+[[ -d "$shepherd_home/.local/share/pr-shepherd/repo/.git" ]] || \
+    fail "shepherd updater did not default source_dir to ~/.local/share/pr-shepherd/repo"
+[[ "$(git -C "$shepherd_home/.local/share/pr-shepherd/repo" rev-parse HEAD)" == "$next_commit" ]] || \
+    fail "shepherd updater did not clone expected commit"
+[[ -f "$shepherd_cache/pr-shepherd/preflight.lock" ]] || \
+    fail "shepherd updater did not default lock_files to preflight.lock"
+[[ "$(grep -Fc 'precheck:--role shepherd --print-crontab' "$shepherd_trace")" == 1 ]] || \
+    fail "shepherd crontab pre-check did not run"
+[[ "$(grep -Fc 'install:--role shepherd' "$shepherd_trace")" == 1 ]] || \
+    fail "shepherd role installer did not run"
+
+# Holding the default preflight.lock must skip shepherd update when lock_wait=0.
+exec 7>"$shepherd_cache/pr-shepherd/preflight.lock"
+flock -n 7 || fail "could not acquire shepherd preflight.lock"
+PR_REVIEW_ROLE=shepherd \
+PR_REVIEW_UPDATE_LOCK_WAIT=0 \
+HOME="$shepherd_home" \
+XDG_STATE_HOME="$shepherd_state" \
+XDG_CACHE_HOME="$shepherd_cache" \
+PR_REVIEW_UPDATE_UPSTREAM="$upstream_repo" \
+PR_REVIEW_UPDATE_BRANCH=main \
+UPDATE_TRACE="$shepherd_trace" \
+UPDATE_VERIFY_FAIL="$verify_fail" \
+UPDATE_PRECHECK_FAIL="$precheck_fail" \
+UPDATE_INSTALL_FAIL="$install_fail" \
+    "$project_dir/bin/pr-review-update"
+flock -u 7
+exec 7>&-
+grep -Fq "shared lock $shepherd_cache/pr-shepherd/preflight.lock is busy after 0s; update skipped" \
+    "$shepherd_state/pr-review-update/cron.log" || fail "shepherd updater ignored busy preflight.lock"
 
 empty_tree=$(git -C "$upstream_work" mktree </dev/null)
 rewritten_commit=$(printf 'rewritten history\n' | git -C "$upstream_work" commit-tree "$empty_tree")
