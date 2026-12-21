@@ -1185,13 +1185,26 @@ assert_contains "$(<"$STATE_DIR/preflight.status")" "state=OK checked=3 triggere
 assert_eq "$(jq -r '.shepherd_thread_id // ""' "$STATE_DIR/preflight/thelarklanlabs__pr-review__100.json")" "mcp:test-thread-1" "#100 should have been dispatched"
 assert_eq "$(test -f "$STATE_DIR/preflight/thelarklanlabs__pr-review__101.json" && echo yes || echo no)" "no" "#101 must not exceed PR_SHEPHERD_MAX_PRS_PER_TICK=1"
 
-# 13i: Legacy PR_SHEPHERD_WEBHOOK_SECRET exported in caller env is cleared before launching gh or t3.
+# 13i: Legacy PR_SHEPHERD_WEBHOOK_SECRET exported in caller env is cleared before any child process (including startup dirname).
 new_case legacy_secret_cleared
 cat >"$FIXTURE_DIR/search.json" <<'EOF'
 [{"number":102,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
 EOF
 write_pr_fixture "thelarklanlabs__pr-review__102" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
-PR_SHEPHERD_WEBHOOK_SECRET="legacy-exported-secret" PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
+real_dirname=$(command -v dirname)
+dirname_stub_dir="$test_dir/dirname-stub-bin"
+mkdir -p -- "$dirname_stub_dir"
+cat >"$dirname_stub_dir/dirname" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${PR_SHEPHERD_WEBHOOK_SECRET:-}" ]]; then
+    printf 'SECRET_LEAKED_TO_DIRNAME\n' >&2
+    exit 98
+fi
+exec "$REAL_DIRNAME" "$@"
+EOF
+chmod +x "$dirname_stub_dir/dirname"
+PATH="$dirname_stub_dir:$PATH" REAL_DIRNAME="$real_dirname" PR_SHEPHERD_WEBHOOK_SECRET="legacy-exported-secret" PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
 assert_eq "$(t3_dispatches)" "1" "exported legacy PR_SHEPHERD_WEBHOOK_SECRET must be cleared before child processes"
 
 printf 'pr_shepherd_preflight_test.sh: all tests passed\n'

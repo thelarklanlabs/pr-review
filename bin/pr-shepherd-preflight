@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Clear legacy webhook secret from caller environment before launching any child process.
+unset PR_SHEPHERD_WEBHOOK_SECRET
+
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(cd -- "$script_dir/.." && pwd)
 
@@ -28,9 +31,6 @@ while (($# > 0)); do
             ;;
     esac
 done
-
-# Clear legacy webhook secret from caller environment before launching any child process.
-unset PR_SHEPHERD_WEBHOOK_SECRET
 
 # Load non-secret defaults from hosts/shepherd.env without overwriting caller overrides.
 load_env_defaults() {
