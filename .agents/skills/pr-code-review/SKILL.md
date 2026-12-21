@@ -22,6 +22,15 @@ Review one pull request in a prepared checkout and submit one evidence-backed Gi
    Done when the branch procedure produces a complete list of evidence-backed findings.
 3. Run proportionate verification.
    Run fast, relevant local tests or linters for the changed files when the environment supports them.
+   Read `.github/workflows/` to learn what GitHub Actions CI covers for the target head.
+   When CI covers the full build, lint, and test suite, leave full-suite verification to GitHub Actions.
+   Do not repeat a heavy suite locally, such as `cargo test --workspace`, `cargo clippy --workspace`, or a conformance suite.
+   Compile or test locally only to check a specific suspected defect.
+   Use one narrow command, for example `cargo test -p <crate> --test <name>`, or a focused reproduction.
+   Keep all build output in the scratch directory from the run context (`CARGO_TARGET_DIR`).
+   Sandboxed reviews do not include live CI status.
+   Do not report CI as passing or failing unless you observe the check result.
+   CI coverage does not replace the defect-seeking pass or the test-gap audit.
    Done when each relevant check finishes or you record why it could not run.
 4. Classify each finding and choose one decisive verdict.
    Mark each finding as blocking or non-blocking with the [blocking bar](#blocking-bar).
@@ -77,7 +86,12 @@ Review one pull request in a prepared checkout and submit one evidence-backed Gi
 
 Classify each finding in this order:
 
-1. A finding is blocking if it has a concrete, reachable `Trigger -> Impact` path within the documented threat model (`AGENTS.md` or `README.md`), however rare the trigger:
+1. A finding is blocking if it has a concrete, reachable `Trigger -> Impact` path.
+   The path must be reachable under the actual deployment and threat model of the repository.
+   Read `AGENTS.md` and `README.md` to learn that model.
+   A security or data-loss label alone does not make a finding blocking.
+   Contrived or speculative scenarios do not meet this step. See the examples in step 3.
+   These classes apply:
    - Security risks: leaked secrets, ambient credential exposure to child or agent commands, missing auth boundaries, permission bypass, or unsafe shell input.
    - Irreversible loss or silent corruption of user data, retained workspace notes or logs, or user-authored configuration files.
      This excludes regenerable build caches and detached git worktrees.
@@ -88,7 +102,11 @@ Classify each finding in this order:
      Put that failure in `Non-blocking notes`.
 2. Otherwise, a finding is blocking if a user or a scheduled job meets it in normal use or with a likely configuration.
    This includes a documented behavior that fails in normal use.
-3. All other findings are non-blocking. These are examples:
+3. All other findings are non-blocking (`advisory`). These are examples:
+   - The disk becomes full in the middle of a rollback.
+   - The root user bypasses file permissions, but the container runs as a non-root user.
+   - A local developer tool meets a security identifier (SID) from a domain-joined Active Directory host.
+   - A speculative parser quirk needs input that no real client sends.
    - The failure needs a contrived setup, for example an unusual manual edit of a managed file, crontab, or config.
    - The failure needs a narrow race between independent processes.
    - No realistic input reaches an untested path.
@@ -97,7 +115,11 @@ Classify each finding in this order:
 
 Apply these additional classification rules:
 
+- Severity calibration: `advisory` is the expected tier for low-probability edge cases, defense-in-depth hardening, and style or design suggestions.
+  Do not inflate an advisory idea into a blocking finding.
 - Do not bury blocking defects in `Non-blocking notes`.
+- Simplicity check: look for a diff that duplicates an existing pipeline or adds disproportionate complexity for a marginal edge case.
+  Report it as an `advisory` note, not as a blocking finding.
 - Treat documentation, protocol specifications, configuration imports, and helper scripts as production artifacts.
   Do not waive concrete defects because an implementation binary does not exist yet or because a file is a config import.
 - Pre-existing defect rule: treat defects untouched by the pull request diff as non-blocking (advisory) unless the pull request introduces or worsens them.
@@ -106,18 +128,24 @@ Apply these additional classification rules:
 
 ## Review rounds
 
-This section applies to both `delta-re-review` and `rebased-re-review`.
 The run context gives the number of your earlier change requests on this pull request.
 Three consecutive change-request rounds trigger automatic escalation for human adjudication.
-When your earlier change requests are 2 or more, keep the review on the fixes and the newest changes.
-In that case, block only for one of these findings:
+
+The round limits start at these counts:
+
+- For `delta-re-review`, apply them when your earlier change requests are 1 or more.
+- For `delta-re-review` and `rebased-re-review`, apply them without exception when your earlier change requests are 2 or more.
+
+When the round limits apply, keep the review on the fixes and the newest changes.
+Block only for one of these findings:
 
 - A prior blocking finding that is not fixed.
 - A required build, test, or check failure on the repository's actual files, tests, or realistic inputs that the newest changes introduce.
-- A security, data-loss, or normal-use regression that the newest changes introduce, with clear evidence.
+- A regression that the newest changes introduce, with clear evidence that normal use meets it or that an attacker can trivially exploit it.
 
 Report all other findings as non-blocking notes.
-These include rare variants of a fixed finding and new synthetic edge cases.
+Do not open a new blocking finding for an esoteric edge case in a fix commit.
+This rule includes rare variants of a fixed finding and new synthetic edge cases.
 
 ## Hard limits
 

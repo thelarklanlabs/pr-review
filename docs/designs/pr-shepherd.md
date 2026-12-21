@@ -163,7 +163,7 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
      For unlocked PRs that merged, closed, or lost `bot-shepherd`, remove worktrees under `~/projects/efforts/pr-shepherd/` and prune bare caches.
      Delete local PR branches and active state files while preserving `feedback-log.jsonl`.
   2. **Reconcile label transitions:**
-     - If Dan removed `needs-human` from an open PR whose state still shows `needs_human`, reset `round_count`, `base_merge_count`, `no_progress_count`, and `handoff_thread_id`.
+     - If Dan removed `needs-human` from an open PR whose state still shows `needs_human`, reset `round_count`, `base_merge_count`, `shepherd_growth_lines`, `no_progress_count`, and `handoff_thread_id`.
      - If a `shepherd-ready` PR has a new `head_sha`, a new blocking bot review, or a failing required check, remove `shepherd-ready`.
      - If `pending_transition` shows an interrupted `needs-human` or `shepherd-ready` handoff, post any missing comment or wake the shepherd to launch the handoff thread.
        Never reopen automated code edits during transition reconciliation.
@@ -210,6 +210,9 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
   - **Pushback:** Key pushback history by `thread:<thread_id>` (inline) or `top:<bot>:<file_or_global>:<normalized_slug>` (top-level).
     Escalate immediately if the bot already insisted on the same key or if `pr-watch`'s 2-followup cap would be exceeded without approval.
     Otherwise post `🤖 [pr-shepherd]` inline reply (or line-1 `🤖 [pr-shepherd]` + line-2 `@<bot> review` comment for top-level-only reviews) and append a Pushback entry to `feedback-log.jsonl`.
+    Also push back on esoteric or hypothetical findings outside the deployment model of the repository.
+  - Never edit code for `advisory` findings or `Non-blocking notes`.
+    Stop a fix that needs disproportionate new machinery or grows the PR by more than 30%, then use Pushback or Escalate.
   - **Escalate:** Architectural, security, or policy judgment, merge conflict, fork/untrusted PR, 2nd insistence, or 2 no-progress ticks on `(head_sha, condition)`.
     Also escalate if round-3 checks or bot reviews settle as still failing or requesting changes.
 - **Credential-free local verification (`bin/pr-shepherd-verify` on Linux, `scripts/windows-verify-sandbox.ps1` on Windows):** Never execute PR-controlled test or build commands directly as `thelarklan` or `thela`.
@@ -230,7 +233,7 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
 - `prs/<owner>__<repo>__<number>.json` (written by the agent; preflight only reads it, resets it on `needs-human` removal while unlocked, or deletes it on reap while unlocked):
   - `schema_version`, `repo`, `number`, `head_sha`, `status`, `updated_at`
   - `last_tick_at`, `last_tick_fingerprint`, `last_tick_result`
-  - `round_count`, `base_merge_count`, `no_progress_count`, `no_progress_key`
+  - `round_count`, `base_merge_count`, `shepherd_growth_lines`, `no_progress_count`, `no_progress_key`
   - `pushbacks`, `windows_verification`, `probe_mismatch_until`, `pending_transition`, `handoff_thread_id`
 - `locks/<owner>__<repo>__<number>.lock.d/meta.json`: atomic directory lock with `tick_id`, `started_at`, `ttl_seconds`.
 - `daily-ticks.json`: UTC date + webhook dispatch counter enforcing `PR_SHEPHERD_MAX_DAILY_TICKS`.

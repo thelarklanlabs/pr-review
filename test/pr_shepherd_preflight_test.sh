@@ -807,7 +807,7 @@ printf '{"record_type":"pushback","entry_id":"keep-me"}\n' >"$STATE_DIR/feedback
 cat >"$FIXTURE_DIR/search.json" <<'EOF'
 [{"number":93,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
 EOF
-printf '{"status":"needs_human","round_count":3,"base_merge_count":2,"no_progress_count":2,"handoff_thread_id":"t-old"}\n' >"$STATE_DIR/prs/thelarklanlabs__pr-review__93.json"
+printf '{"status":"needs_human","round_count":3,"base_merge_count":2,"shepherd_growth_lines":120,"no_progress_count":2,"handoff_thread_id":"t-old"}\n' >"$STATE_DIR/prs/thelarklanlabs__pr-review__93.json"
 printf '{"ready_head_sha":"%s","preflight_handoff_sha":"%s"}\n' "$SHA1" "$SHA1" >"$STATE_DIR/preflight/thelarklanlabs__pr-review__93.json"
 write_pr_fixture "thelarklanlabs__pr-review__93" "$SHA2" "BEHIND" "thelarklan" '["bot-shepherd","bot-review","shepherd-ready"]' '[]'
 
@@ -819,6 +819,7 @@ PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
 [[ -d "$WT_ROOT/pr-review-pr-92" ]] || fail "locked PR 92 worktree should NOT be reaped"
 assert_contains "$(<"$STATE_DIR/feedback-log.jsonl")" "keep-me" "feedback-log.jsonl must be preserved during reap"
 assert_eq "$(jq -r '.round_count' "$STATE_DIR/prs/thelarklanlabs__pr-review__93.json")" "0" "needs-human removal did not reset round_count"
+assert_eq "$(jq -r '.shepherd_growth_lines' "$STATE_DIR/prs/thelarklanlabs__pr-review__93.json")" "0" "needs-human removal did not reset shepherd_growth_lines"
 assert_eq "$(jq -r '.status' "$STATE_DIR/prs/thelarklanlabs__pr-review__93.json")" "active" "needs-human removal did not reset status"
 assert_contains "$(<"$GH_MUTATIONS")" "DELETE /repos/thelarklanlabs/pr-review/issues/93/labels/shepherd-ready" "stale shepherd-ready was not removed"
 

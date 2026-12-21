@@ -864,7 +864,7 @@ PY
             printf 'dry-run: reset needs-human counters for %s#%s\n' "$repo" "$number"
         else
             if [[ -f "$prs_file" ]]; then
-                prs_state=$(jq -c '.round_count = 0 | .base_merge_count = 0 | .no_progress_count = 0 | .no_progress_key = null | .handoff_thread_id = null | .pending_transition = null | .status = "active"' <<<"$prs_state")
+                prs_state=$(jq -c '.round_count = 0 | .base_merge_count = 0 | .shepherd_growth_lines = 0 | .no_progress_count = 0 | .no_progress_key = null | .handoff_thread_id = null | .pending_transition = null | .status = "active"' <<<"$prs_state")
                 write_atomic_file "$prs_file" "${prs_state}"$'\n'
             fi
             # Clear preflight dedupe fields too so same-head re-entry immediately re-dispatches.
