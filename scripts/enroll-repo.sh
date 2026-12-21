@@ -121,7 +121,18 @@ fi
 existing_id=""
 existing='null'
 kept_json='[]'
+label_err_file=""
 ruleset_file=""
+# shellcheck disable=SC2317,SC2329 # Invoked via trap EXIT.
+cleanup() {
+    if [[ -n "$label_err_file" ]]; then
+        rm -f -- "$label_err_file"
+    fi
+    if [[ -n "$ruleset_file" ]]; then
+        rm -f -- "$ruleset_file"
+    fi
+}
+trap cleanup EXIT
 if [[ "$visibility" == public ]]; then
     # Read every page, and leave out rulesets inherited from the organization.
     existing_id=$(gh api --paginate "repos/$repo/rulesets?includes_parents=false" \
@@ -129,12 +140,31 @@ if [[ "$visibility" == public ]]; then
         fail "cannot list the rulesets of $repo"
 fi
 
-# The opt-in label. The bots review only pull requests that carry it.
-review_label="bot-review"
-label_status=$(gh api "repos/$repo/labels/$review_label" --jq .name 2>&1) && label_exists=1 || label_exists=0
-if ((label_exists == 0)) && [[ "$label_status" != *"404"* && "$label_status" != *"Not Found"* ]]; then
-    fail "cannot read label $review_label on $repo: $label_status"
-fi
+# Labels managed by bot review and PR Shepherd ("name|color|description").
+managed_labels=(
+    "bot-review|0e8a16|Ask the review bots to review this pull request"
+    "bot-shepherd|1d76db|Opt this PR into automated PR Shepherd handling"
+    "shepherd-ready|0e8a16|All required checks and bot reviews passed under PR Shepherd"
+    "needs-human|d93f0b|PR Shepherd escalated this PR for human review"
+)
+label_err_file=$(mktemp)
+missing_labels=()
+managed_label_names=()
+for label_spec in "${managed_labels[@]}"; do
+    IFS='|' read -r label_name _ _ <<<"$label_spec"
+    managed_label_names+=("$label_name")
+    if label_response=$(gh api -i "repos/$repo/labels/$label_name" 2>"$label_err_file"); then
+        continue
+    fi
+    label_status_line="${label_response%%$'\n'*}"
+    label_status_line="${label_status_line%$'\r'}"
+    if [[ "$label_status_line" =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+404([[:space:]]|$) ]]; then
+        missing_labels+=("$label_spec")
+    else
+        label_error=$(<"$label_err_file")
+        fail "cannot read label $label_name on $repo: ${label_error:-$label_status_line}"
+    fi
+done
 
 # An update keeps what the template does not define:
 # - rules of other types (for example required_signatures) stay as they are;
@@ -189,7 +219,6 @@ ruleset=$(jq -c --argjson app_id "$app_id" --argjson kept "$kept_json" --argjson
 
 if [[ "$visibility" == public ]]; then
     ruleset_file=$(mktemp)
-    trap 'rm -f -- "$ruleset_file"' EXIT
     printf '%s\n' "$ruleset" >"$ruleset_file"
     if ((dry_run == 1)); then
         jq . "$ruleset_file"
@@ -217,11 +246,16 @@ for bot in "${bots[@]}"; do
 done
 printf 'bot access: %s (write)\n' "${bots[*]}"
 
-if ((label_exists == 0)); then
-    run api -X POST "repos/$repo/labels" -f name="$review_label" -f color=0e8a16 \
-        -f description="Ask the review bots to review this pull request" --silent
-fi
-printf 'opt-in label: %s (add it to a pull request to request bot review)\n' "$review_label"
+for label_spec in "${missing_labels[@]}"; do
+    IFS='|' read -r label_name label_color label_description <<<"$label_spec"
+    run api -X POST "repos/$repo/labels" \
+        -f name="$label_name" \
+        -f color="$label_color" \
+        -f description="$label_description" \
+        --silent
+done
+label_summary=$(printf '%s, ' "${managed_label_names[@]}")
+printf 'labels: %s\n' "${label_summary%, }"
 
 if [[ "$visibility" != public ]]; then
     printf 'ruleset: skipped. GitHub Free enforces rulesets only on public repositories.\n'

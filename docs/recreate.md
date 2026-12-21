@@ -117,6 +117,7 @@ scripts/enroll-repo.sh thelarklanlabs/pr-review --app-id "$APP_ID" --check verif
 
 - The script stops before any change if the App is not installed on the organization for all repositories.
 - It sets squash merge only, gives the three bots write access, and writes the "main protection" ruleset.
+- It creates the `bot-review`, `bot-shepherd`, `shepherd-ready`, and `needs-human` labels when absent.
 - It allows auto-merge only on public repositories, because GitHub Free allows it only there.
 - On an existing ruleset, it keeps the CI checks and the rules and parameters that the template does not define.
   The template wins for approvals, merge methods, and bypass actors.
