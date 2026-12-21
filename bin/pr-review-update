@@ -4,13 +4,20 @@ set -euo pipefail
 upstream="${PR_REVIEW_UPDATE_UPSTREAM:-https://github.com/thelarklanlabs/pr-review.git}"
 remote_name="${PR_REVIEW_UPDATE_REMOTE:-origin}"
 branch="${PR_REVIEW_UPDATE_BRANCH:-main}"
-source_dir="${PR_REVIEW_UPDATE_SOURCE:-$HOME/projects/repos/pr-review}"
 role="${PR_REVIEW_ROLE:-}"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/pr-review-update"
-cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/pr-review"
+cache_root="${XDG_CACHE_HOME:-$HOME/.cache}"
+if [[ "$role" == "shepherd" ]]; then
+    default_source_dir="$HOME/.local/share/pr-shepherd/repo"
+    default_lock_files="$cache_root/pr-shepherd/preflight.lock"
+else
+    default_source_dir="$HOME/projects/repos/pr-review"
+    default_lock_files="$cache_root/pr-review/cron.lock"
+fi
+source_dir="${PR_REVIEW_UPDATE_SOURCE:-$default_source_dir}"
 # One lock file, or a list separated by ":" (a path may contain spaces). The updater holds every lock that a scheduled job uses,
 # so it never replaces the checkout while a job runs.
-lock_files="${PR_REVIEW_UPDATE_LOCK:-$cache_dir/cron.lock}"
+lock_files="${PR_REVIEW_UPDATE_LOCK:-$default_lock_files}"
 log_file="${PR_REVIEW_UPDATE_LOG:-$state_dir/cron.log}"
 deployed_file="${PR_REVIEW_UPDATE_DEPLOYED_STATE:-$state_dir/deployed}"
 # The runner holds the shared lock for a full review (up to 45 minutes).
@@ -60,8 +67,8 @@ if ! git check-ref-format "refs/heads/$branch" >/dev/null 2>&1; then
 fi
 if [[ -n "$role" ]]; then
     case "$role" in
-        codex | claude | gemini | services) ;;
-        *) fail "PR_REVIEW_ROLE must be codex, claude, gemini, or services" ;;
+        codex | claude | gemini | services | shepherd) ;;
+        *) fail "PR_REVIEW_ROLE must be codex, claude, gemini, services, or shepherd" ;;
     esac
 fi
 if [[ ! "$lock_wait" =~ ^(0|[1-9][0-9]*)$ ]]; then
@@ -157,10 +164,10 @@ verify_dir=$(mktemp -d "${TMPDIR:-/tmp}/pr-review-verify.XXXXXXXX")
 git -C "$source_dir" archive --format=tar "$candidate" | tar -x -C "$verify_dir"
 [[ -f "$verify_dir/scripts/verify.sh" ]] || fail "candidate $candidate is missing scripts/verify.sh"
 [[ -f "$verify_dir/install.sh" ]] || fail "candidate $candidate is missing install.sh"
-# Scrub role and quorum environment variables so candidate tests do not inherit host settings.
+# Scrub role, quorum, and shepherd environment variables so candidate tests do not inherit host settings.
 if ! (
     cd -- "$verify_dir"
-    for var in "${!PR_REVIEW_@}" "${!QUORUM_@}"; do
+    for var in "${!PR_REVIEW_@}" "${!QUORUM_@}" "${!PR_SHEPHERD_@}"; do
         unset "$var"
     done
     bash scripts/verify.sh
