@@ -12,7 +12,23 @@ for program in bin/* install.sh scripts/*.sh; do
     fi
 done
 
-shellcheck -x bin/* install.sh scripts/*.sh test/*.sh
+shellcheck -x bin/* install.sh lib/*.sh scripts/*.sh test/*.sh
+
+if command -v pwsh >/dev/null 2>&1; then
+    for ps_script in scripts/*.ps1; do
+        [[ -f "$ps_script" ]] || continue
+        # shellcheck disable=SC2016 # PowerShell variables expand inside pwsh, not bash.
+        PS_SCRIPT="$ps_script" pwsh -NoProfile -Command '
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($env:PS_SCRIPT, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+                $errors | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }
+                exit 1
+            }
+        '
+    done
+fi
 
 python3 - <<'PY'
 from pathlib import Path
@@ -32,7 +48,7 @@ skill_roots = [
     Path(".agents/skills"),
     Path(".gemini/skills"),
 ]
-expected_skills = ("pr-review", "pr-code-review")
+expected_skills = ("pr-review", "pr-code-review", "pr-shepherd")
 for skill_name in expected_skills:
     trees = []
     for root in skill_roots:
