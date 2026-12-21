@@ -1758,12 +1758,17 @@ cat >"$fake_bin/gemini" <<'EOF'
 #!/usr/bin/env bash
 model=""
 include=""
+prompt=""
 prev=""
 for arg in "$@"; do
     [[ "$prev" != "--model" ]] || model="$arg"
     [[ "$prev" != "--include-directories" ]] || include="$arg"
+    [[ "$prev" != "--prompt" ]] || prompt="$arg"
     prev="$arg"
 done
+if [[ -n "${GEMINI_FALLBACK_PROMPT:-}" ]]; then
+    printf '%s\n' "$prompt" >"$GEMINI_FALLBACK_PROMPT"
+fi
 # The CLI starts in the scratch directory. The worktree is a sibling, so it must be in --include-directories.
 include_state=missing
 if [[ -n "$include" && -f "$include/.git" && "$(dirname -- "$include")" == "$(dirname -- "$PWD")" && "$include" != "$PWD" ]]; then
@@ -1814,6 +1819,7 @@ run_gemini_fallback_case() {
     ACTIVE_HEAD_SHA="$another_head" \
     REVIEW_SUBMITTED="$review_marker" \
     GEMINI_FALLBACK_LOG="$gemini_fallback_log" \
+    GEMINI_FALLBACK_PROMPT="$test_dir/gemini-fallback.prompt" \
     FAKE_AGY_MODE="$agy_mode" \
     FAKE_GEMINI_MODE="$gemini_mode" \
         "$project_dir/bin/pr-review-cron"
@@ -1832,6 +1838,9 @@ for agy_mode in quota auth; do
     [[ "$(grep -c '^agy ' "$gemini_fallback_log")" == "1" ]] || fail "agy $agy_mode did not run agy once"
     grep -Fqx "$expected_gemini_call" "$gemini_fallback_log" ||
         fail "agy $agy_mode did not retry with the Gemini CLI as expected: $(cat "$gemini_fallback_log")"
+    grep -Fq 'Required final line of the GitHub review body: _reviewed with: gemini (model: gemini-test-pro)_' \
+        "$test_dir/gemini-fallback.prompt" ||
+        fail "agy $agy_mode fallback prompt did not update footer marker to fallback model"
     grep -Fqx 'agy gemini_key= fallback_var=' "$gemini_fallback_log" ||
         fail "agy $agy_mode primary run saw the fallback key"
     grep -Fq "owner/another#8 $another_head" "$home_dir/.local/state/pr-review/provider-failures" &&
@@ -2705,10 +2714,14 @@ wrapper_submission() {
 
     setup_reliability_poll wrapper-disabled
     run_reliability_poll owner/another#8 confirmed PR_REVIEW_WRAPPER_SUBMIT=0 \
+        PR_REVIEW_CODEX_MODEL=gpt-6.2-sol PR_REVIEW_CODEX_EFFORT=medium \
         PROVIDER_ARGS="$reliability_dir/args" || fail "agent submission mode failed"
     grep -Fq 'Submission mode: agent-gh-api' "$reliability_dir/args" || fail "missing agent mode"
+    grep -Fq 'Required final line of the GitHub review body: _reviewed with: codex (model: gpt-6.2-sol, reasoning: medium)_' \
+        "$reliability_dir/args" || fail "agent mode prompt missing model and reasoning marker"
     [[ ! -e "$reliability_dir/submitted-payload" ]] || fail "agent mode used outer POST"
 
+    local expected_marker=""
     for envelope in codex claude agy gemini gemini-fallback; do
         setup_reliability_poll "wrapper-$envelope"
         role="$envelope"
@@ -2718,8 +2731,16 @@ wrapper_submission() {
         if [[ "$envelope" == gemini-fallback ]]; then
             provider_mode=wrapper-fallback
             fallback=(PR_REVIEW_GEMINI_DRIVER=agy PR_REVIEW_GEMINI_FALLBACK_API_KEY=fixture
+                PR_REVIEW_GEMINI_FALLBACK_MODEL=gemini-4-hydrogen
                 PR_REVIEW_GEMINI_FALLBACK_BIN="$reliability_provider")
         fi
+        case "$envelope" in
+            codex) expected_marker='_reviewed with: codex (model: gpt-6.1-terra, reasoning: high)_' ;;
+            claude) expected_marker='_reviewed with: claude (model: sonnet, reasoning: high)_' ;;
+            agy) expected_marker='_reviewed with: gemini (model: gemini-4-hydrogen-medium)_' ;;
+            gemini) expected_marker='_reviewed with: gemini (model: default)_' ;;
+            gemini-fallback) expected_marker='_reviewed with: gemini (model: gemini-4-hydrogen)_' ;;
+        esac
         run_reliability_poll owner/another#8 "$provider_mode" PR_REVIEW_WRAPPER_SUBMIT=1 \
             PR_REVIEW_PROVIDER="$role" PR_REVIEW_CLAUDE_BIN="$reliability_provider" \
             PR_REVIEW_GEMINI_BIN="$reliability_provider" PR_REVIEW_GEMINI_DRIVER="${envelope%-fallback}" \
@@ -2729,9 +2750,9 @@ wrapper_submission() {
         if [[ "$envelope" != codex ]]; then
             assert_arg_pair "$reliability_dir/args" --output-format json "$envelope must emit JSON"
         fi
-        jq -e --arg head "$another_head" --arg marker "_reviewed from: $role-wsl-cron_" \
+        jq -e --arg head "$another_head" --arg marker "$expected_marker" \
             '.commit_id == $head and .event == "APPROVE" and (.body | endswith($marker))' \
-            "$reliability_dir/submitted-payload" >/dev/null || fail "invalid outer POST payload"
+            "$reliability_dir/submitted-payload" >/dev/null || fail "invalid outer POST payload for $envelope"
         [[ ! -e "$reliability_dir/fetched-review-details" ]] || fail "wrapper fetched review details for telemetry"
         jq -e --arg envelope "$envelope" '.fallback == ($envelope == "gemini-fallback") and
             .findings == [{severity:"advisory",category:"data_loss",file:"app.txt",line:7}]' \
