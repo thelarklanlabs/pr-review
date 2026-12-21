@@ -214,43 +214,96 @@ exit 1
 EOF
 chmod 0755 "$stub_bin/gh"
 
-# Curl stub recording headers, raw body bytes, and full argv.
-cat >"$stub_bin/curl" <<'EOF'
+# T3 CLI stub recording thread show/start/send calls, prompts, and per-PR thread IDs.
+cat >"$stub_bin/t3" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ -n "${PR_SHEPHERD_WEBHOOK_SECRET:-}" ]]; then
-    printf 'SECRET_LEAKED_TO_CURL\n' >&2
-    exit 99
-fi
-printf '%s\n' "$*" >>"$CURL_ARGV_LOG"
-sig_hdr=""
-body_path=""
-while (($# > 0)); do
-    case "$1" in
-        -H)
-            if [[ "$2" == X-PR-Shepherd-Signature:* ]]; then
-                sig_hdr="$2"
-            fi
-            shift 2
-            ;;
-        --data-binary)
-            body_path="${2#@}"
-            shift 2
-            ;;
-        *) shift ;;
-    esac
-done
-if [[ "${CURL_FAIL:-0}" == "1" ]]; then
-    printf 'simulated webhook HTTP 500\n' >&2
-    exit 22
-fi
-printf '%s\n' "$sig_hdr" >"$CURL_LAST_SIG"
-cp -- "$body_path" "$CURL_LAST_BODY"
-printf '1\n' >>"$CURL_COUNT_LOG"
-printf '{"ok":true}\n'
+printf '%s\n' "$*" >>"$T3_CALLS_LOG"
+[[ "${1:-}" == "thread" ]] || { printf 'unexpected t3 subcommand: %s\n' "$*" >&2; exit 2; }
+sub="${2:-}"
+shift 2
+
+case "$sub" in
+    show)
+        tid="${!#}"
+        mode="${T3_SHOW_MODE:-idle}"
+        if [[ -n "${T3_SHOW_MAP_DIR:-}" && -f "$T3_SHOW_MAP_DIR/$tid" ]]; then
+            mode=$(<"$T3_SHOW_MAP_DIR/$tid")
+        fi
+        case "$mode" in
+            idle)
+                printf '{"thread":{"threadId":"%s","status":"completed","activeRunId":null,"archived":false}}\n' "$tid"
+                ;;
+            busy)
+                printf '{"thread":{"threadId":"%s","status":"running","activeRunId":"run:active:1","archived":false}}\n' "$tid"
+                ;;
+            archived)
+                printf '{"thread":{"threadId":"%s","status":"completed","activeRunId":null,"archived":true}}\n' "$tid"
+                ;;
+            missing)
+                printf 'Thread %s is no longer available.\n' "$tid" >&2
+                exit 1
+                ;;
+            error)
+                printf 'connect ECONNREFUSED 127.0.0.1:3773\n' >&2
+                exit 1
+                ;;
+            *)
+                printf 'unknown T3_SHOW_MODE: %s\n' "$mode" >&2
+                exit 2
+                ;;
+        esac
+        ;;
+    start)
+        prompt=$(cat)
+        if [[ "${T3_START_FAIL:-0}" == "1" ]]; then
+            printf 'simulated t3 thread start failure\n' >&2
+            exit 1
+        fi
+        seq_n=0
+        if [[ -f "$T3_SEQ_FILE" ]]; then
+            seq_n=$(<"$T3_SEQ_FILE")
+        fi
+        seq_n=$((seq_n + 1))
+        printf '%s\n' "$seq_n" >"$T3_SEQ_FILE"
+        if [[ -n "${T3_FAIL_ON_SEQ:-}" && "$seq_n" == "$T3_FAIL_ON_SEQ" ]]; then
+            printf 'simulated failure on sequence %s\n' "$seq_n" >&2
+            exit 1
+        fi
+        tid="mcp:test-thread-${seq_n}"
+        printf '%s\n' "$prompt" >"$T3_LAST_PROMPT"
+        printf '%s\n' "$prompt" | sed -n 's/^Wake hint: //p' >"$T3_LAST_BODY"
+        printf 'start %s\n' "$tid" >>"$T3_DISPATCH_LOG"
+        printf '{"threadId":"%s","projectId":"proj-1","runId":"run:1"}\n' "$tid"
+        ;;
+    send)
+        # args: --json <tid> -
+        tid=""
+        while (($# > 0)); do
+            case "$1" in
+                --json) shift ;;
+                -) shift ;;
+                *) tid="$1"; shift ;;
+            esac
+        done
+        prompt=$(cat)
+        if [[ "${T3_SEND_FAIL:-0}" == "1" ]]; then
+            printf 'simulated t3 thread send failure\n' >&2
+            exit 1
+        fi
+        printf '%s\n' "$prompt" >"$T3_LAST_PROMPT"
+        printf '%s\n' "$prompt" | sed -n 's/^Wake hint: //p' >"$T3_LAST_BODY"
+        printf 'send %s\n' "$tid" >>"$T3_DISPATCH_LOG"
+        printf '{"threadId":"%s","runId":"run:2","status":"starting","delivery":"started"}\n' "$tid"
+        ;;
+    *)
+        printf 'unexpected t3 thread subcommand: %s\n' "$sub" >&2
+        exit 2
+        ;;
+esac
 EOF
-chmod 0755 "$stub_bin/curl"
+chmod 0755 "$stub_bin/t3"
 
 new_case() {
     local name="$1"
@@ -262,16 +315,16 @@ new_case() {
     CFG_FILE="$CASE_DIR/shepherd.env"
     GH_LOG="$CASE_DIR/gh.log"
     GH_MUTATIONS="$CASE_DIR/gh.mutations"
-    CURL_ARGV_LOG="$CASE_DIR/curl.argv"
-    CURL_LAST_SIG="$CASE_DIR/curl.sig"
-    CURL_LAST_BODY="$CASE_DIR/curl.body"
-    CURL_COUNT_LOG="$CASE_DIR/curl.count"
+    T3_CALLS_LOG="$CASE_DIR/t3.calls"
+    T3_DISPATCH_LOG="$CASE_DIR/t3.dispatch"
+    T3_LAST_PROMPT="$CASE_DIR/t3.prompt"
+    T3_LAST_BODY="$CASE_DIR/t3.body"
+    T3_SEQ_FILE="$CASE_DIR/t3.seq"
+    T3_SHOW_MAP_DIR="$CASE_DIR/t3.show"
 
-    mkdir -p -- "$FIXTURE_DIR" "$STATE_DIR/prs" "$STATE_DIR/preflight" "$STATE_DIR/locks" "$WT_ROOT" "$BARE_DIR"
-    : >"$GH_LOG"; : >"$GH_MUTATIONS"; : >"$CURL_ARGV_LOG"; : >"$CURL_COUNT_LOG"
+    mkdir -p -- "$FIXTURE_DIR" "$STATE_DIR/prs" "$STATE_DIR/preflight" "$STATE_DIR/locks" "$WT_ROOT" "$BARE_DIR" "$T3_SHOW_MAP_DIR"
+    : >"$GH_LOG"; : >"$GH_MUTATIONS"; : >"$T3_CALLS_LOG"; : >"$T3_DISPATCH_LOG"
     cat >"$CFG_FILE" <<'EOF'
-PR_SHEPHERD_WEBHOOK_URL="https://t3.example.invalid/webhook"
-PR_SHEPHERD_WEBHOOK_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""
 EOF
     chmod 0600 "$CFG_FILE"
@@ -281,7 +334,7 @@ EOF
 run_pf() {
     env \
         PR_COMMON_GH_BIN="$stub_bin/gh" \
-        PR_SHEPHERD_CURL_BIN="$stub_bin/curl" \
+        PR_SHEPHERD_T3_BIN="$stub_bin/t3" \
         PR_SHEPHERD_STATE_DIR="$STATE_DIR" \
         PR_SHEPHERD_WORKTREE_ROOT="$WT_ROOT" \
         PR_SHEPHERD_BARE_CACHE_DIR="$BARE_DIR" \
@@ -289,15 +342,17 @@ run_pf() {
         FIXTURE_DIR="$FIXTURE_DIR" \
         GH_LOG="$GH_LOG" \
         GH_MUTATIONS="$GH_MUTATIONS" \
-        CURL_ARGV_LOG="$CURL_ARGV_LOG" \
-        CURL_LAST_SIG="$CURL_LAST_SIG" \
-        CURL_LAST_BODY="$CURL_LAST_BODY" \
-        CURL_COUNT_LOG="$CURL_COUNT_LOG" \
+        T3_CALLS_LOG="$T3_CALLS_LOG" \
+        T3_DISPATCH_LOG="$T3_DISPATCH_LOG" \
+        T3_LAST_PROMPT="$T3_LAST_PROMPT" \
+        T3_LAST_BODY="$T3_LAST_BODY" \
+        T3_SEQ_FILE="$T3_SEQ_FILE" \
+        T3_SHOW_MAP_DIR="$T3_SHOW_MAP_DIR" \
         "$project_dir/bin/pr-shepherd-preflight" "$@"
 }
 
-curl_calls() {
-    wc -l <"$CURL_COUNT_LOG" | tr -d '[:space:]'
+t3_dispatches() {
+    wc -l <"$T3_DISPATCH_LOG" | tr -d '[:space:]'
 }
 
 # Helper to build a standard GraphQL PR metadata fixture.
@@ -352,11 +407,11 @@ SHA2="2222222222222222222222222222222222222222"
 NOW_S=1800000000
 
 # ==============================================================================
-# Case 1: Idle exit (0 PRs -> triggered=0, 0 curl calls, state=OK)
+# Case 1: Idle exit (0 PRs -> triggered=0, 0 t3 dispatches, state=OK)
 # ==============================================================================
 new_case idle
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "0" "idle should make zero curl calls"
+assert_eq "$(t3_dispatches)" "0" "idle should make zero t3 dispatches"
 status_line=$(<"$STATE_DIR/preflight.status")
 assert_contains "$status_line" "state=OK checked=0 triggered=0 resolved_threads=0 daily_ticks=0" "idle status mismatch"
 
@@ -415,12 +470,12 @@ assert_contains "$dry_out" "dry-run: POST label bot-review" "dry-run missing bot
 assert_contains "$dry_out" "dry-run: resolveReviewThread T_BOT_1" "dry-run missing thread resolve log"
 assert_contains "$dry_out" "dry-run: POST label shepherd-ready" "dry-run missing shepherd-ready log"
 assert_eq "$(wc -l <"$GH_MUTATIONS" | tr -d '[:space:]')" "0" "dry-run performed GitHub mutations"
-assert_eq "$(curl_calls)" "0" "dry-run called curl"
+assert_eq "$(t3_dispatches)" "0" "dry-run dispatched t3"
 [[ ! -f "$STATE_DIR/preflight.status" ]] || fail "dry-run wrote preflight.status"
 
-# Real run: applies bot-review, resolves bot thread, logs feedback outcome, applies shepherd-ready, zero curl.
+# Real run: applies bot-review, resolves bot thread, logs feedback outcome, applies shepherd-ready, zero t3 dispatches.
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "0" "deterministic ready PR should not dispatch LLM"
+assert_eq "$(t3_dispatches)" "0" "deterministic ready PR should not dispatch LLM"
 muts=$(<"$GH_MUTATIONS")
 assert_contains "$muts" "POST /repos/thelarklanlabs/pr-review/issues/50/labels labels[]=bot-review" "missing bot-review add"
 assert_contains "$muts" "RESOLVE T_BOT_1" "missing bot thread resolve"
@@ -458,7 +513,7 @@ assert_not_contains "$(<"$GH_MUTATIONS")" "shepherd-ready" "PR with unresolved h
 
 # ==============================================================================
 # Case 4: Quorum failure alone does NOT trigger ci_failure; real required check failure DOES.
-#         Also verify byte-exact HMAC signature and no secret in argv.
+#         Also verify t3 thread start flags, prompt format, and persisted shepherd_thread_id.
 # ==============================================================================
 new_case quorum_vs_ci
 cat >"$FIXTURE_DIR/search.json" <<'EOF'
@@ -468,28 +523,18 @@ write_pr_fixture "thelarklanlabs__pr-review__52" "$SHA1" "BLOCKED" "thelarklan" 
     '["bot-shepherd","bot-review"]' \
     '[{"__typename":"CheckRun","name":"bot-review-quorum","status":"COMPLETED","conclusion":"FAILURE","isRequired":true},{"__typename":"CheckRun","name":"verify","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true}]'
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "0" "bot-review-quorum failure alone must not trigger ci_failure"
+assert_eq "$(t3_dispatches)" "0" "bot-review-quorum failure alone must not trigger ci_failure"
 
 # Now fail a real required StatusContext check.
 write_pr_fixture "thelarklanlabs__pr-review__52" "$SHA1" "BLOCKED" "thelarklan" \
     '["bot-shepherd","bot-review"]' \
     '[{"__typename":"CheckRun","name":"bot-review-quorum","status":"COMPLETED","conclusion":"FAILURE","isRequired":true},{"__typename":"StatusContext","context":"ci/unit","state":"FAILURE","isRequired":true}]'
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "1" "real required check failure must dispatch webhook"
-assert_contains "$(<"$CURL_LAST_BODY")" '"ci_failure"' "missing ci_failure trigger"
-assert_not_contains "$(<"$CURL_ARGV_LOG")" "0123456789abcdef0123456789abcdef" "webhook secret leaked in curl argv"
-
-# Verify byte-exact HMAC signature.
-python3 - "$CURL_LAST_BODY" "$CURL_LAST_SIG" <<'PY'
-import hashlib, hmac
-from pathlib import Path
-import sys
-body = Path(sys.argv[1]).read_bytes()
-sig_hdr = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
-secret = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-want = "X-PR-Shepherd-Signature: sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
-assert sig_hdr == want, f"HMAC mismatch: {sig_hdr} != {want}"
-PY
+assert_eq "$(t3_dispatches)" "1" "real required check failure must dispatch t3 thread"
+assert_contains "$(<"$T3_LAST_BODY")" '"ci_failure"' "missing ci_failure trigger"
+assert_contains "$(<"$T3_LAST_PROMPT")" "SKILL.md" "wake prompt missing SKILL.md instruction"
+assert_contains "$(<"$T3_CALLS_LOG")" "thread start --json --title PR Shepherd: thelarklanlabs/pr-review#52 --provider antigravity --model gemini-4-neon --option thought_level=high" "unexpected t3 thread start flags"
+assert_eq "$(jq -r '.shepherd_thread_id' "$STATE_DIR/preflight/thelarklanlabs__pr-review__52.json")" "mcp:test-thread-1" "shepherd_thread_id not persisted"
 
 # ==============================================================================
 # Case 5: Bot-authored PR label-actor check, awaiting_owner_approval handoff,
@@ -514,7 +559,7 @@ cat >"$FIXTURE_DIR/events_thelarklanlabs__pr-review__53.json" <<'EOF'
 [{"event":"labeled","label":{"name":"bot-shepherd"},"actor":{"login":"larkbot-codex"}}]
 EOF
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "0" "bot-labeled bot-authored PR must be skipped"
+assert_eq "$(t3_dispatches)" "0" "bot-labeled bot-authored PR must be skipped"
 assert_eq "$(wc -l <"$GH_MUTATIONS" | tr -d '[:space:]')" "0" "bot-labeled PR must have zero mutations"
 
 # 5b: Owner applied bot-shepherd -> deterministic awaiting_owner_approval + pending_handoff wake.
@@ -522,9 +567,9 @@ cat >"$FIXTURE_DIR/events_thelarklanlabs__pr-review__53.json" <<'EOF'
 [{"event":"labeled","label":{"name":"bot-shepherd"},"actor":{"login":"thelarklan"}}]
 EOF
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "1" "awaiting_owner_approval should wake pending_handoff"
+assert_eq "$(t3_dispatches)" "1" "awaiting_owner_approval should wake pending_handoff"
 assert_contains "$(<"$GH_MUTATIONS")" "labels[]=needs-human" "missing needs-human label for owner approval"
-assert_contains "$(<"$CURL_LAST_BODY")" '"pending_handoff"' "missing pending_handoff trigger"
+assert_contains "$(<"$T3_LAST_BODY")" '"pending_handoff"' "missing pending_handoff trigger"
 assert_eq "$(jq -r '.preflight_handoff_reason' "$STATE_DIR/preflight/thelarklanlabs__pr-review__53.json")" "awaiting_owner_approval" "wrong handoff reason"
 
 # 5c: Owner approves exact head while needs-human is still present -> re-entry runs BEFORE skip,
@@ -559,8 +604,8 @@ write_pr_fixture "thelarklanlabs__controller-bags__7" "$SHA1" "CLEAN" "thelarkla
     '[{"__typename":"CheckRun","name":"bot-review-quorum","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true}]' \
     "thelarklanlabs/controller-bags" "thelarklanlabs/controller-bags"
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "1" "clean controller PR should dispatch windows_needed"
-assert_contains "$(<"$CURL_LAST_BODY")" '"windows_needed"' "missing windows_needed trigger"
+assert_eq "$(t3_dispatches)" "1" "clean controller PR should dispatch windows_needed"
+assert_contains "$(<"$T3_LAST_BODY")" '"windows_needed"' "missing windows_needed trigger"
 assert_contains "$(<"$GH_MUTATIONS")" "POST /repos/thelarklanlabs/controller-bags/statuses/$SHA1" "missing pending status POST"
 assert_not_contains "$(<"$GH_MUTATIONS")" "shepherd-ready" "controller PR must not be ready before Windows pass"
 
@@ -573,7 +618,7 @@ write_pr_fixture "thelarklanlabs__controller-bags__7" "$SHA1" "CLEAN" "thelarkla
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
 assert_not_contains "$(<"$GH_MUTATIONS")" "/statuses/$SHA1" "redundant pending status POST was not skipped"
 
-# 6c: Prior pass on SHA1, new head SHA2 pushed -> dispatches windows_needed again.
+# 6c: Prior pass on SHA1, new head SHA2 pushed -> reuses same PR thread via t3 thread send.
 cat >"$STATE_DIR/prs/thelarklanlabs__controller-bags__7.json" <<EOF
 {"schema_version":1,"repo":"thelarklanlabs/controller-bags","number":7,"windows_verification":{"head_sha":"$SHA1","status":"pass"}}
 EOF
@@ -582,13 +627,12 @@ write_pr_fixture "thelarklanlabs__controller-bags__7" "$SHA2" "CLEAN" "thelarkla
     '[{"__typename":"CheckRun","name":"bot-review-quorum","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true}]' \
     "thelarklanlabs/controller-bags" "thelarklanlabs/controller-bags"
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "2" "new head on controller PR should dispatch windows_needed"
-assert_contains "$(<"$CURL_LAST_BODY")" '"windows_needed"' "missing windows_needed on new head"
+assert_eq "$(t3_dispatches)" "2" "new head on controller PR should dispatch windows_needed"
+assert_contains "$(<"$T3_LAST_BODY")" '"windows_needed"' "missing windows_needed on new head"
+assert_contains "$(<"$T3_DISPATCH_LOG")" "send mcp:test-thread-1" "second wake for same PR must reuse thread via send"
 
 # 6d: Deferred > 48h with probe ONLINE -> windows_deferred_expired wins, NO windows_resume.
 cat >"$CFG_FILE" <<'EOF'
-PR_SHEPHERD_WEBHOOK_URL="https://t3.example.invalid/webhook"
-PR_SHEPHERD_WEBHOOK_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 PR_SHEPHERD_HOME_OVEN_PROBE_CMD="true"
 EOF
 chmod 0600 "$CFG_FILE"
@@ -596,9 +640,9 @@ cat >"$STATE_DIR/prs/thelarklanlabs__controller-bags__7.json" <<EOF
 {"schema_version":1,"repo":"thelarklanlabs/controller-bags","number":7,"windows_verification":{"head_sha":"$SHA2","status":"deferred","deferred_since":"2026-01-01T00:00:00Z"}}
 EOF
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "3" "expired deferral should dispatch"
-assert_contains "$(<"$CURL_LAST_BODY")" '"windows_deferred_expired"' "missing windows_deferred_expired"
-assert_not_contains "$(<"$CURL_LAST_BODY")" '"windows_resume"' "windows_resume must not fire once expired"
+assert_eq "$(t3_dispatches)" "3" "expired deferral should dispatch"
+assert_contains "$(<"$T3_LAST_BODY")" '"windows_deferred_expired"' "missing windows_deferred_expired"
+assert_not_contains "$(<"$T3_LAST_BODY")" '"windows_resume"' "windows_resume must not fire once expired"
 
 # 6e: Active autoMergeRequest without required shepherd/windows-verify -> hold threads & escalate.
 new_case controller_automerge
@@ -621,7 +665,7 @@ printf '[]\n' >"$FIXTURE_DIR/rules_thelarklanlabs__controller-quests.json"
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
 assert_not_contains "$(<"$GH_MUTATIONS")" "RESOLVE T_HOLD" "thread must be held on unsafe controller auto-merge"
 assert_contains "$(<"$GH_MUTATIONS")" "labels[]=needs-human" "unsafe controller auto-merge must apply needs-human"
-assert_contains "$(<"$CURL_LAST_BODY")" '"pending_handoff"' "unsafe controller auto-merge must queue pending_handoff"
+assert_contains "$(<"$T3_LAST_BODY")" '"pending_handoff"' "unsafe controller auto-merge must queue pending_handoff"
 
 # ==============================================================================
 # Case 7: Fingerprint dedupe, same-head bot comment wake, crash retry >35m & cap,
@@ -635,28 +679,27 @@ write_pr_fixture "thelarklanlabs__pr-review__60" "$SHA1" "BEHIND" "thelarklan" \
     '["bot-shepherd","bot-review"]' '[]'
 # Initial dispatch at t=NOW_S
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "1" "initial dispatch failed"
-rk1=$(jq -r '.replayKey' "$CURL_LAST_BODY")
+assert_eq "$(t3_dispatches)" "1" "initial dispatch failed"
+assert_eq "$(jq -r '.target.retry_epoch' "$T3_LAST_BODY")" "0" "expected initial retry_epoch=0"
 
 # 5 minutes later, tick not done yet (<35m) -> deduped, 0 new calls.
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 300))" run_pf
-assert_eq "$(curl_calls)" "1" "unchanged fingerprint <35m must dedupe"
+assert_eq "$(t3_dispatches)" "1" "unchanged fingerprint <35m must dedupe"
 
-# 36 minutes later, still no last_tick_at -> retry_epoch=1, new replayKey.
+# 36 minutes later, still no last_tick_at -> retry_epoch=1, reuses same thread.
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 2160))" run_pf
-assert_eq "$(curl_calls)" "2" "uncompleted delivery >35m must retry"
-rk2=$(jq -r '.replayKey' "$CURL_LAST_BODY")
-[[ "$rk1" != "$rk2" ]] || fail "retry_epoch=1 must produce new replayKey"
-assert_eq "$(jq -r '.targets[0].retry_epoch' "$CURL_LAST_BODY")" "1" "expected retry_epoch=1"
+assert_eq "$(t3_dispatches)" "2" "uncompleted delivery >35m must retry"
+assert_eq "$(jq -r '.target.retry_epoch' "$T3_LAST_BODY")" "1" "expected retry_epoch=1"
+assert_contains "$(<"$T3_DISPATCH_LOG")" "send mcp:test-thread-1" "retry must reuse thread via send"
 
 # Another 36 minutes later -> retry_epoch=2.
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 4320))" run_pf
-assert_eq "$(curl_calls)" "3" "second crash retry should dispatch"
-assert_eq "$(jq -r '.targets[0].retry_epoch' "$CURL_LAST_BODY")" "2" "expected retry_epoch=2"
+assert_eq "$(t3_dispatches)" "3" "second crash retry should dispatch"
+assert_eq "$(jq -r '.target.retry_epoch' "$T3_LAST_BODY")" "2" "expected retry_epoch=2"
 
 # Another 36 minutes later -> retry limit (2) exhausted -> no dispatch, state=WARN.
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 6480))" run_pf
-assert_eq "$(curl_calls)" "3" "must stop retrying past PR_SHEPHERD_MAX_DELIVERY_RETRIES"
+assert_eq "$(t3_dispatches)" "3" "must stop retrying past PR_SHEPHERD_MAX_DELIVERY_RETRIES"
 assert_contains "$(<"$STATE_DIR/preflight.status")" "state=WARN" "exhausted retries must report state=WARN"
 
 # Now simulate completed no_progress tick (count=1) at t=NOW_S+6500.
@@ -670,22 +713,22 @@ cat >"$STATE_DIR/prs/thelarklanlabs__pr-review__60.json" <<EOF
 EOF
 # 10 min after tick -> too early (<15m).
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 7100))" run_pf
-assert_eq "$(curl_calls)" "3" "no_progress recheck <15m must not dispatch"
+assert_eq "$(t3_dispatches)" "3" "no_progress recheck <15m must not dispatch"
 # 16 min after tick -> dispatches tick 2!
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 7460))" run_pf
-assert_eq "$(curl_calls)" "4" "no_progress recheck >=15m must dispatch tick 2"
+assert_eq "$(t3_dispatches)" "4" "no_progress recheck >=15m must dispatch tick 2"
 # 5 min after tick 2 dispatch (still in flight) -> must NOT re-spam!
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 7760))" run_pf
-assert_eq "$(curl_calls)" "4" "in-flight no_progress tick 2 must not re-spam"
+assert_eq "$(t3_dispatches)" "4" "in-flight no_progress tick 2 must not re-spam"
 
-# New same-head bot comment changes fingerprint and replayKey -> dispatches immediately.
+# New same-head bot comment changes fingerprint -> dispatches immediately.
 cat >"$FIXTURE_DIR/gql_threads_thelarklanlabs__pr-review__60.json" <<'EOF'
 {"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
   {"id":"T_NEW","isResolved":false,"comments":{"nodes":[{"databaseId":999,"createdAt":"2026-12-20T12:00:00Z","author":{"login":"larkbot-gemini"},"authorAssociation":"COLLABORATOR"}],"commentsPageInfo":{"hasNextPage":false,"endCursor":null}}}
 ],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}
 EOF
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 7800))" run_pf
-assert_eq "$(curl_calls)" "5" "new same-head bot comment must change fingerprint and dispatch"
+assert_eq "$(t3_dispatches)" "5" "new same-head bot comment must change fingerprint and dispatch"
 
 # ==============================================================================
 # Case 8: Skip cases (drafts, personal thelarklan/* repo, fork PR, untrusted author,
@@ -721,7 +764,7 @@ PY
 printf '{"tick_id":"t1","started_at":"%s","ttl_seconds":2700}\n' "$now_iso_str" >"$STATE_DIR/locks/thelarklanlabs__pr-review__7.lock.d/meta.json"
 
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "0" "all skip cases must result in zero webhook calls"
+assert_eq "$(t3_dispatches)" "0" "all skip cases must result in zero t3 dispatches"
 assert_eq "$(wc -l <"$GH_MUTATIONS" | tr -d '[:space:]')" "0" "all skip cases must make zero GitHub mutations"
 
 # ==============================================================================
@@ -784,7 +827,7 @@ cat >"$FIXTURE_DIR/search.json" <<'EOF'
 EOF
 write_pr_fixture "thelarklanlabs__pr-review__70" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
 
-# 10a: Daily cap reached -> RATE_LIMITED, 0 curl calls.
+# 10a: Daily cap reached -> RATE_LIMITED, 0 t3 dispatches.
 today_str=$(python3 - "$NOW_S" <<'PY'
 from datetime import datetime, timezone; import sys
 print(datetime.fromtimestamp(int(sys.argv[1]), tz=timezone.utc).strftime("%Y-%m-%d"))
@@ -792,7 +835,7 @@ PY
 )
 printf '{"date":"%s","count":40}\n' "$today_str" >"$STATE_DIR/daily-ticks.json"
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "0" "RATE_LIMITED must not call curl"
+assert_eq "$(t3_dispatches)" "0" "RATE_LIMITED must not dispatch t3"
 assert_contains "$(<"$STATE_DIR/preflight.status")" "state=RATE_LIMITED" "expected state=RATE_LIMITED"
 
 # 10b: Search >= 1000 -> fail closed (state=FAIL).
@@ -805,16 +848,16 @@ assert_contains "$(<"$STATE_DIR/preflight.status")" "state=FAIL" "search ceiling
 printf '{"date":"%s","count":0}\n' "$today_str" >"$STATE_DIR/daily-ticks.json"
 printf '{broken-json\n' >"$STATE_DIR/prs/thelarklanlabs__pr-review__70.json"
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf 2>/dev/null
-assert_eq "$(curl_calls)" "0" "malformed prs state should skip PR"
+assert_eq "$(t3_dispatches)" "0" "malformed prs state should skip PR"
 assert_contains "$(<"$STATE_DIR/preflight.status")" "state=WARN" "malformed prs state should record state=WARN"
 
-# 10d: Webhook curl failure -> nonzero exit, no preflight.status update, no last_fingerprint persisted.
+# 10d: t3 thread start failure -> nonzero exit, no preflight.status update, no last_fingerprint persisted.
 rm -f "$STATE_DIR/prs/thelarklanlabs__pr-review__70.json" "$STATE_DIR/preflight.status"
 rc=0
-CURL_FAIL=1 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf >/dev/null 2>&1 || rc=$?
-(( rc != 0 )) || fail "expected nonzero exit on curl failure"
-[[ ! -f "$STATE_DIR/preflight.status" ]] || fail "curl failure must not update preflight.status"
-[[ ! -f "$STATE_DIR/preflight/thelarklanlabs__pr-review__70.json" ]] || fail "curl failure must not persist last_fingerprint"
+T3_START_FAIL=1 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf >/dev/null 2>&1 || rc=$?
+(( rc != 0 )) || fail "expected nonzero exit on t3 failure"
+[[ ! -f "$STATE_DIR/preflight.status" ]] || fail "t3 failure must not update preflight.status"
+[[ ! -f "$STATE_DIR/preflight/thelarklanlabs__pr-review__70.json" ]] || fail "t3 failure must not persist last_fingerprint"
 
 # ==============================================================================
 # Case 11: Unset probe <48h stays deferred, online probe honors probe_mismatch_until
@@ -841,21 +884,19 @@ write_pr_fixture "thelarklanlabs__controller-yb__9" "$SHA1" "CLEAN" "thelarklan"
 cat >"$STATE_DIR/prs/thelarklanlabs__controller-yb__9.json" <<EOF
 {"schema_version":1,"repo":"thelarklanlabs/controller-yb","number":9,"windows_verification":{"head_sha":"$SHA1","status":"deferred","deferred_since":"$recent_iso"}}
 EOF
-# 11a: Unset probe within 48h -> stays deferred (0 curl calls).
+# 11a: Unset probe within 48h -> stays deferred (0 t3 dispatches).
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf 2>/dev/null
-assert_eq "$(curl_calls)" "0" "unset probe within 48h must stay deferred"
+assert_eq "$(t3_dispatches)" "0" "unset probe within 48h must stay deferred"
 
 # 11b: Initial windows_resume dispatches, then agent writes probe_mismatch_until + last_tick_at;
 #      backoff blocks dispatch until expiry, then windows_resume fires AGAIN even with pf.last_fingerprint set!
 cat >"$CFG_FILE" <<'EOF'
-PR_SHEPHERD_WEBHOOK_URL="https://t3.example.invalid/webhook"
-PR_SHEPHERD_WEBHOOK_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 PR_SHEPHERD_HOME_OVEN_PROBE_CMD="true"
 EOF
 chmod 0600 "$CFG_FILE"
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "1" "initial online windows_resume must dispatch"
-assert_contains "$(<"$CURL_LAST_BODY")" '"windows_resume"' "missing initial windows_resume trigger"
+assert_eq "$(t3_dispatches)" "1" "initial online windows_resume must dispatch"
+assert_contains "$(<"$T3_LAST_BODY")" '"windows_resume"' "missing initial windows_resume trigger"
 
 tick_after_iso=$(python3 - "$NOW_S" <<'PY'
 from datetime import datetime, timezone; import sys
@@ -866,14 +907,14 @@ cat >"$STATE_DIR/prs/thelarklanlabs__controller-yb__9.json" <<EOF
 {"schema_version":1,"repo":"thelarklanlabs/controller-yb","number":9,"last_tick_at":"$tick_after_iso","last_tick_result":"deferred","probe_mismatch_until":"$future_iso","windows_verification":{"head_sha":"$SHA1","status":"deferred","deferred_since":"$recent_iso"}}
 EOF
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 300))" run_pf
-assert_eq "$(curl_calls)" "1" "probe_mismatch_until backoff must block windows_resume"
+assert_eq "$(t3_dispatches)" "1" "probe_mismatch_until backoff must block windows_resume"
 
 # 11c: Past probe_mismatch_until with probe online AND pf.last_fingerprint persisted -> dispatches windows_resume again!
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 2000))" run_pf
-assert_eq "$(curl_calls)" "2" "online probe past backoff must re-dispatch windows_resume despite persisted last_fingerprint"
-assert_contains "$(<"$CURL_LAST_BODY")" '"windows_resume"' "missing post-backoff windows_resume trigger"
+assert_eq "$(t3_dispatches)" "2" "online probe past backoff must re-dispatch windows_resume despite persisted last_fingerprint"
+assert_contains "$(<"$T3_LAST_BODY")" '"windows_resume"' "missing post-backoff windows_resume trigger"
 
-# 11d: Batch cap PR_SHEPHERD_MAX_PRS_PER_TICK=3 caps 4 actionable PRs to 3.
+# 11d: Per-tick cap PR_SHEPHERD_MAX_PRS_PER_TICK=3 caps 4 actionable PRs to 3 separate threads.
 new_case max_prs_cap
 cat >"$FIXTURE_DIR/search.json" <<'EOF'
 [
@@ -887,8 +928,12 @@ for n in 1 2 3 4; do
     write_pr_fixture "thelarklanlabs__pr-review__${n}" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
 done
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "1" "expected 1 batched webhook call"
-assert_eq "$(jq '.targets | length' "$CURL_LAST_BODY")" "3" "batch must be capped at PR_SHEPHERD_MAX_PRS_PER_TICK=3"
+assert_eq "$(t3_dispatches)" "3" "expected 3 separate per-PR threads capped at PR_SHEPHERD_MAX_PRS_PER_TICK=3"
+assert_contains "$(<"$STATE_DIR/preflight.status")" "triggered=3 resolved_threads=0 daily_ticks=3" "daily_ticks must count each dispatched PR thread"
+assert_eq "$(jq -r '.shepherd_thread_id' "$STATE_DIR/preflight/thelarklanlabs__pr-review__1.json")" "mcp:test-thread-1" "PR 1 thread id mismatch"
+assert_eq "$(jq -r '.shepherd_thread_id' "$STATE_DIR/preflight/thelarklanlabs__pr-review__2.json")" "mcp:test-thread-2" "PR 2 thread id mismatch"
+assert_eq "$(jq -r '.shepherd_thread_id' "$STATE_DIR/preflight/thelarklanlabs__pr-review__3.json")" "mcp:test-thread-3" "PR 3 thread id mismatch"
+[[ ! -f "$STATE_DIR/preflight/thelarklanlabs__pr-review__4.json" ]] || fail "PR 4 should not have been dispatched past cap"
 
 # ==============================================================================
 # Case 12: Round 1 regression tests:
@@ -918,16 +963,16 @@ assert len(raw) > 150000
 Path(sys.argv[1]).write_text(raw, encoding="utf-8")
 PY
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "1" ">150 KiB reviews payload must not fail with E2BIG"
+assert_eq "$(t3_dispatches)" "1" ">150 KiB reviews payload must not fail with E2BIG"
 
-# 12b: Stale search returns PR whose live GraphQL labels lack bot-shepherd -> 0 mutations, 0 curl.
+# 12b: Stale search returns PR whose live GraphQL labels lack bot-shepherd -> 0 mutations, 0 t3 dispatches.
 new_case live_optout
 cat >"$FIXTURE_DIR/search.json" <<'EOF'
 [{"number":81,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
 EOF
 write_pr_fixture "thelarklanlabs__pr-review__81" "$SHA1" "BEHIND" "thelarklan" '[]' '[]'
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf 2>/dev/null
-assert_eq "$(curl_calls)" "0" "live opt-out PR must not dispatch"
+assert_eq "$(t3_dispatches)" "0" "live opt-out PR must not dispatch"
 assert_eq "$(wc -l <"$GH_MUTATIONS" | tr -d '[:space:]')" "0" "live opt-out PR must not mutate GitHub"
 
 # 12c: Comment POST fails after needs-human label write -> next poll posts comment and dispatches pending_handoff.
@@ -961,23 +1006,25 @@ write_pr_fixture "thelarklanlabs__pr-review__82" "$SHA1" "BLOCKED" "larkbot-code
     '[{"__typename":"CheckRun","name":"verify","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true},{"__typename":"CheckRun","name":"bot-review-quorum","status":"COMPLETED","conclusion":"FAILURE","isRequired":true}]'
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 300))" run_pf
 assert_contains "$(<"$GH_MUTATIONS")" "POST /repos/thelarklanlabs/pr-review/issues/82/comments" "retry poll must post missing handoff comment"
-assert_eq "$(curl_calls)" "1" "retry poll must dispatch pending_handoff"
+assert_eq "$(t3_dispatches)" "1" "retry poll must dispatch pending_handoff"
 assert_eq "$(jq -r '.preflight_handoff_comment_posted' "$STATE_DIR/preflight/thelarklanlabs__pr-review__82.json")" "true" "comment_posted should now be true"
 
-# 12d: Same-head needs-human removal with persisted pf.last_fingerprint immediately re-dispatches!
+# 12d: Same-head needs-human removal clears last_fingerprint, preserves shepherd_thread_id, and re-dispatches into same thread!
 new_case same_head_reentry
 cat >"$FIXTURE_DIR/search.json" <<'EOF'
 [{"number":83,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
 EOF
 write_pr_fixture "thelarklanlabs__pr-review__83" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "1" "initial dispatch failed"
+assert_eq "$(t3_dispatches)" "1" "initial dispatch failed"
+assert_contains "$(<"$T3_DISPATCH_LOG")" "start mcp:test-thread-1" "expected initial start"
 # Simulate escalation completed on SHA1 with last_tick_at >= last_dispatched_at, then owner removes needs-human on same SHA1.
 cat >"$STATE_DIR/prs/thelarklanlabs__pr-review__83.json" <<EOF
 {"schema_version":1,"repo":"thelarklanlabs/pr-review","number":83,"status":"needs_human","round_count":3,"last_tick_at":"$tick_after_iso","last_tick_result":"escalated","no_progress_count":0}
 EOF
 PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 300))" run_pf
-assert_eq "$(curl_calls)" "2" "same-head needs-human removal must clear last_fingerprint and re-dispatch"
+assert_eq "$(t3_dispatches)" "2" "same-head needs-human removal must clear last_fingerprint and re-dispatch"
+assert_contains "$(<"$T3_DISPATCH_LOG")" "send mcp:test-thread-1" "needs-human re-entry must preserve and reuse shepherd_thread_id"
 
 # 12e: Superseded CHANGES_REQUESTED on SHA1 when head is SHA2 must NOT prematurely wake LLM.
 new_case superseded_cr
@@ -990,25 +1037,20 @@ cat >"$FIXTURE_DIR/reviews_thelarklanlabs__pr-review__84.json" <<EOF
 [{"id":1,"user":{"login":"larkbot-codex"},"state":"CHANGES_REQUESTED","commit_id":"$SHA1","submitted_at":"2026-12-20T10:00:00Z"}]
 EOF
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "0" "superseded CHANGES_REQUESTED on old SHA1 must not prematurely wake LLM on SHA2"
+assert_eq "$(t3_dispatches)" "0" "superseded CHANGES_REQUESTED on old SHA1 must not prematurely wake LLM on SHA2"
 
-# 12f: Probe runs once per tick across 2 deferred controller-* PRs, does not steal stdin, and sees no webhook secret.
+# 12f: Probe runs once per tick across 2 deferred controller-* PRs and does not steal stdin.
 new_case probe_once_and_stdin
 probe_log="$CASE_DIR/probe.log"
 probe_script="$CASE_DIR/probe.sh"
 cat >"$probe_script" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ -n "\${PR_SHEPHERD_WEBHOOK_SECRET:-}" ]]; then
-    exit 99
-fi
 cat >/dev/null
 printf 'hit\n' >>"$probe_log"
 EOF
 chmod 0755 "$probe_script"
 cat >"$CFG_FILE" <<EOF
-PR_SHEPHERD_WEBHOOK_URL="https://t3.example.invalid/webhook"
-PR_SHEPHERD_WEBHOOK_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 PR_SHEPHERD_HOME_OVEN_PROBE_CMD="$probe_script"
 EOF
 chmod 0600 "$CFG_FILE"
@@ -1031,8 +1073,85 @@ cat >"$STATE_DIR/prs/thelarklanlabs__controller-quests__11.json" <<EOF
 {"schema_version":1,"repo":"thelarklanlabs/controller-quests","number":11,"windows_verification":{"head_sha":"$SHA1","status":"deferred","deferred_since":"$recent_iso"}}
 EOF
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
-assert_eq "$(curl_calls)" "1" "both deferred controller PRs should dispatch in one batch"
-assert_eq "$(jq '.targets | length' "$CURL_LAST_BODY")" "2" "probe must not steal stdin of second PR"
+assert_eq "$(t3_dispatches)" "2" "both deferred controller PRs should dispatch to separate threads"
 assert_eq "$(wc -l <"$probe_log" | tr -d '[:space:]')" "1" "home-oven probe must execute only once per tick"
+
+# ==============================================================================
+# Case 13: Per-PR T3 thread lifecycle (busy skip, archived/missing recreate,
+#          t3 server error fail-closed, mid-batch daily cap, and shepherd.env overrides).
+# ==============================================================================
+new_case t3_thread_lifecycle
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[{"number":95,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__95" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+
+# 13a: Initial dispatch creates thread mcp:test-thread-1.
+PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
+assert_eq "$(t3_dispatches)" "1" "initial start failed"
+assert_eq "$(jq -r '.shepherd_thread_id' "$STATE_DIR/preflight/thelarklanlabs__pr-review__95.json")" "mcp:test-thread-1" "missing thread id"
+
+# 13b: New head arrives while thread is busy -> skipped without updating fingerprint or daily_ticks.
+write_pr_fixture "thelarklanlabs__pr-review__95" "$SHA2" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+printf 'busy\n' >"$T3_SHOW_MAP_DIR/mcp:test-thread-1"
+PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 300))" run_pf 2>/dev/null
+assert_eq "$(t3_dispatches)" "1" "busy thread must be skipped"
+assert_contains "$(<"$STATE_DIR/preflight.status")" "triggered=0 resolved_threads=0 daily_ticks=1" "busy skip must not increment daily_ticks"
+
+# 13c: Once thread becomes archived -> recreates fresh thread mcp:test-thread-2 and updates shepherd_thread_id.
+printf 'archived\n' >"$T3_SHOW_MAP_DIR/mcp:test-thread-1"
+PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 600))" run_pf
+assert_eq "$(t3_dispatches)" "2" "archived thread must trigger fresh start"
+assert_contains "$(<"$T3_DISPATCH_LOG")" "start mcp:test-thread-2" "expected recreated thread id"
+assert_eq "$(jq -r '.shepherd_thread_id' "$STATE_DIR/preflight/thelarklanlabs__pr-review__95.json")" "mcp:test-thread-2" "recreated thread id not persisted"
+
+# 13d: Missing thread ('is no longer available') -> recreates fresh thread mcp:test-thread-3.
+write_pr_fixture "thelarklanlabs__pr-review__95" "$SHA2" "DIRTY" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+printf 'missing\n' >"$T3_SHOW_MAP_DIR/mcp:test-thread-2"
+PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 900))" run_pf
+assert_eq "$(t3_dispatches)" "3" "missing thread must trigger fresh start"
+assert_contains "$(<"$T3_DISPATCH_LOG")" "start mcp:test-thread-3" "expected recreated thread after missing"
+
+# 13e: Non-missing t3 thread show error (e.g. server down) -> fails closed without recreating thread.
+write_pr_fixture "thelarklanlabs__pr-review__95" "$SHA1" "DIRTY" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+printf 'error\n' >"$T3_SHOW_MAP_DIR/mcp:test-thread-3"
+rc=0
+PR_SHEPHERD_NOW_EPOCH="$((NOW_S + 1200))" run_pf >/dev/null 2>&1 || rc=$?
+(( rc != 0 )) || fail "t3 server error during show must fail closed"
+assert_eq "$(t3_dispatches)" "3" "t3 server error must not spawn duplicate thread"
+
+# 13f: shepherd.env overrides PR_SHEPHERD_T3_* over hosts/shepherd.env defaults, and legacy webhook keys are ignored.
+new_case t3_config_override
+cat >"$CFG_FILE" <<'EOF'
+PR_SHEPHERD_WEBHOOK_URL="https://legacy.example.invalid"
+PR_SHEPHERD_WEBHOOK_SECRET="legacy-ignored"
+PR_SHEPHERD_T3_PROJECT="/srv/custom-projects"
+PR_SHEPHERD_T3_PROVIDER="codex"
+PR_SHEPHERD_T3_MODEL="gpt-5"
+PR_SHEPHERD_T3_OPTION="reasoningEffort=high"
+EOF
+chmod 0600 "$CFG_FILE"
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[{"number":96,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__96" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
+assert_eq "$(t3_dispatches)" "1" "custom shepherd.env T3 settings should dispatch"
+assert_contains "$(<"$T3_CALLS_LOG")" "--provider codex --model gpt-5 --option reasoningEffort=high /srv/custom-projects -" "shepherd.env T3 overrides did not take precedence over hosts/shepherd.env"
+
+# 13g: Mid-batch daily cap (39/40 ticks with 2 eligible PRs -> dispatches 1, hits RATE_LIMITED on 2nd).
+new_case mid_batch_cap
+printf '{"date":"%s","count":39}\n' "$today_str" >"$STATE_DIR/daily-ticks.json"
+cat >"$FIXTURE_DIR/search.json" <<'EOF'
+[
+  {"number":97,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false},
+  {"number":98,"repository":{"nameWithOwner":"thelarklanlabs/pr-review"},"author":{"login":"thelarklan"},"isDraft":false}
+]
+EOF
+write_pr_fixture "thelarklanlabs__pr-review__97" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+write_pr_fixture "thelarklanlabs__pr-review__98" "$SHA1" "BEHIND" "thelarklan" '["bot-shepherd","bot-review"]' '[]'
+PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
+assert_eq "$(t3_dispatches)" "1" "mid-batch cap should dispatch only the 1 remaining tick"
+assert_contains "$(<"$STATE_DIR/preflight.status")" "state=RATE_LIMITED checked=2 triggered=1 resolved_threads=0 daily_ticks=40" "mid-batch cap status mismatch"
 
 printf 'pr_shepherd_preflight_test.sh: all tests passed\n'

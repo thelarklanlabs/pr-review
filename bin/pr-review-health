@@ -477,6 +477,34 @@ check_shepherd_locks() {
     fi
 }
 
+check_shepherd_t3() {
+    local review_path="${PR_REVIEW_PATH//\$HOME/$HOME}"
+    local t3_search_path="$HOME/.local/bin:$PATH${review_path:+:$review_path}"
+    local t3_cmd="${PR_SHEPHERD_T3_BIN:-t3}"
+    local t3_exec=""
+    local t3_project_raw="${PR_SHEPHERD_T3_PROJECT:-\$HOME/projects}"
+    local t3_project="${t3_project_raw//\$HOME/$HOME}"
+    local list_out=""
+
+    t3_exec=$(PATH="$t3_search_path" command -v "$t3_cmd" 2>/dev/null || true)
+    if [[ -z "$t3_exec" ]]; then
+        report FAIL t3 "$t3_cmd is not on PATH ($t3_search_path)"
+        return
+    fi
+
+    if ! list_out=$(PATH="$t3_search_path" timeout 30 "$t3_exec" thread list --project "$t3_project" --json 2>&1); then
+        report FAIL t3 "t3 thread list failed for $t3_project: ${list_out%%$'\n'*}"
+        return
+    fi
+
+    if ! jq -e 'type == "array"' <<<"$list_out" >/dev/null 2>&1; then
+        report FAIL t3 "t3 thread list returned invalid JSON for $t3_project"
+        return
+    fi
+
+    report OK t3 "t3 server reachable ($t3_project)"
+}
+
 # Print the latest npm release of a package. Use npm when it exists, else the registry API.
 latest_release() {
     local package="$1"
@@ -930,6 +958,7 @@ main() {
     PR_SHEPHERD_ACCOUNT=""
     PR_SHEPHERD_CONFIG_FILE=""
     PR_SHEPHERD_STATE_DIR=""
+    PR_SHEPHERD_T3_PROJECT=""
     PR_SHEPHERD_SANDBOX_USER="${PR_SHEPHERD_SANDBOX_USER:-}"
     local host_env="$repo_dir/hosts/$role.env"
     if [[ -f "$host_env" ]]; then
@@ -954,6 +983,7 @@ main() {
     elif [[ "$role" == shepherd ]]; then
         check_github
         check_shepherd_config
+        check_shepherd_t3
         check_shepherd_sandbox
         check_shepherd_preflight
         check_shepherd_locks

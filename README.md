@@ -18,9 +18,9 @@ The cohort contains four accounts: `thelarklan`, `larkbot-codex`, `larkbot-claud
 - `bin/pr-review-sandbox-run`: Runs a sandboxed provider with a stripped environment inside a disposable copy.
 - `bin/pr-review-update`: Fast-forwards the repository clone from `origin/main` and runs verification.
 - `bin/pr-review-health`: Reports the health of one host role. It only reads state.
-- `bin/pr-shepherd-preflight`: Polls `bot-shepherd` pull requests every 5 minutes without LLM tokens, executes deterministic label/thread actions, reaps closed worktrees, and dispatches HMAC-signed T3 webhooks.
+- `bin/pr-shepherd-preflight`: Polls `bot-shepherd` pull requests every 5 minutes without LLM tokens, executes deterministic label/thread actions, reaps closed worktrees, and dispatches per-PR T3 threads via the local `t3` CLI.
 - `bin/pr-shepherd-verify`: Executes Linux PR verification commands inside `pr-review-sandbox` using a working-tree snapshot without mutating `HEAD` or the Git index.
-- `lib/pr-common.sh`: Shared read-only helpers for timeout-bounded `gh` calls, secret-file mode checks, HMAC signing, and paginated review-thread GraphQL.
+- `lib/pr-common.sh`: Shared read-only helpers for timeout-bounded `gh` calls, secret-file mode checks, `$HOME` expansion, and paginated review-thread GraphQL.
 - `hosts/`: Per-role environment configuration (`codex`, `claude`, `gemini`, `services`, `shepherd`).
 - `install.sh`: Prepares directories and installs the managed crontab block for a selected role.
 - `github/`: The GitHub App manifest and the repository ruleset template.

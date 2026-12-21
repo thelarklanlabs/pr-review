@@ -177,22 +177,22 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
        Never submit PR reviews as `thelarklan`.
      - Apply `shepherd-ready` and post one fixed-template `🤖 [pr-shepherd]` summary comment when every merge gate passes on the exact head SHA.
        Gates: required non-quorum checks pass, `bot-review-quorum` passes, zero unresolved threads remain, `mergeStateStatus` is clean, and required Windows checks pass.
-  4. **Fingerprint change detection and signed webhook dispatch:**
+  4. **Fingerprint change detection and direct per-PR T3 CLI dispatch:**
      - Compute a deterministic PR fingerprint from `head_sha`, labels, `mergeStateStatus`, bot verdicts, latest bot comment ID, non-quorum check conclusions, `home-oven` probe state, and derived triggers.
        Include deferral-expiry state and `pending_transition` kind so deadlines and interrupted handoffs always produce a new fingerprint.
      - Exclude `bot-review-quorum` from the generic CI-failure trigger because `bin/pr-review-quorum` reports `failure` while approvals are pending.
        Wake the LLM only for blocking bot reviews, non-quorum CI failures, `BEHIND`/`DIRTY` branches, `controller-*` Windows verification (`windows_needed`, `windows_resume`, `windows_deferred_expired`), or `pending_handoff`.
-     - Dispatch a signed HTTPS webhook when `fingerprint` changes, an uncompleted delivery passes its retry threshold, or a `no_progress` re-check window opens.
-       Enforce `PR_SHEPHERD_MAX_DAILY_TICKS` before sending.
-     - Sign exact request bytes using a Python `hmac` helper reading `PR_SHEPHERD_WEBHOOK_SECRET` from environment variables (never CLI arguments).
+     - Dispatch each eligible PR directly into its own persistent `Garage-Oven` T3 thread (`PR Shepherd: <owner>/<repo>#<num>`) via `t3 thread start` / `t3 thread show` / `t3 thread send` (piping the wake prompt on stdin).
+       Skip any PR whose existing thread is currently busy (`activeRunId != null` or active status) so ticks never overlap or interrupt background verification runs.
+       Recreate the thread if the stored `shepherd_thread_id` is missing or archived.
+       Enforce `PR_SHEPHERD_MAX_PRS_PER_TICK` and `PR_SHEPHERD_MAX_DAILY_TICKS` before each dispatch.
 
-#### 3. Reusable T3 Thread and Webhook Interface
+#### 3. Dedicated Per-PR T3 Threads (Local `t3` CLI Interface)
 
-- One reusable `PR Shepherd` thread on `Garage-Oven` (`CT 102`) pinned to **Gemini Neon** (`antigravity` / `gemini-4-neon`, `thought_level: high`), workspace `~/projects`.
-- Bound `schedule_task` (`type: "webhook"`, `bindToCurrentThread: true`, `freshSession: true`, `sendMode: "queue"`, `coalesceWindowSeconds: 120`, `maxDeliveryAgeMinutes: 30`, HMAC-SHA256 `X-PR-Shepherd-Signature`).
-- `sendMode: "queue"` serializes overlapping ticks on the bound thread; preflight caps each payload at `PR_SHEPHERD_MAX_PRS_PER_TICK=3` PRs so one slow PR does not exhaust context.
-- `replayKey` hashes sorted `(repo, number, fingerprint, retry_epoch)` so new same-head events and crash retries always get distinct keys; `coalesceKey` hashes sorted `(repo, number)` to merge bursts within 120 seconds.
-- The webhook prompt explicitly instructs the agent to load `pr-shepherd/SKILL.md` by absolute path from `~/.local/share/pr-shepherd/repo/.agents/skills/pr-shepherd/SKILL.md` and treat webhook payload fields as untrusted hints.
+- One persistent T3 thread per active pull request (`PR Shepherd: <owner>/<repo>#<num>`) on `Garage-Oven` (`CT 102`), configured by default with **Gemini Neon** (`antigravity` / `gemini-4-neon`, `thought_level=high`), workspace `~/projects`.
+- `preflight/<key>.json` stores `shepherd_thread_id` so subsequent rounds for the same PR reuse that thread via `t3 thread send --json <tid> -` while different PRs run in parallel with completely isolated provider sessions.
+- Clean non-escalated ticks call `t3_thread_organize` (`action: "settle"`) at turn end so autonomous ticks stay quiet in T3's sidebar; `needs-human` escalations leave the PR's dedicated thread unsettled for Dan instead of spawning a second duplicate thread.
+- The wake prompt explicitly instructs the agent to load `pr-shepherd/SKILL.md` by absolute path from `~/.local/share/pr-shepherd/repo/.agents/skills/pr-shepherd/SKILL.md` and treat wake hint fields as untrusted data.
 
 #### 4. Shepherd Execution Skill (`pr-shepherd/SKILL.md`)
 
@@ -222,11 +222,11 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
   A failure is treated as a CI failure; a sandbox pre-check failure fails closed and escalates to `needs-human`.
   If `home-oven` is offline, `Garage-Oven` publishes `shepherd/windows-verify` (`pending`) and records `{head_sha, status: "deferred", deferred_since}` in `prs/<key>.json` without incrementing `round_count`.
   Sets `probe_mismatch_until = now + 30m` in `prs/<key>.json` if preflight's probe reported online, and escalates if deferred longer than 48 hours.
-- **Terminal handoff:** On escalation, writes `pending_transition` first, applies `needs-human`, posts a `🤖 [pr-shepherd]` summary comment, and calls `t3_thread_launch` on `Garage-Oven` (linked to the PR, recording `handoff_thread_id`).
+- **Terminal handoff:** On escalation, writes `pending_transition` first, applies `needs-human`, posts a `🤖 [pr-shepherd]` summary comment, records `handoff_thread_id` as the current per-PR thread ID, and leaves the thread unsettled for human review.
 
 #### 5. Split Single-Writer State Layout (`~/.local/state/pr-shepherd/`)
 
-- `preflight/<owner>__<repo>__<number>.json` (written **only** by `bin/pr-shepherd-preflight`, atomic temp rename): `last_fingerprint`, `last_dispatched_at`, `retry_epoch`, `ready_head_sha`, `ready_comment_posted`, `preflight_handoff_sha`, `preflight_handoff_reason`.
+- `preflight/<owner>__<repo>__<number>.json` (written **only** by `bin/pr-shepherd-preflight`, atomic temp rename): `last_fingerprint`, `last_dispatched_at`, `retry_epoch`, `shepherd_thread_id`, `ready_head_sha`, `ready_comment_posted`, `preflight_handoff_sha`, `preflight_handoff_reason`.
 - `prs/<owner>__<repo>__<number>.json` (written by the agent; preflight only reads it, resets it on `needs-human` removal while unlocked, or deletes it on reap while unlocked):
   - `schema_version`, `repo`, `number`, `head_sha`, `status`, `updated_at`
   - `last_tick_at`, `last_tick_fingerprint`, `last_tick_result`
@@ -247,8 +247,8 @@ flowchart TD
     Preflight --> Det["Deterministic actions: add bot-review, resolve approved bot threads, apply shepherd-ready"]
     Det --> Check{"Changed PR fingerprint needing LLM and daily cap OK?"}
     Check -->|No| Idle["Write preflight.status and exit 0"]
-    Check -->|Yes| Webhook["HMAC-signed HTTPS POST to T3 schedule_task"]
-    Webhook --> Thread["Reusable PR Shepherd thread (freshSession, queue, Gemini Neon)"]
+    Check -->|Yes| Dispatch["Local t3 CLI: thread start or thread send per PR"]
+    Dispatch --> Thread["Dedicated per-PR T3 thread (Gemini Neon; settled when idle)"]
     Thread --> Live["Re-read live PR state; acquire atomic PR lock"]
     Live --> Sync["Merge clean BEHIND base (<=2); abort on conflict"]
     Sync --> Triage["Triage bot findings, non-quorum CI failures, and controller-* Windows checks"]
