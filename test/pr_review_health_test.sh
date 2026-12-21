@@ -877,8 +877,35 @@ git clone -q -b main "$upstream" "$sh_repo"
 git -C "$sh_repo" remote set-url origin https://github.com/thelarklanlabs/pr-review.git
 
 sh_cfg="$sh_home/.config/pr-shepherd/shepherd.env"
-printf 'PR_SHEPHERD_WEBHOOK_URL="https://example.invalid"\n' >"$sh_cfg"
+printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\n' >"$sh_cfg"
 chmod 0600 "$sh_cfg"
+
+mkdir -p "$sh_home/.local/bin"
+cat >"$sh_home/.local/bin/t3" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${FAKE_T3_MODE:-ok}" == "fail" ]]; then
+    printf 't3 server unreachable\n' >&2
+    exit 1
+fi
+if [[ -n "${FAKE_T3_EXPECT_PROJECT:-}" ]]; then
+    got_proj=""
+    while (($# > 0)); do
+        if [[ "$1" == "--project" ]]; then
+            got_proj="${2:-}"
+            shift 2
+        else
+            shift
+        fi
+    done
+    if [[ "$got_proj" != "$FAKE_T3_EXPECT_PROJECT" ]]; then
+        printf 'project not found: %s (expected %s)\n' "$got_proj" "$FAKE_T3_EXPECT_PROJECT" >&2
+        exit 1
+    fi
+fi
+printf '[]\n'
+EOF
+chmod +x "$sh_home/.local/bin/t3"
 
 sh_crontab="$test_dir/shepherd-crontab.txt"
 {
@@ -913,10 +940,34 @@ assert_contains "$output" 'OK   clone     at' "shepherd default repo_dir clone c
 assert_contains "$output" 'OK   crontab   pr-review block matches install.sh --role shepherd' "shepherd crontab mismatch"
 assert_contains "$output" 'OK   github    signed in as thelarklan' "shepherd github check failed"
 assert_contains "$output" 'OK   config    shepherd.env exists with mode 600' "shepherd config check failed"
+assert_contains "$output" 'OK   t3        t3 server reachable' "shepherd t3 check failed"
 assert_contains "$output" 'OK   sandbox   verified via' "shepherd unconditional sandbox check failed"
 assert_contains "$output" 'OK   preflight state=OK' "shepherd preflight OK check failed"
 assert_contains "$output" 'OK   locks     no stale locks' "shepherd locks check failed"
 assert_not_contains "$output" 'WARN' "healthy shepherd host had unexpected warning"
+
+# Unreachable T3 server -> FAIL.
+if FAKE_T3_MODE=fail run_shepherd_health --role shepherd; then
+    fail "unreachable t3 server must fail shepherd health check"
+fi
+assert_contains "$output" 'FAIL t3        t3 thread list failed' "shepherd t3 failure diagnostic missing"
+
+# Custom PR_SHEPHERD_T3_PROJECT in shepherd.env overrides hosts/shepherd.env default.
+printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\nPR_SHEPHERD_T3_PROJECT="$HOME/custom-projects"\n' >"$sh_cfg"
+chmod 0600 "$sh_cfg"
+FAKE_T3_EXPECT_PROJECT="$sh_home/custom-projects" run_shepherd_health --role shepherd ||
+    fail "shepherd health must honor PR_SHEPHERD_T3_PROJECT from shepherd.env: $output"
+assert_contains "$output" "OK   t3        t3 server reachable ($sh_home/custom-projects)" "shepherd health did not use shepherd.env PR_SHEPHERD_T3_PROJECT"
+
+# Explicit empty PR_SHEPHERD_T3_PROJECT in shepherd.env -> FAIL t3.
+printf 'PR_SHEPHERD_T3_PROJECT=""\n' >"$sh_cfg"
+chmod 0600 "$sh_cfg"
+if run_shepherd_health --role shepherd; then
+    fail "empty PR_SHEPHERD_T3_PROJECT in shepherd.env must fail shepherd health check"
+fi
+assert_contains "$output" 'FAIL t3        PR_SHEPHERD_T3_PROJECT is empty' "empty PR_SHEPHERD_T3_PROJECT diagnostic missing"
+printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\n' >"$sh_cfg"
+chmod 0600 "$sh_cfg"
 
 # RATE_LIMITED preflight -> WARN (exits 0).
 printf 'ts=%s state=RATE_LIMITED checked=2 triggered=0 resolved_threads=0 daily_ticks=40\n' "$sh_now_iso" >"$sh_state/pr-shepherd/preflight.status"
@@ -987,7 +1038,7 @@ rm -rf "$sh_state/pr-shepherd/locks/thelarklanlabs__pr-review__50.lock.d"
 
 # Explicit PR_REVIEW_HOST_OVERRIDE_FILE with alternate PR_SHEPHERD_CONFIG_FILE is honored by both crontab and config checks.
 sh_alt_cfg="$sh_home/.config/pr-shepherd/alt-shepherd.env"
-printf 'PR_SHEPHERD_WEBHOOK_URL="https://example.invalid"\n' >"$sh_alt_cfg"
+printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\n' >"$sh_alt_cfg"
 chmod 0644 "$sh_alt_cfg"
 sh_override_file="$test_dir/shepherd-health-override.env"
 printf 'PR_SHEPHERD_CONFIG_FILE="%s"\n' "$sh_alt_cfg" >"$sh_override_file"

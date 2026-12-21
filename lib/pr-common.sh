@@ -34,31 +34,6 @@ _pr_common_expand_home() {
     fi
 }
 
-_pr_common_hmac_sha256_file() {
-    local payload_file="$1"
-    if [[ -z "${PR_SHEPHERD_WEBHOOK_SECRET:-}" ]]; then
-        printf 'pr-common: PR_SHEPHERD_WEBHOOK_SECRET is not set\n' >&2
-        return 1
-    fi
-    if [[ ! -f "$payload_file" ]]; then
-        printf 'pr-common: payload file does not exist: %s\n' "$payload_file" >&2
-        return 1
-    fi
-    python3 - "$payload_file" <<'PY'
-import hashlib
-import hmac
-import os
-from pathlib import Path
-import sys
-
-secret = os.environ.get("PR_SHEPHERD_WEBHOOK_SECRET", "")
-if not secret:
-    sys.exit(1)
-data = Path(sys.argv[1]).read_bytes()
-print(hmac.new(secret.encode("utf-8"), data, hashlib.sha256).hexdigest())
-PY
-}
-
 # Fetch all review threads for a PR with pagination on both threads and comments.
 # Outputs a JSON array of thread objects:
 # [{id, isResolved, rootAuthor, latestComment: {databaseId, createdAt, authorLogin, authorAssociation}}]
