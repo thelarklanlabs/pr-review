@@ -68,21 +68,28 @@ Done when the handoff is recorded in this thread, or no pending handoff exists.
 
 Done when the worktree matches live `head_sha` with a clean working tree.
 
-### 4. Sync a `BEHIND` branch (if needed)
+### 4. Sync a `BEHIND` or `DIRTY` branch (if needed)
 
-If `mergeStateStatus` is `DIRTY`: escalate immediately (Step 8).
+If `mergeStateStatus` is `BEHIND` or `DIRTY`:
 
-If `mergeStateStatus` is `BEHIND`:
-
-1. Read `base_merge_count` from `prs/<key>.json`. Escalate if `base_merge_count >= 2`.
+1. Read `base_merge_count` from `prs/<key>.json`.
+   Escalate (Step 8) if `base_merge_count >= 2`.
 2. Run `git merge --no-edit origin/<base>`.
-   If conflicts occur, run `git merge --abort` and escalate (Step 8).
-3. Run local verification via `bin/pr-shepherd-verify` (Step 5).
-4. Recheck live `bot-shepherd` label and `head_sha`, then push `git push origin HEAD:<head_branch>`.
+3. If conflicts occur, inspect each conflicted file with `git status --short` and `git diff`.
+   - **Resolve** only clear, mechanical conflicts where both sides keep independent intent.
+     Examples: adjacent tests, imports, exports, table rows, config entries, or formatting edits.
+   - **Abort and escalate:** Run `git merge --abort` and escalate (Step 8) for any non-mechanical conflict.
+     Escalate semantic conflicts, edits to the same logic or security check, binary or delete/modify conflicts, and out-of-scope refactors.
+   - After resolving conflicts, run `git diff --check` to confirm zero conflict markers remain.
+   - Stage the resolved files and run `git commit --no-edit`.
+     Keep append-only merge history; do not rebase or force-push.
+4. Run local verification via `bin/pr-shepherd-verify` (using command discovery in Step 5).
+   If verification or the sandbox pre-check fails, run `git reset --hard "refs/remotes/origin/pr/<num>"` and escalate (Step 8).
+5. Recheck live `bot-shepherd` label and `head_sha`, then run `git push origin HEAD:<head_branch>`.
    If push fails with non-fast-forward (concurrent human push), abort the tick and release the lock without force-pushing.
-5. Increment `base_merge_count` in `prs/<key>.json`.
+6. Increment `base_merge_count` in `prs/<key>.json` and update `head_sha` to the pushed merge commit SHA.
 
-Done when the branch is up to date with `origin/<base>` or escalation is triggered.
+Done when the branch is synced with `origin/<base>` and verified, or escalation is triggered.
 
 ### 5. Triage CI failures and bot findings
 
@@ -137,7 +144,7 @@ Classify each blocking finding or required CI failure as **Fix**, **Pushback**, 
      For top-level-only review bodies, post a PR comment with `🤖 [pr-shepherd]` on line 1 and `@<bot> review` on line 2.
   4. Record the pushback in `prs/<key>.json:pushbacks` and append `{record_type:"pushback", entry_id, timestamp, repo, pr_number, head_sha, bot, key, finding_summary, pushback_reason}` to `~/.local/state/pr-shepherd/feedback-log.jsonl`.
 
-- **Escalate:** Architectural, security, or policy judgment, repeated insistence, merge conflict, untrusted PR, or a circuit breaker hit that does not qualify for **Pushback**.
+- **Escalate:** Architectural, security, or policy judgment, repeated insistence, non-mechanical or failing merge conflict, untrusted PR, or a circuit breaker hit outside **Pushback**.
 
 Done when every blocking finding is fixed, pushed back, or marked for escalation.
 
