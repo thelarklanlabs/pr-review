@@ -8,7 +8,8 @@ Use this branch for a `delta-re-review` after new commits or a `same-head-follow
    - For `delta-re-review`, run `git log --oneline <prior_sha>..HEAD` and `git diff <prior_sha>..HEAD`.
      If the run context says that the base branch was merged since your prior review, do not review hunks that come from the base branch.
      If the run context reports a clean base-branch merge with empty `git show --remerge-diff`, confirm the clean merge and approve without re-auditing base changes.
-     Otherwise, inspect `git show --remerge-diff` for each merge commit on this pull request since `<prior_sha>`.
+     Otherwise, inspect the remerge diff for each merge commit on this pull request since `<prior_sha>`.
+     When `.git` is read-only, set `GIT_OBJECT_DIRECTORY` to a scratch directory and `GIT_ALTERNATE_OBJECT_DIRECTORIES` to the repository objects directory.
      Confirm that conflict resolutions keep intended edits from both branches.
    - For `same-head-followup`, read every comment and review thread created after your prior review.
    - When the run context lists a pull-request conversation snapshot, read prior reviews and comments from that file.
