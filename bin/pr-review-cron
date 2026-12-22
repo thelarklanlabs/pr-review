@@ -2349,6 +2349,7 @@ while IFS= read -r item; do
     diff_range="refs/pr-review/bases/$number...$current_head"
     delta_summary=""
     clean_base_merge=0
+    needs_remerge_inspect=0
     baseline_file="$(dirname -- "$pr_worktree")/review-baseline"
     merge_base=$(git -C "$pr_worktree" merge-base "refs/pr-review/bases/$number" "$current_head" || true)
     baseline_id="" baseline_ref="" baseline_merge_base=""
@@ -2408,6 +2409,9 @@ while IFS= read -r item; do
                         delta_summary=$(printf '%s\nClean base-branch merge detected: git show --remerge-diff is empty (no conflict-resolution edits and no PR-side changes since prior approval).' \
                             "$delta_summary")
                     fi
+                fi
+                if (( clean_base_merge == 0 && own_commit_count >= 1 )); then
+                    needs_remerge_inspect=1
                 fi
             fi
         else
@@ -2493,6 +2497,12 @@ while IFS= read -r item; do
             fi
             continue
         fi
+    fi
+
+    if (( needs_remerge_inspect == 1 )); then
+        # shellcheck disable=SC2016 # Command expands inside the reviewer shell.
+        delta_summary=$(printf '%s\nInspect pull-request merge resolutions with: GIT_OBJECT_DIRECTORY="$(mktemp -d %q)" GIT_ALTERNATE_OBJECT_DIRECTORIES="$(git rev-parse --path-format=absolute --git-common-dir)/objects" git log --merges --remerge-diff %s --not refs/pr-review/bases/%s' \
+            "$delta_summary" "${provider_scratch}/remerge.XXXXXX" "$diff_range" "$number")
     fi
 
     select_provider_settings

@@ -2323,6 +2323,9 @@ clean_base_merge_fast_path() {
         PROVIDER_ARGS="$reliability_dir/clean-args"
     grep -Fq 'Clean base-branch merge detected: git show --remerge-diff is empty' "$reliability_dir/clean-args" ||
         fail "clean base merge was not noted in delta_summary"
+    if grep -Fq 'Inspect pull-request merge resolutions with:' "$reliability_dir/clean-args"; then
+        fail "clean base merge unexpectedly asked for remerge-diff inspection"
+    fi
     assert_arg_pair "$reliability_dir/clean-args" --config 'model_reasoning_effort="low"' \
         "clean base merge did not route Codex to PR_REVIEW_CODEX_CLEAN_MERGE_EFFORT"
 
@@ -2353,6 +2356,8 @@ clean_base_merge_fast_path() {
     if grep -Fq 'Clean base-branch merge detected' "$reliability_dir/dirty-args"; then
         fail "merge with manual edits was misclassified as a clean base merge"
     fi
+    grep -Fq "Inspect pull-request merge resolutions with: GIT_OBJECT_DIRECTORY=\"\$(mktemp -d $reliability_dir/work/prs/owner__cleanmerge__pr-15/scratch/remerge.XXXXXX)\" GIT_ALTERNATE_OBJECT_DIRECTORIES=\"\$(git rev-parse --path-format=absolute --git-common-dir)/objects\" git log --merges --remerge-diff $commit_a..$dirty_merge_sha --not refs/pr-review/bases/15" "$reliability_dir/dirty-args" ||
+        fail "merge with manual edits did not instruct sandbox-safe remerge-diff inspection"
     assert_arg_pair "$reliability_dir/dirty-args" --config 'model_reasoning_effort="medium"' \
         "merge with manual edits did not keep normal Codex effort"
 

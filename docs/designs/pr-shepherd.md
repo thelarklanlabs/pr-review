@@ -202,7 +202,9 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
   Verifies same-repo, trusted author, `bot-shepherd` present, and `needs-human` absent.
 - Maintains a shepherd-owned bare repository cache under `~/.local/share/pr-shepherd/repos/<repo>.git`.
   Creates or updates isolated worktrees at `~/projects/efforts/pr-shepherd/<repo>-pr-<num>/` after confirming fetched `refs/pull/<num>/head` matches live `head_sha`.
-- Handles `BEHIND` branches with clean `git merge --no-edit origin/<base>` (capped at `base_merge_count <= 2`; never force-pushes; aborts and escalates on conflict).
+- Handles `BEHIND` and `DIRTY` branches with `git merge --no-edit origin/<base>` (capped at `base_merge_count <= 2`; never rebases or force-pushes).
+  Resolves clear, mechanical conflicts (such as adjacent tests, imports, or table rows) and verifies via `bin/pr-shepherd-verify`.
+  Aborts or resets and escalates on semantic, ambiguous, or failing conflicts.
   If `git push` fails with non-fast-forward (concurrent human push), aborts the tick, releases the lock, and lets the next preflight re-evaluate the new head.
 - Triages non-quorum CI failures and unresolved bot findings into **Fix**, **Pushback**, or **Escalate**:
   - **Fix:** Implement minimal fix, run local verification, and commit with a plain message (no AI trailers).
@@ -213,7 +215,7 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
     Also push back on esoteric or hypothetical findings outside the deployment model of the repository.
   - Never edit code for `advisory` findings or `Non-blocking notes`.
     Stop a fix that needs disproportionate new machinery or grows the PR by more than 30%, then use Pushback or Escalate.
-  - **Escalate:** Architectural, security, or policy judgment, merge conflict, fork/untrusted PR, 2nd insistence, or 2 no-progress ticks on `(head_sha, condition)`.
+  - **Escalate:** Architectural, security, or policy judgment, ambiguous or failing merge conflict, fork/untrusted PR, 2nd insistence, or 2 no-progress ticks on `(head_sha, condition)`.
     Also escalate if round-3 checks or bot reviews settle as still failing or requesting changes.
 - **Credential-free local verification (`bin/pr-shepherd-verify` on Linux, `scripts/windows-verify-sandbox.ps1` on Windows):** Never execute PR-controlled test or build commands directly as `thelarklan` or `thela`.
   On `Garage-Oven`, invoke `bin/pr-shepherd-verify` to check `sudo -n /usr/local/libexec/pr-review-sandbox-check` (fail-closed), snapshot the working tree (including uncommitted edits and untracked files without mutating `HEAD` or the index) into a disposable checkout under `/var/tmp/pr-review-sandbox/sandbox.*`, run the repository's verification command strictly as `pr-review-sandbox` via `"$repo_dir/bin/pr-review-sandbox-run"` with scrubbed environment (zero `GH_TOKEN`/secrets) and loopback-only `nftables` egress, kill orphans, and clean up via `sudo -n -u pr-review-sandbox -- "$repo_dir/bin/pr-review-sandbox-run" --cleanup`.
@@ -253,7 +255,7 @@ flowchart TD
     Check -->|Yes| Dispatch["Local t3 CLI: thread start or thread send per PR"]
     Dispatch --> Thread["Dedicated per-PR T3 thread (Gemini Neon; settled when idle)"]
     Thread --> Live["Re-read live PR state; acquire atomic PR lock"]
-    Live --> Sync["Merge clean BEHIND base (<=2); abort on conflict"]
+    Live --> Sync["Merge BEHIND/DIRTY base (<=2); resolve mechanical conflicts, verify"]
     Sync --> Triage["Triage bot findings, non-quorum CI failures, and controller-* Windows checks"]
     Triage -->|"controller-* check, home-oven offline (<48h)"| Defer["Save windows_verification=deferred (no round burn)"]
     Triage -->|"controller-* check, home-oven online"| HomeOven["Delegate test at exact head_sha to home-oven"]
@@ -261,7 +263,7 @@ flowchart TD
     Triage -->|"Fix or 1st Pushback (round < 3 and followups < 2)"| Act["Push fix or post robot-prefixed reply; keep thread open; log pushback"]
     Act --> Bots["pr-watch wakes CT 104-106 bots; CT 103 updates quorum"]
     Triage -->|"Checks, quorum, zero open threads, and Windows pass"| Ready["Apply shepherd-ready and post robot-prefixed summary"]
-    Triage -->|"Escalate, conflict, 2nd insistence, no-progress cap, or settled round >= 3 fail"| Human["Write pending_transition, apply needs-human, post summary, launch Garage-Oven T3 thread"]
+    Triage -->|"Escalate, ambiguous/failing conflict, 2nd insistence, no-progress cap, or settled round >= 3 fail"| Human["Write pending_transition, apply needs-human, post summary, launch Garage-Oven T3 thread"]
 ```
 
 ## Alternatives Considered
@@ -354,7 +356,7 @@ flowchart TD
 
 - **Pros** Avoids automated merge commits without per-PR human sign-off.
 - **Cons** Interrupts the maintainer whenever `main` advances on an open PR, even with zero conflicts.
-- **Reason for rejection** Rejected by author: Bounded clean base merges (max 2, no force-push) use `DELTA-REVIEW.md`'s clean-merge approval path while conflicts still escalate.
+- **Reason for rejection** Rejected by author: Bounded base merges (max 2, no force-push) use `DELTA-REVIEW.md`'s clean-merge approval path when clean and resolve mechanical conflicts with local verification, escalating only ambiguous or failing conflicts.
 
 ## Risks and Mitigations
 
@@ -609,8 +611,9 @@ Create three byte-identical skill files implementing the per-PR shepherd contrac
 - **Locking and bare-cache worktrees:** Acquire atomic `mkdir` lock `~/.local/state/pr-shepherd/locks/<key>.lock.d` and write `meta.json` (`tick_id`, `started_at`, `ttl_seconds: 2700`); remove on exit via trap/finally.
   Ensure bare clone exists at `~/.local/share/pr-shepherd/repos/<repo>.git`, fetch `refs/pull/<num>/head` and `<base>`, and confirm fetched SHA matches live `head_sha`.
   Prepare worktree `~/projects/efforts/pr-shepherd/<repo>-pr-<num>/` on the PR head branch.
-- **Labels and branch updates:** If `mergeStateStatus` is `BEHIND`, verify `base_merge_count < 2`, run `git merge --no-edit origin/<base>`, increment `base_merge_count`, verify, and push (`git push origin HEAD:<head_branch>`).
-  Abort merge (`git merge --abort`) and escalate on conflict or if `base_merge_count >= 2`.
+- **Labels and branch updates:** If `mergeStateStatus` is `BEHIND` or `DIRTY`, verify `base_merge_count < 2` and run `git merge --no-edit origin/<base>`.
+  Resolve clear, mechanical conflicts, confirm zero conflict markers, commit the merge (`git commit --no-edit`), verify via `bin/pr-shepherd-verify`, push (`git push origin HEAD:<head_branch>`), and increment `base_merge_count`.
+  Abort (`git merge --abort`) or reset (`git reset --hard`) and escalate on ambiguous/semantic conflicts, verification failure, or `base_merge_count >= 2`.
   On non-fast-forward push rejection (concurrent human push), abort the tick and release the lock without force-pushing.
 - **Local verification discovery and commit rules:** Always execute repository test commands through `bin/pr-shepherd-verify` (never directly as `thelarklan`).
   Discover the command in order: `bash scripts/verify.sh` if present, else `python3 scripts/check.py` (plus `bash scripts/test_install.sh` if install scripts changed), else the test command documented in the repository's `AGENTS.md`.
