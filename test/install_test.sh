@@ -83,11 +83,11 @@ cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env"
 
 claude_cron=$("$install_dir/install.sh" --role claude --print-crontab)
 assert_contains "$claude_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "claude must run each minute"
-assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_MODEL=opus' "claude model mismatch"
+assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_MODEL=claude-opus-5-6' "claude model mismatch"
 assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_EFFORT=medium' "claude effort mismatch"
 assert_contains "$claude_cron" 'PR_REVIEW_PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"' "claude PATH missing"
 
-assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_MODEL=opus' "claude delta model mismatch"
+assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_MODEL=claude-opus-5-6' "claude delta model mismatch"
 assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_DELTA_EFFORT=medium' "claude delta effort mismatch"
 
 for invalid in 'two words' 'opus;false'; do
