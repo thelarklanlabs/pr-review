@@ -766,6 +766,20 @@ case "\${FAKE_SUDO_VERIFIER_MODE:-ok}" in
         printf 'FAIL firewall  effective dual-stack rule missing\n'
         exit 1
         ;;
+    sudo-denied)
+        printf 'sudo: a password is required\n' >&2
+        exit 1
+        ;;
+    wrong-identity)
+        printf 'OK   identity  bot=other:9999 sandbox=pr-review-sandbox:998\n'
+        printf 'OK   firewall  nftables active\n'
+        exit 0
+        ;;
+    legacy-3uid)
+        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=pr-review-sandbox:998 proxy=pr-review-proxy:997\n'
+        printf 'OK   firewall  nftables active\n'
+        exit 0
+        ;;
 esac
 EOF
 chmod +x "$fake_check_bin" "$fake_sudo_bin"
@@ -905,6 +919,22 @@ if SH_VERIFIER_MODE=fail run_shepherd_health --role shepherd; then
     fail "failed sandbox verifier must fail shepherd health check"
 fi
 assert_contains "$output" 'FAIL sandbox   ' "shepherd sandbox failure diagnostic missing"
+
+# Denied sudo and identity mismatch -> FAIL; legacy 3-UID identity line -> OK.
+if SH_VERIFIER_MODE=sudo-denied run_shepherd_health --role shepherd; then
+    fail "denied sudo for sandbox verifier must fail shepherd health check"
+fi
+assert_contains "$output" 'FAIL sandbox   cannot run root sandbox verifier' "denied sudo diagnostic missing"
+assert_contains "$output" 'a password is required' "denied sudo error detail missing"
+
+if SH_VERIFIER_MODE=wrong-identity run_shepherd_health --role shepherd; then
+    fail "mismatched sandbox verifier identity must fail shepherd health check"
+fi
+assert_contains "$output" 'FAIL sandbox   root verifier identity mismatch' "identity mismatch diagnostic missing"
+
+SH_VERIFIER_MODE=legacy-3uid run_shepherd_health --role shepherd ||
+    fail "legacy 3-UID verifier identity line must remain backward-compatible for shepherd: $output"
+assert_contains "$output" 'OK   sandbox   verified via' "legacy 3-UID verifier compatibility check failed"
 
 # Stale preflight (>15m) -> FAIL.
 stale_iso=$(date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%SZ)

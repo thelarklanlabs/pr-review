@@ -59,6 +59,11 @@ host_env="$repo_dir/hosts/${role}.env"
 
 PR_REVIEW_CRON_SCHEDULE=""
 PR_REVIEW_PROVIDER=""
+PR_REVIEW_WRAPPER_SUBMIT=""
+PR_REVIEW_SANDBOX_USER=""
+PR_REVIEW_PROXY_ENABLED=""
+PR_REVIEW_PROXY_USER=""
+PR_REVIEW_EGRESS_REQUIRED=""
 PR_REVIEW_REVIEWER=""
 PR_REVIEW_COHORT=""
 PR_REVIEW_CODEX_MODEL=""
@@ -96,6 +101,7 @@ else
     host_override_file="$HOME/.config/pr-review/host.env"
 fi
 
+sourced_host_override=0
 if [[ "$role" != "shepherd" || "$explicit_host_override" == 1 ]]; then
     if [[ -e "$host_override_file" || -L "$host_override_file" ]]; then
         if [[ -L "$host_override_file" || ! -f "$host_override_file" ]]; then
@@ -108,10 +114,45 @@ if [[ "$role" != "shepherd" || "$explicit_host_override" == 1 ]]; then
         fi
         # shellcheck source=/dev/null
         source "$host_override_file"
+        sourced_host_override=1
     elif (( explicit_host_override == 1 )); then
         printf 'install.sh: missing host override file: %s\n' "$host_override_file" >&2
         exit 1
     fi
+fi
+
+legacy_settings=()
+if [[ -n "$PR_REVIEW_WRAPPER_SUBMIT" && "$PR_REVIEW_WRAPPER_SUBMIT" != "0" ]]; then
+    legacy_settings+=("PR_REVIEW_WRAPPER_SUBMIT")
+fi
+if [[ -n "$PR_REVIEW_SANDBOX_USER" ]]; then
+    legacy_settings+=("PR_REVIEW_SANDBOX_USER")
+fi
+if [[ -n "$PR_REVIEW_PROXY_ENABLED" && "$PR_REVIEW_PROXY_ENABLED" != "0" ]]; then
+    legacy_settings+=("PR_REVIEW_PROXY_ENABLED")
+fi
+if [[ -n "$PR_REVIEW_PROXY_USER" ]]; then
+    legacy_settings+=("PR_REVIEW_PROXY_USER")
+fi
+if [[ -n "$PR_REVIEW_EGRESS_REQUIRED" && "$PR_REVIEW_EGRESS_REQUIRED" != "0" ]]; then
+    legacy_settings+=("PR_REVIEW_EGRESS_REQUIRED")
+fi
+if ((${#legacy_settings[@]} > 0)); then
+    legacy_list=$(IFS=,; printf '%s' "${legacy_settings[*]}")
+    migration_target="$host_env"
+    if (( sourced_host_override == 1 )); then
+        migration_target="$host_override_file"
+    fi
+    printf 'install.sh: unsupported legacy 3-UID reviewer sandbox/proxy setting(s): %s\n' "$legacy_list" >&2
+    printf 'install.sh: the reviewer 3-UID sandbox and API-key proxy were removed; refusing to install an unsandboxed schedule automatically.\n' >&2
+    if [[ "$role" == "gemini" && "$PR_REVIEW_GEMINI_DRIVER" == "gemini" ]]; then
+        printf 'install.sh: remove the legacy settings from %s (and remove proxy-only PR_REVIEW_GEMINI_DRIVER=gemini / PR_REVIEW_GEMINI_MODEL overrides to restore agy), then re-run install.sh --role %s.\n' \
+            "$migration_target" "$role" >&2
+    else
+        printf 'install.sh: remove these settings from %s, then re-run install.sh --role %s.\n' \
+            "$migration_target" "$role" >&2
+    fi
+    exit 2
 fi
 
 for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_{MODEL,EFFORT,DELTA_MODEL,DELTA_EFFORT} \

@@ -248,6 +248,65 @@ if HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab 
     fail "install.sh accepted world-writable host.env override"
 fi
 
+# Active legacy 3-UID sandbox/proxy settings must be rejected with migration instructions.
+cat >"$override_home/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_WRAPPER_SUBMIT=1
+PR_REVIEW_SANDBOX_USER=pr-review-sandbox
+PR_REVIEW_PROXY_ENABLED=1
+PR_REVIEW_PROXY_USER=pr-review-proxy
+EOF
+chmod 0600 "$override_home/.config/pr-review/host.env"
+if HOME="$override_home" "$install_dir/install.sh" --role claude --print-crontab >"$test_dir/legacy-claude.out" 2>"$test_dir/legacy-claude.err"; then
+    fail "install.sh silently accepted legacy 3-UID sandbox settings for claude"
+fi
+[[ ! -s "$test_dir/legacy-claude.out" ]] || fail "install.sh rendered a crontab despite active legacy claude settings"
+for legacy_var in PR_REVIEW_WRAPPER_SUBMIT PR_REVIEW_SANDBOX_USER PR_REVIEW_PROXY_ENABLED PR_REVIEW_PROXY_USER; do
+    grep -Fq "$legacy_var" "$test_dir/legacy-claude.err" || fail "legacy claude error missing $legacy_var"
+done
+grep -Fq "$override_home/.config/pr-review/host.env" "$test_dir/legacy-claude.err" || fail "legacy claude error missing host.env path"
+grep -Fq 'install.sh --role claude' "$test_dir/legacy-claude.err" || fail "legacy claude error missing re-run instruction"
+
+cat >"$override_home/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_WRAPPER_SUBMIT=1
+PR_REVIEW_SANDBOX_USER=pr-review-sandbox
+PR_REVIEW_PROXY_ENABLED=1
+PR_REVIEW_PROXY_USER=pr-review-proxy
+PR_REVIEW_GEMINI_DRIVER=gemini
+PR_REVIEW_GEMINI_MODEL=gemini-2.5-pro
+EOF
+chmod 0600 "$override_home/.config/pr-review/host.env"
+if HOME="$override_home" "$install_dir/install.sh" --role gemini --print-crontab >"$test_dir/legacy-gemini.out" 2>"$test_dir/legacy-gemini.err"; then
+    fail "install.sh silently accepted legacy 3-UID proxy settings for gemini"
+fi
+[[ ! -s "$test_dir/legacy-gemini.out" ]] || fail "install.sh rendered a crontab despite active legacy gemini settings"
+grep -Fq 'PR_REVIEW_GEMINI_DRIVER=gemini' "$test_dir/legacy-gemini.err" || fail "legacy gemini error missing driver migration note"
+grep -Fq 'restore agy' "$test_dir/legacy-gemini.err" || fail "legacy gemini error missing agy restoration note"
+
+printf 'PR_REVIEW_EGRESS_REQUIRED=1\n' >"$override_home/.config/pr-review/host.env"
+chmod 0600 "$override_home/.config/pr-review/host.env"
+if HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab >"$test_dir/legacy-egress.out" 2>"$test_dir/legacy-egress.err"; then
+    fail "install.sh accepted active legacy PR_REVIEW_EGRESS_REQUIRED=1"
+fi
+grep -Fq 'PR_REVIEW_EGRESS_REQUIRED' "$test_dir/legacy-egress.err" || fail "legacy egress error missing PR_REVIEW_EGRESS_REQUIRED"
+
+# Explicitly disabled legacy flags (0) and standalone PR_REVIEW_GEMINI_DRIVER=gemini remain allowed.
+cat >"$override_home/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_WRAPPER_SUBMIT=0
+PR_REVIEW_PROXY_ENABLED=0
+PR_REVIEW_EGRESS_REQUIRED=0
+PR_REVIEW_GEMINI_DRIVER=gemini
+PR_REVIEW_GEMINI_MODEL=gemini-2.5-pro
+EOF
+chmod 0600 "$override_home/.config/pr-review/host.env"
+gemini_cli_cron=$(HOME="$override_home" "$install_dir/install.sh" --role gemini --print-crontab)
+assert_contains "$gemini_cli_cron" 'PR_REVIEW_GEMINI_DRIVER=gemini' "standalone gemini driver override was rejected"
+assert_contains "$gemini_cli_cron" 'PR_REVIEW_GEMINI_MODEL=gemini-2.5-pro' "standalone gemini model override was rejected"
+for retired_var in PR_REVIEW_WRAPPER_SUBMIT PR_REVIEW_PROXY_ENABLED PR_REVIEW_EGRESS_REQUIRED; do
+    if [[ "$gemini_cli_cron" == *"$retired_var"* ]]; then
+        fail "disabled retired variable $retired_var leaked into rendered crontab"
+    fi
+done
+
 # shepherd role renders 5-minute preflight + hourly updater sharing preflight.lock and creates shepherd dirs.
 shepherd_cron=$("$install_dir/install.sh" --role shepherd --print-crontab)
 assert_contains "$shepherd_cron" '*/5 * * * * /usr/bin/flock -n "$HOME/.cache/pr-shepherd/preflight.lock" /usr/bin/env PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" PR_REVIEW_ROLE=shepherd PR_SHEPHERD_CONFIG_FILE="$HOME/.config/pr-shepherd/shepherd.env" "'"$install_dir"'/bin/pr-shepherd-preflight" >>"$HOME/.local/state/pr-shepherd/preflight.log" 2>&1' "shepherd preflight cron line mismatch"
