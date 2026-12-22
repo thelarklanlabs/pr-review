@@ -2409,6 +2409,10 @@ while IFS= read -r item; do
                             "$delta_summary")
                     fi
                 fi
+                if (( clean_base_merge == 0 && own_commit_count >= 1 )); then
+                    delta_summary=$(printf '%s\nInspect pull-request merge resolutions with: git log --merges --remerge-diff %s --not refs/pr-review/bases/%s' \
+                        "$delta_summary" "$diff_range" "$number")
+                fi
             fi
         else
             review_mode="rebased-re-review"

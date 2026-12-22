@@ -83,6 +83,7 @@ If `mergeStateStatus` is `BEHIND` or `DIRTY`:
    - After resolving conflicts, run `git diff --check` to confirm zero conflict markers remain.
    - Stage the resolved files and run `git commit --no-edit`.
      Keep append-only merge history; do not rebase or force-push.
+   - Run `git show --remerge-diff HEAD` and confirm the merge kept intended edits from both branches.
 4. Run local verification via `bin/pr-shepherd-verify` (using command discovery in Step 5).
    If verification or the sandbox pre-check fails, run `git reset --hard "refs/remotes/origin/pr/<num>"` and escalate (Step 8).
 5. Recheck live `bot-shepherd` label and `head_sha`, then run `git push origin HEAD:<head_branch>`.
