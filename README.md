@@ -112,7 +112,7 @@ Each line starts with `OK`, `WARN`, or `FAIL`. The command exits `1` when a line
 | Role | Provider | First-pass model and effort | Delta model and effort |
 | --- | --- | --- | --- |
 | `codex` | `codex` | `gpt-6.2-sol` / `medium` | `gpt-6.1-terra` / `medium` |
-| `claude` | `claude` | `opus` / `medium` | `opus` / `medium` |
+| `claude` | `claude` | `claude-opus-5-6` / `medium` | `claude-opus-5-6` / `medium` |
 | `gemini` | `agy` | `gemini-4-neon-medium` / model default | `gemini-helium-medium` / model default |
 
 Rebased reviews use the first-pass settings. Same-head follow-ups use the delta settings.
