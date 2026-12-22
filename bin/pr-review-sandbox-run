@@ -5,7 +5,7 @@ usage() {
     cat >&2 <<EOF
 usage:
   $0 --chdir DIR [--env KEY=VALUE]... -- COMMAND [ARGS...]
-  $0 --prepare DIR [--bundle FILE --number NUM --head SHA] [--pr-context FILE] [--gemini-cli-home]
+  $0 --prepare DIR [--bundle FILE --number NUM --head SHA]
   $0 --cleanup DIR
 EOF
 }
@@ -28,25 +28,15 @@ validate_sandbox_dir() {
 }
 
 validate_env_pair() {
-    local pair="$1" key value
+    local pair="$1" key
     if [[ ! "$pair" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
         printf 'pr-review-sandbox-run: invalid --env pair: %s\n' "$pair" >&2
         exit 2
     fi
     key="${BASH_REMATCH[1]}"
-    value="${BASH_REMATCH[2]}"
     case "$key" in
         PATH | HOME | TMPDIR | LC_ALL | LANG | TERM | CI | NO_COLOR | \
-        CARGO_TARGET_DIR | PIP_INDEX_URL | npm_config_registry | \
-        ANTHROPIC_BASE_URL | GOOGLE_GEMINI_BASE_URL | \
-        GEMINI_CLI_TRUST_WORKSPACE | GEMINI_CLI_HOME | \
-        NODE_EXTRA_CA_CERTS | SSL_CERT_FILE | REQUESTS_CA_BUNDLE)
-            ;;
-        CODEX_API_KEY | ANTHROPIC_API_KEY | GEMINI_API_KEY)
-            if [[ "$value" != "pr-review-proxy-placeholder" ]]; then
-                printf 'pr-review-sandbox-run: %s must use the proxy placeholder value\n' "$key" >&2
-                exit 2
-            fi
+        CARGO_TARGET_DIR | NODE_EXTRA_CA_CERTS | SSL_CERT_FILE | REQUESTS_CA_BUNDLE)
             ;;
         *)
             printf 'pr-review-sandbox-run: environment variable not in sandbox allowlist: %s\n' "$key" >&2
@@ -55,40 +45,11 @@ validate_env_pair() {
     esac
 }
 
-write_gemini_cli_settings() {
-    local cli_home="$1"
-    mkdir -p -- "$cli_home" "$cli_home/.gemini"
-    chmod 700 -- "$cli_home" "$cli_home/.gemini"
-    cat >"$cli_home/.gemini/settings.json" <<'JSON'
-{
-  "security": {
-    "folderTrust": {
-      "enabled": false
-    },
-    "environmentVariableRedaction": {
-      "enabled": true,
-      "allowed": [],
-      "blocked": [
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY"
-      ]
-    },
-    "auth": {
-      "selectedType": "gemini-api-key"
-    }
-  }
-}
-JSON
-    chmod 0600 "$cli_home/.gemini/settings.json"
-}
-
 mode="exec"
 target_dir=""
 bundle_file=""
-pr_context_in=""
 pr_number=""
 pr_head=""
-gemini_cli_home=0
 declare -a env_pairs=()
 
 while (($# > 0)); do
@@ -110,11 +71,6 @@ while (($# > 0)); do
             bundle_file="$2"
             shift 2
             ;;
-        --pr-context)
-            (($# >= 2)) || { usage; exit 2; }
-            pr_context_in="$2"
-            shift 2
-            ;;
         --number)
             (($# >= 2)) || { usage; exit 2; }
             pr_number="$2"
@@ -124,10 +80,6 @@ while (($# > 0)); do
             (($# >= 2)) || { usage; exit 2; }
             pr_head="$2"
             shift 2
-            ;;
-        --gemini-cli-home)
-            gemini_cli_home=1
-            shift
             ;;
         --chdir)
             (($# >= 2)) || { usage; exit 2; }
@@ -176,17 +128,6 @@ case "$mode" in
                 "+refs/pr-review/bases/$pr_number:refs/pr-review/bases/$pr_number" \
                 "+refs/pr-review/heads/$pr_number:refs/pr-review/heads/$pr_number"
             git -C "$target_dir/repo" checkout --quiet --force --detach "$pr_head"
-        fi
-        if [[ -n "$pr_context_in" ]]; then
-            if [[ ! -f "$pr_context_in" || -L "$pr_context_in" ]]; then
-                printf 'pr-review-sandbox-run: invalid --pr-context file: %s\n' "$pr_context_in" >&2
-                exit 2
-            fi
-            cp -- "$pr_context_in" "$target_dir/tmp/pr-context.md"
-            chmod 0444 "$target_dir/tmp/pr-context.md"
-        fi
-        if (( gemini_cli_home == 1 )); then
-            write_gemini_cli_settings "$target_dir/home/.gemini-cli-home"
         fi
         exit 0
         ;;

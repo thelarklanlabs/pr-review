@@ -4,7 +4,6 @@
 from datetime import datetime
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import sys
@@ -62,31 +61,19 @@ def extract_findings(review, comments, verdict):
 
 
 def main():
-    args = sys.argv[1:]
-    findings_file = None
-    if len(args) == 14 and args[-2] == "--findings-file":
-        findings_file = Path(args[-1])
-        args = args[:-2]
-    if len(args) != 12:
+    if len(sys.argv) != 13:
         print("pr-review-cron: invalid telemetry argument count", file=sys.stderr)
         sys.exit(2)
-    path, repo, pr, head, mode, round_number, provider, model, effort, verdict, duration, fallback = args
+    path, repo, pr, head, mode, round_number, provider, model, effort, verdict, duration, fallback = sys.argv[1:]
     findings = []
     try:
-        if findings_file is not None:
-            findings = json.loads(findings_file.read_text(encoding="utf-8"))
-            if not isinstance(findings, list):
-                raise ValueError("expected an array of findings")
-        else:
-            data = sys.stdin.read().lstrip()
-            decoder = json.JSONDecoder()
-            review, end = decoder.raw_decode(data)
-            comments = json.loads(data[end:])
-            findings = extract_findings(review, comments, verdict)
+        data = sys.stdin.read().lstrip()
+        decoder = json.JSONDecoder()
+        review, end = decoder.raw_decode(data)
+        comments = json.loads(data[end:])
+        findings = extract_findings(review, comments, verdict)
     except (ValueError, AttributeError, TypeError):
         print("pr-review-cron: invalid review metadata for telemetry", file=sys.stderr)
-        if findings_file is not None:
-            sys.exit(1)
 
     entry = {
         "ts": datetime.now().astimezone().isoformat(timespec="seconds"),

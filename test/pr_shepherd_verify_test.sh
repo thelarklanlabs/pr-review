@@ -40,10 +40,10 @@ if [[ "${CHECK_MODE:-ok}" == "fail" ]]; then
     exit 1
 fi
 if [[ "${CHECK_MODE:-ok}" == "no-fw" ]]; then
-    printf 'OK   identity  bot=thelarklan:1000 sandbox=pr-review-sandbox:999 proxy=pr-review-proxy:996\n'
+    printf 'OK   identity  bot=thelarklan:1000 sandbox=pr-review-sandbox:999\n'
     exit 0
 fi
-printf 'OK   identity  bot=thelarklan:1000 sandbox=pr-review-sandbox:999 proxy=pr-review-proxy:996\n'
+printf 'OK   identity  bot=thelarklan:1000 sandbox=pr-review-sandbox:999\n'
 printf 'OK   firewall  nftables table inet pr_review_sandbox active for uid 999\n'
 EOF
 chmod 0755 "$check_bin"
