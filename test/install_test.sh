@@ -43,44 +43,6 @@ assert_contains "$codex_cron" '19 * * * * ' "codex updater schedule missing"
 assert_contains "$codex_cron" "$install_dir/bin/pr-review-update" "codex updater path mismatch"
 assert_contains "$codex_cron" 'PR_REVIEW_OWNER=thelarklan,thelarklanlabs' "codex owner list missing"
 
-printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\n' >>"$install_dir/hosts/codex.env"
-wrapper_cron=$("$install_dir/install.sh" --role codex --print-crontab)
-assert_contains "$wrapper_cron" 'PR_REVIEW_WRAPPER_SUBMIT=1' "wrapper mode missing from cron"
-printf '\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\nPR_REVIEW_PROXY_ENABLED=1\nPR_REVIEW_PROXY_USER=pr-review-proxy\n' >>"$install_dir/hosts/codex.env"
-sandbox_cron=$("$install_dir/install.sh" --role codex --print-crontab)
-assert_contains "$sandbox_cron" 'PR_REVIEW_SANDBOX_USER=pr-review-sandbox' "sandbox user missing from cron"
-assert_contains "$sandbox_cron" 'PR_REVIEW_PROXY_ENABLED=1' "proxy enabled missing from cron"
-assert_contains "$sandbox_cron" 'PR_REVIEW_PROXY_USER=pr-review-proxy' "proxy user missing from cron"
-
-for bad_line in \
-    'PR_REVIEW_SANDBOX_USER=Bad;User' \
-    'PR_REVIEW_PROXY_ENABLED=2' \
-    'PR_REVIEW_PROXY_USER=BadUser'; do
-    cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env"
-    printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\n%s\n' "$bad_line" >>"$install_dir/hosts/codex.env"
-    if "$install_dir/install.sh" --role codex --print-crontab >"$test_dir/invalid-sb.out" 2>"$test_dir/invalid-sb.err"; then
-        fail "installer accepted invalid sandbox/proxy setting: $bad_line"
-    fi
-    [[ ! -s "$test_dir/invalid-sb.out" ]] || fail "installer rendered output for invalid setting: $bad_line"
-done
-
-# PR_REVIEW_SANDBOX_USER without PR_REVIEW_WRAPPER_SUBMIT=1 must be rejected.
-cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env"
-printf '\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\n' >>"$install_dir/hosts/codex.env"
-if "$install_dir/install.sh" --role codex --print-crontab >/dev/null 2>"$test_dir/sb-nowrap.err"; then
-    fail "installer accepted PR_REVIEW_SANDBOX_USER without PR_REVIEW_WRAPPER_SUBMIT=1"
-fi
-grep -Fq PR_REVIEW_WRAPPER_SUBMIT "$test_dir/sb-nowrap.err" || fail "missing wrapper requirement diagnostic for sandbox user"
-
-cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env"
-printf '\nPR_REVIEW_WRAPPER_SUBMIT=2\n' >>"$install_dir/hosts/codex.env"
-if "$install_dir/install.sh" --role codex --print-crontab >"$test_dir/invalid-wrapper.out" 2>"$test_dir/invalid-wrapper.err"; then
-    fail "installer accepted invalid wrapper mode"
-fi
-grep -Fq PR_REVIEW_WRAPPER_SUBMIT "$test_dir/invalid-wrapper.err" || fail "missing wrapper mode diagnostic"
-[[ ! -s "$test_dir/invalid-wrapper.out" ]] || fail "installer rendered invalid wrapper mode"
-cp -- "$project_dir/hosts/codex.env" "$install_dir/hosts/codex.env"
-
 claude_cron=$("$install_dir/install.sh" --role claude --print-crontab)
 assert_contains "$claude_cron" '* * * * * /usr/bin/flock -n "$HOME/.cache/pr-review/cron.lock"' "claude must run each minute"
 assert_contains "$claude_cron" 'PR_REVIEW_CLAUDE_MODEL=claude-opus-5-6' "claude model mismatch"
@@ -269,39 +231,24 @@ grep -Fq 'QUORUM_CONFIG_FILE="$HOME/.config/pr-review/thelarklanlabs.env"' "$tes
 [[ -f "$services_home/.local/state/pr-review-quorum/thelarklanlabs.scheduled" ]] ||
     fail "an installed job has no schedule file"
 
-# Reject root/overlapping sandbox identities and gemini+agy+proxy; accept gemini driver + proxy + egress.
-sandbox_bad_dir="$test_dir/sandbox-bad-install"
-cp -R -- "$install_dir" "$sandbox_bad_dir"
-for bad_lines in \
-    $'PR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=root' \
-    $'PR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\nPR_REVIEW_PROXY_USER=root' \
-    $'PR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=sameuser\nPR_REVIEW_PROXY_USER=sameuser' \
-    $'PR_REVIEW_EGRESS_REQUIRED=2'; do
-    cp -- "$install_dir/hosts/codex.env" "$sandbox_bad_dir/hosts/codex.env"
-    printf '\n%s\n' "$bad_lines" >>"$sandbox_bad_dir/hosts/codex.env"
-    status=0
-    "$sandbox_bad_dir/install.sh" --role codex --print-crontab >/dev/null 2>&1 || status=$?
-    [[ "$status" == 2 ]] || fail "install.sh accepted invalid sandbox config ($bad_lines) with exit $status"
-done
-
-cp -- "$install_dir/hosts/gemini.env" "$sandbox_bad_dir/hosts/gemini.env"
-printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_PROXY_ENABLED=1\n' >>"$sandbox_bad_dir/hosts/gemini.env"
-status=0
-"$sandbox_bad_dir/install.sh" --role gemini --print-crontab >/dev/null 2>&1 || status=$?
-[[ "$status" == 2 ]] || fail "install.sh must reject gemini+agy with PR_REVIEW_PROXY_ENABLED=1 (exit $status)"
-
-cp -- "$install_dir/hosts/gemini.env" "$sandbox_bad_dir/hosts/gemini.env"
-sed -i 's/^PR_REVIEW_GEMINI_DRIVER=.*/PR_REVIEW_GEMINI_DRIVER=gemini/' "$sandbox_bad_dir/hosts/gemini.env"
-printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\nPR_REVIEW_PROXY_ENABLED=1\nPR_REVIEW_PROXY_USER=pr-review-proxy\nPR_REVIEW_EGRESS_REQUIRED=1\nPR_REVIEW_GEMINI_MODEL=gemini-4-neon\nPR_REVIEW_GEMINI_DELTA_MODEL=gemini-helium\n' >>"$sandbox_bad_dir/hosts/gemini.env"
-gem_proxy_cron=$("$sandbox_bad_dir/install.sh" --role gemini --print-crontab)
-assert_contains "$gem_proxy_cron" 'PR_REVIEW_GEMINI_DRIVER=gemini' "gemini proxy crontab missing driver=gemini"
-assert_contains "$gem_proxy_cron" 'PR_REVIEW_GEMINI_MODEL=gemini-4-neon' "gemini proxy crontab missing PR_REVIEW_GEMINI_MODEL"
-assert_contains "$gem_proxy_cron" 'PR_REVIEW_GEMINI_DELTA_MODEL=gemini-helium' "gemini proxy crontab missing PR_REVIEW_GEMINI_DELTA_MODEL"
-assert_contains "$gem_proxy_cron" 'PR_REVIEW_EGRESS_REQUIRED=1' "gemini proxy crontab missing PR_REVIEW_EGRESS_REQUIRED=1"
-
 # Untracked ~/.config/pr-review/host.env overrides work without modifying tracked hosts/*.env.
 override_home="$test_dir/override-home"
 mkdir -p "$override_home/.config/pr-review"
+cat >"$override_home/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_CODEX_MODEL=gpt-6.1-terra
+PR_REVIEW_CODEX_EFFORT=high
+EOF
+chmod 0600 "$override_home/.config/pr-review/host.env"
+override_cron=$(HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab)
+assert_contains "$override_cron" 'PR_REVIEW_CODEX_MODEL=gpt-6.1-terra' "host.env override missing codex model"
+assert_contains "$override_cron" 'PR_REVIEW_CODEX_EFFORT=high' "host.env override missing codex effort"
+
+chmod 0666 "$override_home/.config/pr-review/host.env"
+if HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab >/dev/null 2>&1; then
+    fail "install.sh accepted world-writable host.env override"
+fi
+
+# Active legacy 3-UID sandbox/proxy settings must be rejected with migration instructions.
 cat >"$override_home/.config/pr-review/host.env" <<'EOF'
 PR_REVIEW_WRAPPER_SUBMIT=1
 PR_REVIEW_SANDBOX_USER=pr-review-sandbox
@@ -309,16 +256,56 @@ PR_REVIEW_PROXY_ENABLED=1
 PR_REVIEW_PROXY_USER=pr-review-proxy
 EOF
 chmod 0600 "$override_home/.config/pr-review/host.env"
-override_cron=$(HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab)
-assert_contains "$override_cron" 'PR_REVIEW_WRAPPER_SUBMIT=1' "host.env override missing wrapper submit"
-assert_contains "$override_cron" 'PR_REVIEW_SANDBOX_USER=pr-review-sandbox' "host.env override missing sandbox user"
-assert_contains "$override_cron" 'PR_REVIEW_PROXY_ENABLED=1' "host.env override missing proxy enabled"
-assert_contains "$override_cron" 'PR_REVIEW_PROXY_USER=pr-review-proxy' "host.env override missing proxy user"
-
-chmod 0666 "$override_home/.config/pr-review/host.env"
-if HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab >/dev/null 2>&1; then
-    fail "install.sh accepted world-writable host.env override"
+if HOME="$override_home" "$install_dir/install.sh" --role claude --print-crontab >"$test_dir/legacy-claude.out" 2>"$test_dir/legacy-claude.err"; then
+    fail "install.sh silently accepted legacy 3-UID sandbox settings for claude"
 fi
+[[ ! -s "$test_dir/legacy-claude.out" ]] || fail "install.sh rendered a crontab despite active legacy claude settings"
+for legacy_var in PR_REVIEW_WRAPPER_SUBMIT PR_REVIEW_SANDBOX_USER PR_REVIEW_PROXY_ENABLED PR_REVIEW_PROXY_USER; do
+    grep -Fq "$legacy_var" "$test_dir/legacy-claude.err" || fail "legacy claude error missing $legacy_var"
+done
+grep -Fq "$override_home/.config/pr-review/host.env" "$test_dir/legacy-claude.err" || fail "legacy claude error missing host.env path"
+grep -Fq 'install.sh --role claude' "$test_dir/legacy-claude.err" || fail "legacy claude error missing re-run instruction"
+
+cat >"$override_home/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_WRAPPER_SUBMIT=1
+PR_REVIEW_SANDBOX_USER=pr-review-sandbox
+PR_REVIEW_PROXY_ENABLED=1
+PR_REVIEW_PROXY_USER=pr-review-proxy
+PR_REVIEW_GEMINI_DRIVER=gemini
+PR_REVIEW_GEMINI_MODEL=gemini-2.5-pro
+EOF
+chmod 0600 "$override_home/.config/pr-review/host.env"
+if HOME="$override_home" "$install_dir/install.sh" --role gemini --print-crontab >"$test_dir/legacy-gemini.out" 2>"$test_dir/legacy-gemini.err"; then
+    fail "install.sh silently accepted legacy 3-UID proxy settings for gemini"
+fi
+[[ ! -s "$test_dir/legacy-gemini.out" ]] || fail "install.sh rendered a crontab despite active legacy gemini settings"
+grep -Fq 'PR_REVIEW_GEMINI_DRIVER=gemini' "$test_dir/legacy-gemini.err" || fail "legacy gemini error missing driver migration note"
+grep -Fq 'restore agy' "$test_dir/legacy-gemini.err" || fail "legacy gemini error missing agy restoration note"
+
+printf 'PR_REVIEW_EGRESS_REQUIRED=1\n' >"$override_home/.config/pr-review/host.env"
+chmod 0600 "$override_home/.config/pr-review/host.env"
+if HOME="$override_home" "$install_dir/install.sh" --role codex --print-crontab >"$test_dir/legacy-egress.out" 2>"$test_dir/legacy-egress.err"; then
+    fail "install.sh accepted active legacy PR_REVIEW_EGRESS_REQUIRED=1"
+fi
+grep -Fq 'PR_REVIEW_EGRESS_REQUIRED' "$test_dir/legacy-egress.err" || fail "legacy egress error missing PR_REVIEW_EGRESS_REQUIRED"
+
+# Explicitly disabled legacy flags (0) and standalone PR_REVIEW_GEMINI_DRIVER=gemini remain allowed.
+cat >"$override_home/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_WRAPPER_SUBMIT=0
+PR_REVIEW_PROXY_ENABLED=0
+PR_REVIEW_EGRESS_REQUIRED=0
+PR_REVIEW_GEMINI_DRIVER=gemini
+PR_REVIEW_GEMINI_MODEL=gemini-2.5-pro
+EOF
+chmod 0600 "$override_home/.config/pr-review/host.env"
+gemini_cli_cron=$(HOME="$override_home" "$install_dir/install.sh" --role gemini --print-crontab)
+assert_contains "$gemini_cli_cron" 'PR_REVIEW_GEMINI_DRIVER=gemini' "standalone gemini driver override was rejected"
+assert_contains "$gemini_cli_cron" 'PR_REVIEW_GEMINI_MODEL=gemini-2.5-pro' "standalone gemini model override was rejected"
+for retired_var in PR_REVIEW_WRAPPER_SUBMIT PR_REVIEW_PROXY_ENABLED PR_REVIEW_EGRESS_REQUIRED; do
+    if [[ "$gemini_cli_cron" == *"$retired_var"* ]]; then
+        fail "disabled retired variable $retired_var leaked into rendered crontab"
+    fi
+done
 
 # shepherd role renders 5-minute preflight + hourly updater sharing preflight.lock and creates shepherd dirs.
 shepherd_cron=$("$install_dir/install.sh" --role shepherd --print-crontab)

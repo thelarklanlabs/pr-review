@@ -714,10 +714,26 @@ assert_contains "$output" 'ssh_cmd=bash -s -- --role codex --check-ruleset thela
 assert_contains "$output" 'OK   ruleset   thelarklanlabs/pr-review: main protection matches template (app 5877283)' \
     "check-hosts.sh did not run ruleset check"
 
-# 15. Sandbox check reports WARN when unconfigured (--check-sandbox), OK when provisioned, FAIL when enabled in crontab but missing host setup.
-run_health --check-sandbox || fail "--check-sandbox on unconfigured host must only warn: $output"
-assert_contains "$output" 'WARN sandbox   ' "unconfigured host did not warn on --check-sandbox"
+# 15. Untracked ~/.config/pr-review/host.env overrides keep clone clean and pass clone/crontab checks.
+git -C "$clone" pull --ff-only -q "$upstream" main
+cp -- "$FAKE_CRONTAB" "$test_dir/crontab.sb.saved"
+mkdir -p "$home_dir/.config/pr-review"
+cat >"$home_dir/.config/pr-review/host.env" <<'EOF'
+PR_REVIEW_CODEX_MODEL=gpt-6.1-terra
+EOF
+chmod 0600 "$home_dir/.config/pr-review/host.env"
+{
+    printf 'SHELL=/bin/bash\n'
+    HOME="$home_dir" bash "$clone/install.sh" --role codex --print-crontab
+} >"$FAKE_CRONTAB"
+run_health ||
+    fail "host.env override must pass with clean clone: $output"
+assert_contains "$output" 'OK   clone     ' "host.env override dirtied clone check"
+assert_contains "$output" 'OK   crontab   ' "host.env override failed crontab match"
+rm -f -- "$home_dir/.config/pr-review/host.env"
+cp -- "$test_dir/crontab.sb.saved" "$FAKE_CRONTAB"
 
+# Fixtures for shepherd sandbox verifier checks.
 sb_bin="$test_dir/sb-health-bin"
 mkdir -p "$sb_bin"
 cat >"$sb_bin/id" <<'EOF'
@@ -726,57 +742,10 @@ if [[ "${1:-}" == "-u" && "${2:-}" == "pr-review-sandbox" ]]; then
     printf '998\n'
     exit 0
 fi
-if [[ "${1:-}" == "-u" && "${2:-}" == "pr-review-proxy" ]]; then
-    printf '997\n'
-    exit 0
-fi
 exec /usr/bin/id "$@"
 EOF
-cat >"$sb_bin/nft" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${FAKE_NFT_ACTIVE:-1}" == "1" ]]; then
-    cat <<'NFT'
-table inet pr_review_sandbox {
-    chain output {
-        type filter hook output priority 0; policy accept;
-        meta skuid 998 oifname "lo" accept
-        meta skuid 998 ip daddr 127.0.0.0/8 accept
-        meta skuid 998 ip6 daddr ::1 accept
-        meta skuid 998 drop
-    }
-}
-NFT
-    exit 0
-fi
-exit 1
-EOF
-chmod +x "$sb_bin"/*
+chmod +x "$sb_bin/id"
 
-sb_sudoers="$test_dir/health-sudoers"
-printf 'codex ALL=(pr-review-sandbox) NOPASSWD: /home/codex/projects/repos/pr-review/bin/pr-review-sandbox-run\n' >"$sb_sudoers"
-chmod 0440 "$sb_sudoers"
-
-cp -- "$clone/hosts/codex.env" "$test_dir/codex.env.saved"
-cp -- "$FAKE_CRONTAB" "$test_dir/crontab.sb.saved"
-printf '\nPR_REVIEW_WRAPPER_SUBMIT=1\nPR_REVIEW_SANDBOX_USER=pr-review-sandbox\n' >>"$clone/hosts/codex.env"
-
-# Configured in hosts/codex.env but not yet installed in crontab -> WARN sandbox.
-git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -am "enable sandbox in fixture"
-git -C "$clone" push --force -q "$upstream" main
-PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
-    fail "sandbox in env but not yet in crontab must only warn: $output"
-assert_contains "$output" 'WARN sandbox   ' "env-only sandbox did not warn"
-
-# Enabled in crontab + provisioned host (direct setup-sandbox.sh --check fallback) -> OK sandbox.
-{
-    printf 'SHELL=/bin/bash\n'
-    bash "$clone/install.sh" --role codex --print-crontab
-} >"$FAKE_CRONTAB"
-PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
-    fail "provisioned sandbox host must pass: $output"
-assert_contains "$output" 'OK   sandbox   ' "provisioned sandbox did not report OK"
-
-# Root-owned verifier path via sudo -n: OK, FAIL (identity drift), FAIL (verifier failure), and FAIL (sudo denied).
 fake_check_bin="$test_dir/pr-review-sandbox-check"
 cat >"$fake_check_bin" <<'EOF'
 #!/usr/bin/env bash
@@ -789,12 +758,7 @@ cat >"$fake_sudo_bin" <<EOF
 #!/usr/bin/env bash
 case "\${FAKE_SUDO_VERIFIER_MODE:-ok}" in
     ok)
-        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=pr-review-sandbox:998 proxy=pr-review-proxy:997\n'
-        printf 'OK   firewall  nftables active\n'
-        exit 0
-        ;;
-    drift)
-        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=pr-review-sandbox:9980 proxy=pr-review-proxy:997\n'
+        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=pr-review-sandbox:998\n'
         printf 'OK   firewall  nftables active\n'
         exit 0
         ;;
@@ -802,68 +766,23 @@ case "\${FAKE_SUDO_VERIFIER_MODE:-ok}" in
         printf 'FAIL firewall  effective dual-stack rule missing\n'
         exit 1
         ;;
-    denied)
+    sudo-denied)
         printf 'sudo: a password is required\n' >&2
         exit 1
+        ;;
+    wrong-identity)
+        printf 'OK   identity  bot=other:9999 sandbox=pr-review-sandbox:998\n'
+        printf 'OK   firewall  nftables active\n'
+        exit 0
+        ;;
+    legacy-3uid)
+        printf 'OK   identity  bot=${cur_bot_name}:${cur_bot_uid} sandbox=pr-review-sandbox:998 proxy=pr-review-proxy:997\n'
+        printf 'OK   firewall  nftables active\n'
+        exit 0
         ;;
 esac
 EOF
 chmod +x "$fake_check_bin" "$fake_sudo_bin"
-
-PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=ok run_health ||
-    fail "root sandbox verifier OK must pass health check: $output"
-assert_contains "$output" 'OK   sandbox   verified via' "root verifier OK message missing"
-
-if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=drift run_health; then
-    fail "root sandbox verifier identity drift must fail health check"
-fi
-assert_contains "$output" 'identity mismatch' "root verifier identity drift diagnostic missing"
-
-if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=fail run_health; then
-    fail "root sandbox verifier FAIL must fail health check"
-fi
-assert_contains "$output" 'effective dual-stack rule missing' "root verifier failure details missing"
-
-if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="$fake_check_bin" PR_REVIEW_SUDO_BIN="$fake_sudo_bin" FAKE_SUDO_VERIFIER_MODE=denied run_health; then
-    fail "sudo permission denied on root sandbox verifier must fail health check"
-fi
-assert_contains "$output" 'cannot run root sandbox verifier' "sudo permission denied diagnostic missing"
-
-# Enabled in crontab + missing firewall rule -> FAIL sandbox.
-if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" FAKE_NFT_ACTIVE=0 PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health; then
-    fail "missing sandbox firewall rule must fail health check"
-fi
-assert_contains "$output" 'FAIL sandbox   ' "missing firewall rule did not report FAIL sandbox"
-
-# Enabled in crontab + missing sudoers -> FAIL sandbox.
-if PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$test_dir/nonexistent-sudoers" run_health; then
-    fail "missing sandbox sudoers must fail health check"
-fi
-assert_contains "$output" 'FAIL sandbox   ' "missing sudoers did not report FAIL sandbox"
-
-cp -- "$test_dir/codex.env.saved" "$clone/hosts/codex.env"
-cp -- "$test_dir/crontab.sb.saved" "$FAKE_CRONTAB"
-git -C "$clone" -c user.name=test -c user.email=test@example.invalid commit -q -am "restore codex.env fixture"
-git -C "$clone" push --force -q "$upstream" main
-
-# Sandbox enabled via untracked ~/.config/pr-review/host.env keeps clone clean and passes clone/crontab/sandbox.
-mkdir -p "$home_dir/.config/pr-review"
-cat >"$home_dir/.config/pr-review/host.env" <<'EOF'
-PR_REVIEW_WRAPPER_SUBMIT=1
-PR_REVIEW_SANDBOX_USER=pr-review-sandbox
-EOF
-chmod 0600 "$home_dir/.config/pr-review/host.env"
-{
-    printf 'SHELL=/bin/bash\n'
-    HOME="$home_dir" bash "$clone/install.sh" --role codex --print-crontab
-} >"$FAKE_CRONTAB"
-PATH="$sb_bin:$PATH" PR_REVIEW_SANDBOX_CHECK_BIN="" PR_REVIEW_SANDBOX_SUDOERS_FILE="$sb_sudoers" run_health ||
-    fail "sandbox via ~/.config/pr-review/host.env must pass with clean clone: $output"
-assert_contains "$output" 'OK   clone     ' "host.env override dirtied clone check"
-assert_contains "$output" 'OK   crontab   ' "host.env override failed crontab match"
-assert_contains "$output" 'OK   sandbox   ' "host.env override failed sandbox check"
-rm -f -- "$home_dir/.config/pr-review/host.env"
-cp -- "$test_dir/crontab.sb.saved" "$FAKE_CRONTAB"
 
 # ==============================================================================
 # Shepherd role health checks (default repo_dir, auto-detect, config, sandbox,
@@ -995,11 +914,27 @@ assert_contains "$output" 'FAIL config    missing regular shepherd config file' 
 mv "${sh_cfg}.bak" "$sh_cfg"
 chmod 0600 "$sh_cfg"
 
-# Sandbox verifier failure -> FAIL (unconditional even though crontab has no PR_REVIEW_SANDBOX_USER).
+# Sandbox verifier failure -> FAIL (unconditional for shepherd).
 if SH_VERIFIER_MODE=fail run_shepherd_health --role shepherd; then
     fail "failed sandbox verifier must fail shepherd health check"
 fi
 assert_contains "$output" 'FAIL sandbox   ' "shepherd sandbox failure diagnostic missing"
+
+# Denied sudo and identity mismatch -> FAIL; legacy 3-UID identity line -> OK.
+if SH_VERIFIER_MODE=sudo-denied run_shepherd_health --role shepherd; then
+    fail "denied sudo for sandbox verifier must fail shepherd health check"
+fi
+assert_contains "$output" 'FAIL sandbox   cannot run root sandbox verifier' "denied sudo diagnostic missing"
+assert_contains "$output" 'a password is required' "denied sudo error detail missing"
+
+if SH_VERIFIER_MODE=wrong-identity run_shepherd_health --role shepherd; then
+    fail "mismatched sandbox verifier identity must fail shepherd health check"
+fi
+assert_contains "$output" 'FAIL sandbox   root verifier identity mismatch' "identity mismatch diagnostic missing"
+
+SH_VERIFIER_MODE=legacy-3uid run_shepherd_health --role shepherd ||
+    fail "legacy 3-UID verifier identity line must remain backward-compatible for shepherd: $output"
+assert_contains "$output" 'OK   sandbox   verified via' "legacy 3-UID verifier compatibility check failed"
 
 # Stale preflight (>15m) -> FAIL.
 stale_iso=$(date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%SZ)

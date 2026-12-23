@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    printf 'usage: %s --bot-user USER [--sandbox-user USER] [--proxy-user USER] [--repo-dir PATH] [--dry-run] [--check]\n' "$0" >&2
+    printf 'usage: %s --bot-user USER [--sandbox-user USER] [--repo-dir PATH] [--dry-run] [--check]\n' "$0" >&2
 }
 
 validate_user() {
@@ -27,7 +27,6 @@ validate_repo_dir() {
 
 bot_user=""
 sandbox_user="pr-review-sandbox"
-proxy_user="pr-review-proxy"
 repo_dir=""
 dry_run=0
 check_only=0
@@ -42,11 +41,6 @@ while (($# > 0)); do
         --sandbox-user)
             (($# >= 2)) || { usage; exit 2; }
             sandbox_user="$2"
-            shift 2
-            ;;
-        --proxy-user)
-            (($# >= 2)) || { usage; exit 2; }
-            proxy_user="$2"
             shift 2
             ;;
         --repo-dir)
@@ -74,7 +68,6 @@ while (($# > 0)); do
 done
 
 validate_user --sandbox-user "$sandbox_user"
-validate_user --proxy-user "$proxy_user"
 if [[ -n "$bot_user" ]]; then
     validate_user --bot-user "$bot_user"
 elif (( check_only == 0 )); then
@@ -82,12 +75,8 @@ elif (( check_only == 0 )); then
     exit 2
 fi
 
-if [[ "$sandbox_user" == "$proxy_user" ]]; then
-    printf 'setup-sandbox.sh: --sandbox-user and --proxy-user must be distinct\n' >&2
-    exit 2
-fi
-if [[ -n "$bot_user" && ( "$bot_user" == "$sandbox_user" || "$bot_user" == "$proxy_user" ) ]]; then
-    printf 'setup-sandbox.sh: --bot-user, --sandbox-user, and --proxy-user must be three distinct users\n' >&2
+if [[ -n "$bot_user" && "$bot_user" == "$sandbox_user" ]]; then
+    printf 'setup-sandbox.sh: --bot-user and --sandbox-user must be distinct users\n' >&2
     exit 2
 fi
 
@@ -105,8 +94,6 @@ nft_dir="${PR_REVIEW_SANDBOX_NFT_DIR:-/etc/nftables.d}"
 nft_file="$nft_dir/pr-review-sandbox.nft"
 nft_conf="${PR_REVIEW_SANDBOX_NFT_CONF:-/etc/nftables.conf}"
 sandbox_work_base="${PR_REVIEW_SANDBOX_WORK_BASE:-/var/tmp/pr-review-sandbox}"
-proxy_state_dir="${PR_REVIEW_PROXY_STATE_DIR:-/var/lib/pr-review-proxy}"
-proxy_secret_dir="${PR_REVIEW_PROXY_SECRET_DIR:-/etc/pr-review-proxy}"
 sandbox_conf="${PR_REVIEW_SANDBOX_CONF_FILE:-/etc/pr-review-sandbox.conf}"
 sandbox_check_bin="${PR_REVIEW_SANDBOX_CHECK_BIN:-/usr/local/libexec/pr-review-sandbox-check}"
 ipv6_proc="${PR_REVIEW_SANDBOX_IPV6_PROC:-/proc/net/if_inet6}"
@@ -116,7 +103,6 @@ render_sudoers() {
 # Managed by pr-review scripts/setup-sandbox.sh
 Defaults:$bot_user !requiretty, !use_pty
 $bot_user ALL=($sandbox_user) NOPASSWD: $repo_dir/bin/pr-review-sandbox-run
-$bot_user ALL=($proxy_user) NOPASSWD: $repo_dir/bin/pr-review-proxy
 $bot_user ALL=(root) NOPASSWD: /usr/bin/pkill -9 -u $sandbox_user
 $bot_user ALL=(root) NOPASSWD: $sandbox_check_bin ""
 EOF
@@ -143,11 +129,8 @@ render_sandbox_conf() {
     cat <<EOF
 BOT_USER=$bot_user
 SANDBOX_USER=$sandbox_user
-PROXY_USER=$proxy_user
 SUDOERS_FILE=$sudoers_file
 WORK_BASE=$sandbox_work_base
-PROXY_STATE_DIR=$proxy_state_dir
-PROXY_SECRET_DIR=$proxy_secret_dir
 IPV6_PROC=$ipv6_proc
 EOF
 }
@@ -331,22 +314,16 @@ fi
 
 BOT_USER=""
 SANDBOX_USER=""
-PROXY_USER=""
 SUDOERS_FILE=""
 WORK_BASE=""
-PROXY_STATE_DIR=""
-PROXY_SECRET_DIR=""
 IPV6_PROC="/proc/net/if_inet6"
 
 while IFS='=' read -r k v; do
     case "$k" in
         BOT_USER) BOT_USER="$v" ;;
         SANDBOX_USER) SANDBOX_USER="$v" ;;
-        PROXY_USER) PROXY_USER="$v" ;;
         SUDOERS_FILE) SUDOERS_FILE="$v" ;;
         WORK_BASE) WORK_BASE="$v" ;;
-        PROXY_STATE_DIR) PROXY_STATE_DIR="$v" ;;
-        PROXY_SECRET_DIR) PROXY_SECRET_DIR="$v" ;;
         IPV6_PROC) IPV6_PROC="$v" ;;
     esac
 done <"$conf_file"
@@ -454,17 +431,16 @@ is_perm_error() {
 failures=0
 bot_uid=$(id -u "$BOT_USER" 2>/dev/null || true)
 sandbox_uid=$(id -u "$SANDBOX_USER" 2>/dev/null || true)
-proxy_uid=$(id -u "$PROXY_USER" 2>/dev/null || true)
 
-if [[ -z "$bot_uid" || "$bot_uid" == "0" || -z "$sandbox_uid" || "$sandbox_uid" == "0" || -z "$proxy_uid" || "$proxy_uid" == "0" ]]; then
-    printf 'FAIL user      missing or root UID among bot=%s sandbox=%s proxy=%s\n' "${bot_uid:-missing}" "${sandbox_uid:-missing}" "${proxy_uid:-missing}"
+if [[ -z "$bot_uid" || "$bot_uid" == "0" || -z "$sandbox_uid" || "$sandbox_uid" == "0" ]]; then
+    printf 'FAIL user      missing or root UID among bot=%s sandbox=%s\n' "${bot_uid:-missing}" "${sandbox_uid:-missing}"
     failures=$((failures + 1))
-elif [[ "$bot_uid" == "$sandbox_uid" || "$bot_uid" == "$proxy_uid" || "$sandbox_uid" == "$proxy_uid" ]]; then
-    printf 'FAIL user      overlapping UIDs among bot=%s sandbox=%s proxy=%s\n' "$bot_uid" "$sandbox_uid" "$proxy_uid"
+elif [[ "$bot_uid" == "$sandbox_uid" ]]; then
+    printf 'FAIL user      overlapping UIDs among bot=%s sandbox=%s\n' "$bot_uid" "$sandbox_uid"
     failures=$((failures + 1))
 else
-    printf 'OK   identity  bot=%s:%s sandbox=%s:%s proxy=%s:%s\n' \
-        "$BOT_USER" "$bot_uid" "$SANDBOX_USER" "$sandbox_uid" "$PROXY_USER" "$proxy_uid"
+    printf 'OK   identity  bot=%s:%s sandbox=%s:%s\n' \
+        "$BOT_USER" "$bot_uid" "$SANDBOX_USER" "$sandbox_uid"
 fi
 
 if [[ -n "$bot_uid" && -n "$sandbox_uid" ]]; then
@@ -492,10 +468,10 @@ else
     fi
 fi
 
-if [[ -d "$WORK_BASE" && -d "$PROXY_STATE_DIR" && -d "$PROXY_SECRET_DIR" ]]; then
-    printf 'OK   storage   work=%s proxy_state=%s proxy_secrets=%s\n' "$WORK_BASE" "$PROXY_STATE_DIR" "$PROXY_SECRET_DIR"
+if [[ -d "$WORK_BASE" ]]; then
+    printf 'OK   storage   work=%s\n' "$WORK_BASE"
 else
-    printf 'FAIL storage   missing one or more sandbox/proxy directories (%s, %s, %s)\n' "$WORK_BASE" "$PROXY_STATE_DIR" "$PROXY_SECRET_DIR"
+    printf 'FAIL storage   missing sandbox work directory (%s)\n' "$WORK_BASE"
     failures=$((failures + 1))
 fi
 
@@ -557,7 +533,7 @@ SCRIPT_BODY
 }
 
 run_check() {
-    local failures=0 bot_uid="" sandbox_uid="" proxy_uid="" mode="" fw_desc="" fw_rc=0
+    local failures=0 bot_uid="" sandbox_uid="" mode="" fw_desc="" fw_rc=0
 
     if [[ -n "$bot_user" ]]; then
         if bot_uid=$(id -u "$bot_user" 2>/dev/null); then
@@ -585,24 +561,8 @@ run_check() {
         failures=$((failures + 1))
     fi
 
-    if proxy_uid=$(id -u "$proxy_user" 2>/dev/null); then
-        if [[ "$proxy_uid" == "0" ]]; then
-            printf 'FAIL user      proxy user %s resolves to uid 0\n' "$proxy_user"
-            failures=$((failures + 1))
-        else
-            printf 'OK   user      proxy user %s exists (uid %s)\n' "$proxy_user" "$proxy_uid"
-        fi
-    else
-        printf 'FAIL user      proxy user %s does not exist\n' "$proxy_user"
-        failures=$((failures + 1))
-    fi
-
-    if [[ -n "$sandbox_uid" && -n "$proxy_uid" && "$sandbox_uid" == "$proxy_uid" ]]; then
-        printf 'FAIL user      sandbox user %s and proxy user %s share uid %s\n' "$sandbox_user" "$proxy_user" "$sandbox_uid"
-        failures=$((failures + 1))
-    fi
-    if [[ -n "$bot_uid" && ( "$bot_uid" == "$sandbox_uid" || "$bot_uid" == "$proxy_uid" ) ]]; then
-        printf 'FAIL user      bot user %s overlaps uid %s with sandbox/proxy\n' "$bot_user" "$bot_uid"
+    if [[ -n "$bot_uid" && "$bot_uid" == "$sandbox_uid" ]]; then
+        printf 'FAIL user      bot user %s overlaps uid %s with sandbox\n' "$bot_user" "$bot_uid"
         failures=$((failures + 1))
     fi
 
@@ -654,14 +614,11 @@ fi
 
 if (( dry_run == 1 )); then
     preview_uid=$(id -u "$sandbox_user" 2>/dev/null || printf '<sandbox-uid>')
-    printf '# Dry-run plan for pr-review three-UID sandbox\n'
+    printf '# Dry-run plan for pr-review sandbox\n'
     printf 'useradd --system --shell /usr/sbin/nologin --create-home %s\n' "$sandbox_user"
-    printf 'useradd --system --shell /usr/sbin/nologin --create-home %s\n' "$proxy_user"
     printf 'usermod -aG %s %s\n' "$sandbox_user" "$bot_user"
     printf 'install -d -o %s -g %s -m 2750 %s\n' "$bot_user" "$sandbox_user" "$sandbox_work_base"
     printf 'chmod 2750 %s\n' "$sandbox_work_base"
-    printf 'install -d -o %s -g %s -m 0700 %s %s/cache\n' "$proxy_user" "$proxy_user" "$proxy_state_dir" "$proxy_state_dir"
-    printf 'install -d -o %s -g %s -m 0700 %s\n' "$proxy_user" "$proxy_user" "$proxy_secret_dir"
     printf '\n# %s (mode 0644, root:root)\n' "$sandbox_conf"
     render_sandbox_conf
     printf '\n# %s (mode 0755, root:root read-only verifier)\n' "$sandbox_check_bin"
@@ -686,26 +643,20 @@ if [[ "$bot_uid" == "0" ]]; then
     exit 2
 fi
 
-for sys_user in "$sandbox_user" "$proxy_user"; do
-    if ! id -u "$sys_user" >/dev/null 2>&1; then
-        useradd --system --shell /usr/sbin/nologin --create-home "$sys_user"
-    fi
-done
+if ! id -u "$sandbox_user" >/dev/null 2>&1; then
+    useradd --system --shell /usr/sbin/nologin --create-home "$sandbox_user"
+fi
 
 sandbox_uid=$(id -u "$sandbox_user")
-proxy_uid=$(id -u "$proxy_user")
-if [[ "$sandbox_uid" == "0" || "$proxy_uid" == "0" ||
-    "$bot_uid" == "$sandbox_uid" || "$bot_uid" == "$proxy_uid" || "$sandbox_uid" == "$proxy_uid" ]]; then
-    printf 'setup-sandbox.sh: bot (%s), sandbox (%s), and proxy (%s) must have distinct nonzero UIDs\n' \
-        "$bot_uid" "$sandbox_uid" "$proxy_uid" >&2
+if [[ "$sandbox_uid" == "0" || "$bot_uid" == "$sandbox_uid" ]]; then
+    printf 'setup-sandbox.sh: bot (%s) and sandbox (%s) must have distinct nonzero UIDs\n' \
+        "$bot_uid" "$sandbox_uid" >&2
     exit 2
 fi
 
 usermod -aG "$sandbox_user" "$bot_user"
 install -d -o "$bot_user" -g "$sandbox_user" -m 2750 "$sandbox_work_base"
 chmod 2750 "$sandbox_work_base"
-install -d -o "$proxy_user" -g "$proxy_user" -m 0700 "$proxy_state_dir" "$proxy_state_dir/cache"
-install -d -o "$proxy_user" -g "$proxy_user" -m 0700 "$proxy_secret_dir"
 
 install -d -o root -g root -m 0755 "$(dirname -- "$sandbox_conf")" "$(dirname -- "$sandbox_check_bin")"
 
@@ -786,5 +737,5 @@ else
     exit 1
 fi
 
-printf 'setup-sandbox.sh: provisioned sandbox (%s, uid %s), proxy (%s, uid %s), root verifier, sudoers, and atomic loopback-only egress\n' \
-    "$sandbox_user" "$sandbox_uid" "$proxy_user" "$proxy_uid"
+printf 'setup-sandbox.sh: provisioned sandbox (%s, uid %s), root verifier, sudoers, and atomic loopback-only egress\n' \
+    "$sandbox_user" "$sandbox_uid"

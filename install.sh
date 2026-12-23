@@ -101,6 +101,7 @@ else
     host_override_file="$HOME/.config/pr-review/host.env"
 fi
 
+sourced_host_override=0
 if [[ "$role" != "shepherd" || "$explicit_host_override" == 1 ]]; then
     if [[ -e "$host_override_file" || -L "$host_override_file" ]]; then
         if [[ -L "$host_override_file" || ! -f "$host_override_file" ]]; then
@@ -113,10 +114,45 @@ if [[ "$role" != "shepherd" || "$explicit_host_override" == 1 ]]; then
         fi
         # shellcheck source=/dev/null
         source "$host_override_file"
+        sourced_host_override=1
     elif (( explicit_host_override == 1 )); then
         printf 'install.sh: missing host override file: %s\n' "$host_override_file" >&2
         exit 1
     fi
+fi
+
+legacy_settings=()
+if [[ -n "$PR_REVIEW_WRAPPER_SUBMIT" && "$PR_REVIEW_WRAPPER_SUBMIT" != "0" ]]; then
+    legacy_settings+=("PR_REVIEW_WRAPPER_SUBMIT")
+fi
+if [[ -n "$PR_REVIEW_SANDBOX_USER" ]]; then
+    legacy_settings+=("PR_REVIEW_SANDBOX_USER")
+fi
+if [[ -n "$PR_REVIEW_PROXY_ENABLED" && "$PR_REVIEW_PROXY_ENABLED" != "0" ]]; then
+    legacy_settings+=("PR_REVIEW_PROXY_ENABLED")
+fi
+if [[ -n "$PR_REVIEW_PROXY_USER" ]]; then
+    legacy_settings+=("PR_REVIEW_PROXY_USER")
+fi
+if [[ -n "$PR_REVIEW_EGRESS_REQUIRED" && "$PR_REVIEW_EGRESS_REQUIRED" != "0" ]]; then
+    legacy_settings+=("PR_REVIEW_EGRESS_REQUIRED")
+fi
+if ((${#legacy_settings[@]} > 0)); then
+    legacy_list=$(IFS=,; printf '%s' "${legacy_settings[*]}")
+    migration_target="$host_env"
+    if (( sourced_host_override == 1 )); then
+        migration_target="$host_override_file"
+    fi
+    printf 'install.sh: unsupported legacy 3-UID reviewer sandbox/proxy setting(s): %s\n' "$legacy_list" >&2
+    printf 'install.sh: the reviewer 3-UID sandbox and API-key proxy were removed; refusing to install an unsandboxed schedule automatically.\n' >&2
+    if [[ "$role" == "gemini" && "$PR_REVIEW_GEMINI_DRIVER" == "gemini" ]]; then
+        printf 'install.sh: remove the legacy settings from %s (and remove proxy-only PR_REVIEW_GEMINI_DRIVER=gemini / PR_REVIEW_GEMINI_MODEL overrides to restore agy), then re-run install.sh --role %s.\n' \
+            "$migration_target" "$role" >&2
+    else
+        printf 'install.sh: remove these settings from %s, then re-run install.sh --role %s.\n' \
+            "$migration_target" "$role" >&2
+    fi
+    exit 2
 fi
 
 for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_{MODEL,EFFORT,DELTA_MODEL,DELTA_EFFORT} \
@@ -128,75 +164,6 @@ for setting in PR_REVIEW_{CODEX,CLAUDE,ANTIGRAVITY}_{MODEL,EFFORT,DELTA_MODEL,DE
         exit 1
     fi
 done
-
-if [[ -n "$PR_REVIEW_WRAPPER_SUBMIT" && ! "$PR_REVIEW_WRAPPER_SUBMIT" =~ ^[01]$ ]]; then
-    printf 'install.sh: PR_REVIEW_WRAPPER_SUBMIT must be 0 or 1\n' >&2
-    exit 2
-fi
-
-if [[ -n "$PR_REVIEW_SANDBOX_USER" ]]; then
-    if [[ ! "$PR_REVIEW_SANDBOX_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ || "$PR_REVIEW_SANDBOX_USER" == "root" ]]; then
-        printf 'install.sh: PR_REVIEW_SANDBOX_USER must be a valid non-root Linux username\n' >&2
-        exit 2
-    fi
-    if [[ "$PR_REVIEW_WRAPPER_SUBMIT" != 1 ]]; then
-        printf 'install.sh: PR_REVIEW_SANDBOX_USER requires PR_REVIEW_WRAPPER_SUBMIT=1\n' >&2
-        exit 2
-    fi
-fi
-
-if [[ -n "$PR_REVIEW_PROXY_ENABLED" && ! "$PR_REVIEW_PROXY_ENABLED" =~ ^[01]$ ]]; then
-    printf 'install.sh: PR_REVIEW_PROXY_ENABLED must be 0 or 1\n' >&2
-    exit 2
-fi
-
-if [[ -n "$PR_REVIEW_PROXY_USER" ]]; then
-    if [[ ! "$PR_REVIEW_PROXY_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ || "$PR_REVIEW_PROXY_USER" == "root" ]]; then
-        printf 'install.sh: PR_REVIEW_PROXY_USER must be a valid non-root Linux username\n' >&2
-        exit 2
-    fi
-fi
-
-if [[ -n "$PR_REVIEW_SANDBOX_USER" && -n "$PR_REVIEW_PROXY_USER" && "$PR_REVIEW_SANDBOX_USER" == "$PR_REVIEW_PROXY_USER" ]]; then
-    printf 'install.sh: PR_REVIEW_SANDBOX_USER and PR_REVIEW_PROXY_USER must be distinct\n' >&2
-    exit 2
-fi
-
-if [[ -n "$PR_REVIEW_SANDBOX_USER" || -n "$PR_REVIEW_PROXY_USER" ]]; then
-    caller_uid=$(id -u)
-    if [[ "$caller_uid" == "0" ]]; then
-        printf 'install.sh: do not install sandbox/proxy role crontabs as uid 0\n' >&2
-        exit 2
-    fi
-    sb_uid=""
-    px_uid=""
-    if [[ -n "$PR_REVIEW_SANDBOX_USER" ]] && sb_uid=$(id -u "$PR_REVIEW_SANDBOX_USER" 2>/dev/null); then
-        if [[ "$sb_uid" == "0" || "$sb_uid" == "$caller_uid" ]]; then
-            printf 'install.sh: PR_REVIEW_SANDBOX_USER (%s) must resolve to a distinct nonzero UID\n' "$PR_REVIEW_SANDBOX_USER" >&2
-            exit 2
-        fi
-    fi
-    if [[ -n "$PR_REVIEW_PROXY_USER" ]] && px_uid=$(id -u "$PR_REVIEW_PROXY_USER" 2>/dev/null); then
-        if [[ "$px_uid" == "0" || "$px_uid" == "$caller_uid" ]]; then
-            printf 'install.sh: PR_REVIEW_PROXY_USER (%s) must resolve to a distinct nonzero UID\n' "$PR_REVIEW_PROXY_USER" >&2
-            exit 2
-        fi
-    fi
-    if [[ -n "$sb_uid" && -n "$px_uid" && "$sb_uid" == "$px_uid" ]]; then
-        printf 'install.sh: PR_REVIEW_SANDBOX_USER and PR_REVIEW_PROXY_USER share uid %s\n' "$sb_uid" >&2
-        exit 2
-    fi
-fi
-
-if [[ -n "$PR_REVIEW_EGRESS_REQUIRED" && ! "$PR_REVIEW_EGRESS_REQUIRED" =~ ^[01]$ ]]; then
-    printf 'install.sh: PR_REVIEW_EGRESS_REQUIRED must be 0 or 1\n' >&2
-    exit 2
-fi
-
-if [[ "$PR_REVIEW_PROVIDER" == gemini && "$PR_REVIEW_PROXY_ENABLED" == 1 && "${PR_REVIEW_GEMINI_DRIVER:-agy}" == agy ]]; then
-    printf 'install.sh: PR_REVIEW_PROXY_ENABLED=1 with provider=gemini requires PR_REVIEW_GEMINI_DRIVER=gemini\n' >&2
-    exit 2
-fi
 
 render_cron_block() {
     local update_lock="${PR_REVIEW_UPDATE_LOCK:-\$HOME/.cache/pr-review/cron.lock}"
@@ -253,21 +220,6 @@ render_cron_block() {
             "PR_REVIEW_PROVIDER=$PR_REVIEW_PROVIDER"
             "PR_REVIEW_REVIEWER=$PR_REVIEW_REVIEWER"
         )
-        if [[ -n "$PR_REVIEW_WRAPPER_SUBMIT" ]]; then
-            env_parts+=("PR_REVIEW_WRAPPER_SUBMIT=$PR_REVIEW_WRAPPER_SUBMIT")
-        fi
-        if [[ -n "$PR_REVIEW_SANDBOX_USER" ]]; then
-            env_parts+=("PR_REVIEW_SANDBOX_USER=$PR_REVIEW_SANDBOX_USER")
-        fi
-        if [[ -n "$PR_REVIEW_PROXY_ENABLED" ]]; then
-            env_parts+=("PR_REVIEW_PROXY_ENABLED=$PR_REVIEW_PROXY_ENABLED")
-        fi
-        if [[ -n "$PR_REVIEW_PROXY_USER" ]]; then
-            env_parts+=("PR_REVIEW_PROXY_USER=$PR_REVIEW_PROXY_USER")
-        fi
-        if [[ -n "$PR_REVIEW_EGRESS_REQUIRED" ]]; then
-            env_parts+=("PR_REVIEW_EGRESS_REQUIRED=$PR_REVIEW_EGRESS_REQUIRED")
-        fi
         if [[ -n "$PR_REVIEW_COHORT" ]]; then
             env_parts+=("PR_REVIEW_COHORT=$PR_REVIEW_COHORT")
         fi

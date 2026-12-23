@@ -12,7 +12,6 @@ Use this branch for a `delta-re-review` after new commits or a `same-head-follow
      When `.git` is read-only, set `GIT_OBJECT_DIRECTORY` to a scratch directory and `GIT_ALTERNATE_OBJECT_DIRECTORIES` to the repository objects directory.
      Confirm that conflict resolutions keep intended edits from both branches.
    - For `same-head-followup`, read every comment and review thread created after your prior review.
-   - When the run context lists a pull-request conversation snapshot, read prior reviews and comments from that file.
    Done when you read every new hunk or comment since your prior review.
 2. Verify prior concerns and shared boundaries.
    Confirm whether the code resolves every open concern from your prior review and from other reviewers.
