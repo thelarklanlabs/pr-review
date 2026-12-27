@@ -330,7 +330,7 @@ new_case() {
     mkdir -p -- "$FIXTURE_DIR" "$STATE_DIR/prs" "$STATE_DIR/preflight" "$STATE_DIR/locks" "$WT_ROOT" "$BARE_DIR" "$T3_SHOW_MAP_DIR"
     : >"$GH_LOG"; : >"$GH_MUTATIONS"; : >"$T3_CALLS_LOG"; : >"$T3_DISPATCH_LOG"
     cat >"$CFG_FILE" <<'EOF'
-PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""
+PR_SHEPHERD_LARKLANDIA_PROBE_CMD=""
 EOF
     chmod 0600 "$CFG_FILE"
     printf '[]\n' >"$FIXTURE_DIR/search.json"
@@ -638,7 +638,7 @@ assert_contains "$(<"$T3_DISPATCH_LOG")" "send mcp:test-thread-1" "second wake f
 
 # 6d: Deferred > 48h with probe ONLINE -> windows_deferred_expired wins, NO windows_resume.
 cat >"$CFG_FILE" <<'EOF'
-PR_SHEPHERD_HOME_OVEN_PROBE_CMD="true"
+PR_SHEPHERD_LARKLANDIA_PROBE_CMD="true"
 EOF
 chmod 0600 "$CFG_FILE"
 cat >"$STATE_DIR/prs/thelarklanlabs__controller-bags__7.json" <<EOF
@@ -897,7 +897,7 @@ assert_eq "$(t3_dispatches)" "0" "unset probe within 48h must stay deferred"
 # 11b: Initial windows_resume dispatches, then agent writes probe_mismatch_until + last_tick_at;
 #      backoff blocks dispatch until expiry, then windows_resume fires AGAIN even with pf.last_fingerprint set!
 cat >"$CFG_FILE" <<'EOF'
-PR_SHEPHERD_HOME_OVEN_PROBE_CMD="true"
+PR_SHEPHERD_LARKLANDIA_PROBE_CMD="true"
 EOF
 chmod 0600 "$CFG_FILE"
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
@@ -1080,7 +1080,7 @@ cat >"$STATE_DIR/prs/thelarklanlabs__controller-quests__11.json" <<EOF
 EOF
 PR_SHEPHERD_NOW_EPOCH="$NOW_S" run_pf
 assert_eq "$(t3_dispatches)" "2" "both deferred controller PRs should dispatch to separate threads"
-assert_eq "$(wc -l <"$probe_log" | tr -d '[:space:]')" "1" "home-oven probe must execute only once per tick"
+assert_eq "$(wc -l <"$probe_log" | tr -d '[:space:]')" "1" "larklandia probe (via legacy PR_SHEPHERD_HOME_OVEN_PROBE_CMD fallback) must execute only once per tick"
 
 # ==============================================================================
 # Case 13: Per-PR T3 thread lifecycle (busy skip, archived/missing recreate,

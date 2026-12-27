@@ -21,8 +21,8 @@ fi
 
 usage() {
     printf 'usage: %s [--transport ssh|wsl] [--no-latest] [--check-ruleset OWNER/REPO[:APP_ID]]... [ROLE[=HOST] ...]\n' "$0" >&2
-    printf 'The default targets are services, codex, claude, and gemini (pass shepherd explicitly to check garage-t3).\n' >&2
-    printf 'SSH targets default to garage-pr-<role> (garage-t3 for shepherd). WSL targets default to <role>.\n' >&2
+    printf 'The default targets are services, codex, claude, and gemini (pass shepherd explicitly to check bot-t3).\n' >&2
+    printf 'SSH targets default to bot-pr-<role> (bot-t3 for shepherd). WSL targets default to <role>.\n' >&2
 }
 
 shell_quote() {
@@ -96,9 +96,9 @@ for target in "${targets[@]}"; do
         role="$target"
         if [[ "$transport" == ssh ]]; then
             if [[ "$role" == shepherd ]]; then
-                host="garage-t3"
+                host="bot-t3"
             else
-                host="garage-pr-$role"
+                host="bot-pr-$role"
             fi
         else
             host="$role"

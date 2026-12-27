@@ -585,8 +585,8 @@ chmod +x "$fake_bin/ssh"
 status=0
 output=$(PR_REVIEW_SSH_BIN="$fake_bin/ssh" bash "$project_dir/scripts/check-hosts.sh" codex 2>&1 </dev/null) || status=$?
 ((status == 0)) || fail "check-hosts.sh over SSH must pass for a healthy host: $output"
-assert_contains "$output" '== codex (SSH host garage-pr-codex)' "default Proxmox SSH heading mismatch"
-assert_contains "$output" 'ssh_host=garage-pr-codex' "default Proxmox SSH host was not used"
+assert_contains "$output" '== codex (SSH host bot-pr-codex)' "default Proxmox SSH heading mismatch"
+assert_contains "$output" 'ssh_host=bot-pr-codex' "default Proxmox SSH host was not used"
 assert_contains "$output" 'ssh_cmd=bash -s -- --role codex' "SSH remote command mismatch"
 assert_contains "$output" 'OK   github    signed in as larkbot-codex' "SSH host health check did not run"
 assert_contains "$output" 'check-hosts.sh: all hosts are healthy' "SSH healthy summary missing"
@@ -786,7 +786,7 @@ chmod +x "$fake_check_bin" "$fake_sudo_bin"
 
 # ==============================================================================
 # Shepherd role health checks (default repo_dir, auto-detect, config, sandbox,
-# preflight freshness/states, stale locks, and check-hosts.sh shepherd -> garage-t3).
+# preflight freshness/states, stale locks, and check-hosts.sh shepherd -> bot-t3).
 # ==============================================================================
 sh_home="$test_dir/shepherd-home"
 sh_state="$sh_home/.local/state"
@@ -796,7 +796,7 @@ git clone -q -b main "$upstream" "$sh_repo"
 git -C "$sh_repo" remote set-url origin https://github.com/thelarklanlabs/pr-review.git
 
 sh_cfg="$sh_home/.config/pr-shepherd/shepherd.env"
-printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\n' >"$sh_cfg"
+printf 'PR_SHEPHERD_LARKLANDIA_PROBE_CMD=""\n' >"$sh_cfg"
 chmod 0600 "$sh_cfg"
 
 mkdir -p "$sh_home/.local/bin"
@@ -872,7 +872,7 @@ fi
 assert_contains "$output" 'FAIL t3        t3 thread list failed' "shepherd t3 failure diagnostic missing"
 
 # Custom PR_SHEPHERD_T3_PROJECT in shepherd.env overrides hosts/shepherd.env default.
-printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\nPR_SHEPHERD_T3_PROJECT="$HOME/custom-projects"\n' >"$sh_cfg"
+printf 'PR_SHEPHERD_LARKLANDIA_PROBE_CMD=""\nPR_SHEPHERD_T3_PROJECT="$HOME/custom-projects"\n' >"$sh_cfg"
 chmod 0600 "$sh_cfg"
 FAKE_T3_EXPECT_PROJECT="$sh_home/custom-projects" run_shepherd_health --role shepherd ||
     fail "shepherd health must honor PR_SHEPHERD_T3_PROJECT from shepherd.env: $output"
@@ -885,7 +885,7 @@ if run_shepherd_health --role shepherd; then
     fail "empty PR_SHEPHERD_T3_PROJECT in shepherd.env must fail shepherd health check"
 fi
 assert_contains "$output" 'FAIL t3        PR_SHEPHERD_T3_PROJECT is empty' "empty PR_SHEPHERD_T3_PROJECT diagnostic missing"
-printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\n' >"$sh_cfg"
+printf 'PR_SHEPHERD_LARKLANDIA_PROBE_CMD=""\n' >"$sh_cfg"
 chmod 0600 "$sh_cfg"
 
 # RATE_LIMITED preflight -> WARN (exits 0).
@@ -973,7 +973,7 @@ rm -rf "$sh_state/pr-shepherd/locks/thelarklanlabs__pr-review__50.lock.d"
 
 # Explicit PR_REVIEW_HOST_OVERRIDE_FILE with alternate PR_SHEPHERD_CONFIG_FILE is honored by both crontab and config checks.
 sh_alt_cfg="$sh_home/.config/pr-shepherd/alt-shepherd.env"
-printf 'PR_SHEPHERD_HOME_OVEN_PROBE_CMD=""\n' >"$sh_alt_cfg"
+printf 'PR_SHEPHERD_LARKLANDIA_PROBE_CMD=""\n' >"$sh_alt_cfg"
 chmod 0644 "$sh_alt_cfg"
 sh_override_file="$test_dir/shepherd-health-override.env"
 printf 'PR_SHEPHERD_CONFIG_FILE="%s"\n' "$sh_alt_cfg" >"$sh_override_file"
@@ -994,7 +994,7 @@ SH_CRONTAB="$sh_alt_crontab" PR_REVIEW_HOST_OVERRIDE_FILE="$sh_override_file" \
 assert_contains "$output" 'OK   crontab   pr-review block matches install.sh --role shepherd' "overridden shepherd crontab did not match"
 assert_contains "$output" 'OK   config    alt-shepherd.env exists with mode 600' "overridden shepherd config did not report OK"
 
-# scripts/check-hosts.sh maps explicit shepherd target to SSH host garage-t3 (not in default targets).
+# scripts/check-hosts.sh maps explicit shepherd target to SSH host bot-t3 (not in default targets).
 ssh_log="$test_dir/check-hosts-ssh.log"
 fake_ssh="$test_dir/fake-ssh"
 cat >"$fake_ssh" <<EOF
@@ -1006,9 +1006,9 @@ EOF
 chmod +x "$fake_ssh"
 : >"$ssh_log"
 FAKE_GH_ISSUES="" PR_REVIEW_SSH_BIN="$fake_ssh" bash "$project_dir/scripts/check-hosts.sh" </dev/null >/dev/null
-assert_not_contains "$(<"$ssh_log")" "garage-t3" "shepherd must not be in default check-hosts.sh targets"
+assert_not_contains "$(<"$ssh_log")" "bot-t3" "shepherd must not be in default check-hosts.sh targets"
 : >"$ssh_log"
 FAKE_GH_ISSUES="" PR_REVIEW_SSH_BIN="$fake_ssh" bash "$project_dir/scripts/check-hosts.sh" shepherd </dev/null >/dev/null
-assert_contains "$(<"$ssh_log")" "garage-t3 bash -s -- --role shepherd" "check-hosts.sh shepherd did not route to garage-t3"
+assert_contains "$(<"$ssh_log")" "bot-t3 bash -s -- --role shepherd" "check-hosts.sh shepherd did not route to bot-t3"
 
 printf 'pr_review_health_test.sh: all tests passed\n'

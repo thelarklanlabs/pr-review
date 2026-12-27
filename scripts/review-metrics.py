@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 
-DEFAULT_HOSTS = ("garage-pr-codex", "garage-pr-claude", "garage-pr-gemini")
+DEFAULT_HOSTS = ("bot-pr-codex", "bot-pr-claude", "bot-pr-gemini")
 STATE_DIR = Path.home() / ".local/state/pr-review"
 DELTA_MODES = {"delta-re-review", "same-head-followup"}
 OUTCOMES = ("fixed", "waived", "abandoned", "unresolved")

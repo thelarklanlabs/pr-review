@@ -29,7 +29,7 @@ The cohort contains four accounts: `thelarklan`, `larkbot-codex`, `larkbot-claud
 - `scripts/windows-verify-sandbox.ps1`: Runs allowlisted `controller-*` tests under the unprivileged `pr-shepherd-sandbox` Windows account with zero GitHub writes.
 - `scripts/check-hosts.sh`: Runs `bin/pr-review-health` on each host (Proxmox SSH by default, or WSL) and lists open `[bot-health]` issues.
 - `docs/recreate.md`: Rebuilds the whole system from this repository.
-- `docs/pr-shepherd.md`: Setup and operations runbook for the `shepherd` role on `Garage-Oven` (`CT 102`) and `home-oven`.
+- `docs/pr-shepherd.md`: Setup and operations runbook for the `shepherd` role on `Botlandia` (`CT 102`) and `larklandia`.
 
 ## Install a host role
 
@@ -42,7 +42,7 @@ bash scripts/verify.sh
 bash install.sh --role codex   # or claude, gemini, services
 ```
 
-For the `shepherd` role on `Garage-Oven` (`CT 102`), clone into the role-owned path `~/.local/share/pr-shepherd/repo` and follow [docs/pr-shepherd.md](docs/pr-shepherd.md) instead of `~/projects/repos/pr-review`.
+For the `shepherd` role on `Botlandia` (`CT 102`), clone into the role-owned path `~/.local/share/pr-shepherd/repo` and follow [docs/pr-shepherd.md](docs/pr-shepherd.md) instead of `~/projects/repos/pr-review`.
 
 Cron jobs execute directly from the clone instead of copying binaries to `~/.local/bin`.
 Each bot reviewer runs each minute. Its lock skips a run while the previous review is still going.
@@ -73,13 +73,13 @@ A failed verification leaves the live clone and crontab unchanged.
 
 ## Check host health
 
-`scripts/check-hosts.sh` defaults to SSH (`--transport ssh`) targeting Proxmox hosts `garage-pr-services`, `garage-pr-codex`, `garage-pr-claude`, and `garage-pr-gemini`.
-Pass `shepherd` explicitly (`bash scripts/check-hosts.sh shepherd`) to check `Garage-Oven` (`garage-t3`, `CT 102`).
+`scripts/check-hosts.sh` defaults to SSH (`--transport ssh`) targeting Proxmox hosts `bot-pr-services`, `bot-pr-codex`, `bot-pr-claude`, and `bot-pr-gemini`.
+Pass `shepherd` explicitly (`bash scripts/check-hosts.sh shepherd`) to check `Botlandia` (`bot-t3`, `CT 102`).
 Pass `--transport wsl` (or set `PR_REVIEW_HOST_TRANSPORT=wsl`) to check WSL distributions instead.
 
 ```bash
-bash scripts/check-hosts.sh                                             # SSH: garage-pr-{services,codex,claude,gemini}
-bash scripts/check-hosts.sh shepherd                                    # SSH: garage-t3 (CT 102)
+bash scripts/check-hosts.sh                                             # SSH: bot-pr-{services,codex,claude,gemini}
+bash scripts/check-hosts.sh shepherd                                    # SSH: bot-t3 (CT 102)
 bash scripts/check-hosts.sh --transport wsl codex=other-distro --no-latest
 bash scripts/check-hosts.sh --check-ruleset thelarklanlabs/pr-review:5877283 codex
 ```

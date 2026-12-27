@@ -1,15 +1,15 @@
 # PR Shepherd Setup and Operations
 
-Use this runbook to deploy and operate the `shepherd` host role on `Garage-Oven` (`CT 102`, SSH alias `garage-t3`) and its companion Windows sandbox verifier on `home-oven`.
+Use this runbook to deploy and operate the `shepherd` host role on `Botlandia` (`CT 102`, SSH alias `bot-t3`) and its companion Windows sandbox verifier on `larklandia`.
 
 See [docs/designs/pr-shepherd.md](designs/pr-shepherd.md) for the full design and state contracts.
 
 ## Prerequisites
 
-1. `Garage-Oven` (`CT 102`) running as `thelarklan` with `gh` authenticated as `thelarklan`, the `t3` CLI and `t3code.service` running locally, `git`, `jq`, `flock`, `shellcheck`, `python3`, `nft`, `visudo`, and `sudo`.
-2. `home-oven` (optional, for `controller-*` repos) linked to `Garage-Oven` over T3 Connect, with Python, Git, and WoW AddOns installed.
+1. `Botlandia` (`CT 102`) running as `thelarklan` with `gh` authenticated as `thelarklan`, the `t3` CLI and `t3code.service` running locally, `git`, `jq`, `flock`, `shellcheck`, `python3`, `nft`, `visudo`, and `sudo`.
+2. `larklandia` (optional, for `controller-*` repos) linked to `Botlandia` over T3 Connect, with Python, Git, and WoW AddOns installed.
 
-## 1. Deploy the role-owned clone on `Garage-Oven`
+## 1. Deploy the role-owned clone on `Botlandia`
 
 Keep the `shepherd` checkout outside `~/projects/repos/` so hourly updates never collide with interactive Git work.
 
@@ -20,7 +20,7 @@ cd ~/.local/share/pr-shepherd/repo
 bash scripts/verify.sh
 ```
 
-## 2. Provision the Linux test sandbox on `Garage-Oven`
+## 2. Provision the Linux test sandbox on `Botlandia`
 
 PR Shepherd executes Linux verification commands strictly as `pr-review-sandbox` through `bin/pr-shepherd-verify`.
 
@@ -69,9 +69,9 @@ PR Shepherd executes Linux verification commands strictly as `pr-review-sandbox`
      '
    ```
 
-## 3. Provision the Windows test sandbox on `home-oven` (`controller-*` only)
+## 3. Provision the Windows test sandbox on `larklandia` (`controller-*` only)
 
-Run these commands in an elevated PowerShell session on `home-oven`:
+Run these commands in an elevated PowerShell session on `larklandia`:
 
 1. Create a standard, non-admin local user `pr-shepherd-sandbox` with a random password and verify it is not in `Administrators` or `Backup Operators`.
 2. Apply an explicit inherited Read Deny ACE `(OI)(CI)(R)` for `pr-shepherd-sandbox` on `$env:USERPROFILE`.
@@ -135,9 +135,9 @@ This isolates each pull request in its own provider session so concurrent pull r
    ```
 
    Defaults in `hosts/shepherd.env` use `PR_SHEPHERD_T3_PROJECT="$HOME/projects"`, `PR_SHEPHERD_T3_PROVIDER=antigravity`, `PR_SHEPHERD_T3_MODEL=gemini-4-neon`, and `PR_SHEPHERD_T3_OPTION="thought_level=high"`.
-   Override any of those keys or set `PR_SHEPHERD_HOME_OVEN_PROBE_CMD` (for `controller-*` repos) in `~/.config/pr-shepherd/shepherd.env`.
+   Override any of those keys or set `PR_SHEPHERD_LARKLANDIA_PROBE_CMD` (for `controller-*` repos) in `~/.config/pr-shepherd/shepherd.env`.
 
-3. If upgrading from the legacy shared-thread webhook, disable or delete the `PR Shepherd Webhook` scheduled task in T3 Code once the updated checkout is deployed on `Garage-Oven`.
+3. If upgrading from the legacy shared-thread webhook, disable or delete the `PR Shepherd Webhook` scheduled task in T3 Code once the updated checkout is deployed on `Botlandia`.
 
 ## 5. Verify dry-run, install schedule, and check health
 
@@ -150,7 +150,7 @@ PR_REVIEW_ROLE=shepherd bin/pr-review-update
 bin/pr-review-health --role shepherd
 ```
 
-From a workstation with `garage-t3` in `~/.ssh/config`, verify remotely:
+From a workstation with `bot-t3` in `~/.ssh/config`, verify remotely:
 
 ```bash
 bash scripts/check-hosts.sh shepherd

@@ -4,7 +4,7 @@ Tests the Windows credential-free sandbox isolation boundary for PR Shepherd.
 
 .DESCRIPTION
 Verifies fail-closed behavior when sandbox prerequisites are missing and, with -Live on a provisioned
-home-oven host, executes an isolation probe under pr-shepherd-sandbox proving:
+larklandia host, executes an isolation probe under pr-shepherd-sandbox proving:
   1. Cannot read $env:USERPROFILE\.config\gh\hosts.yml or $env:USERPROFILE\.ssh
   2. Cannot connect to external host 1.1.1.1:443
   3. Can write to its per-run TEMP/TMP directory
@@ -61,11 +61,11 @@ Assert-True ($j3.status -eq "sandbox_error") "expected sandbox_error for missing
 Write-Output "OK   fail-closed missing firewall rule rejected"
 
 if (-not $Live) {
-    Write-Output "test-windows-verify-sandbox.ps1: static fail-closed checks passed (pass -Live on provisioned home-oven for live isolation probe)"
+    Write-Output "test-windows-verify-sandbox.ps1: static fail-closed checks passed (pass -Live on provisioned larklandia for live isolation probe)"
     exit 0
 }
 
-# 4. Live isolation probe under pr-shepherd-sandbox on provisioned home-oven.
+# 4. Live isolation probe under pr-shepherd-sandbox on provisioned larklandia.
 $seedDir = Join-Path $env:TEMP ("pr-shepherd-win-seed-" + [Guid]::NewGuid().ToString("N"))
 try {
     New-Item -ItemType Directory -Path $seedDir -Force | Out-Null
