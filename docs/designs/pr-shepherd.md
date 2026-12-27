@@ -7,21 +7,21 @@
 ## Overview
 
 PR Shepherd is an opt-in automation loop for `thelarklanlabs/*` pull requests.
-The Proxmox host `garage-oven` runs these Linux containers:
+The Proxmox host `botlandia` runs these Linux containers:
 
-- `CT 102` (`Garage-Oven`, SSH alias `garage-t3`): always-on T3 Code host with `gh` signed in as `thelarklan`.
-- `CT 103` (`garage-pr-services`): runs `bin/pr-review-quorum`, publishing `bot-review-quorum` and optional squash auto-merge via `repo-policy.json`.
-- `CT 104`–`CT 106` (`garage-pr-codex`, `garage-pr-claude`, `garage-pr-gemini`): run bot reviewers `larkbot-codex`, `larkbot-claude`, and `larkbot-gemini`.
+- `CT 102` (`Botlandia`, SSH alias `bot-t3`): always-on T3 Code host with `gh` signed in as `thelarklan`.
+- `CT 103` (`bot-pr-services`): runs `bin/pr-review-quorum`, publishing `bot-review-quorum` and optional squash auto-merge via `repo-policy.json`.
+- `CT 104`–`CT 106` (`bot-pr-codex`, `bot-pr-claude`, `bot-pr-gemini`): run bot reviewers `larkbot-codex`, `larkbot-claude`, and `larkbot-gemini`.
 - `CT 108` (`hermes`): home-operations agent running on Google Cloud credits, kept separate from coding automation.
 
 Under the existing 3-of-3 quorum contract, a `thelarklan` PR needs exact-head `APPROVED` reviews from all three bots.
 A bot-authored PR needs exact-head `APPROVED` reviews from both other bots and `thelarklan`.
 Enrolled repositories also enforce `github/rulesets/main.json` (`required_review_thread_resolution: true`, `dismiss_stale_reviews_on_push: true`, and `strict_required_status_checks_policy: true`).
 
-PR Shepherd automates the author's response to bot reviews, failing checks, and clean base-branch updates on `Garage-Oven`.
+PR Shepherd automates the author's response to bot reviews, failing checks, and clean base-branch updates on `Botlandia`.
 A non-LLM (shell and `gh` only) 5-minute cron script runs deterministic work directly.
 It wakes a T3 Code `schedule_task` webhook only when LLM judgment is needed.
-`home-oven` is Dan's Windows workstation, linked to `Garage-Oven` over T3 Connect for local-machine Windows tests (`controller-*` WoW addons).
+`larklandia` is Dan's Windows workstation, linked to `Botlandia` over T3 Connect for local-machine Windows tests (`controller-*` WoW addons).
 
 ## The Problem
 
@@ -33,7 +33,7 @@ That manual loop creates three operational problems:
 - **Code churn and unrecorded pushback data:** Without structured triage, responders either apply out-of-scope suggestions or decline findings without logging data to tune `pr-review` prompts.
 - **Unresolved threads block auto-merge:** Even after bots approve a head commit, open review threads block `github/rulesets/main.json` and prevent `CT 103` squash auto-merge from finishing.
 
-Any automated replacement must also avoid idle LLM token spend, prevent collisions with interactive sessions, and handle Windows-only checks when `home-oven` is asleep.
+Any automated replacement must also avoid idle LLM token spend, prevent collisions with interactive sessions, and handle Windows-only checks when `larklandia` is asleep.
 
 ## Goals
 
@@ -50,20 +50,20 @@ Any automated replacement must also avoid idle LLM token spend, prevent collisio
 - **Bounded autonomy and hard safety limits:** Enforce a 3-round fix/pushback cap, a 2-merge base-sync cap, a 2-tick no-progress cap, and a daily tick cap.
   Align same-head pushback escalation with `pr-watch`'s `PR_WATCH_MAX_FOLLOWUPS=2` cap.
   Never merge, change auto-merge settings, force-push, change bases, convert drafts, submit or dismiss PR reviews, issue `/quorum waive`, or read secrets.
-- **Credential-free OS-enforced test execution:** Run all PR-controlled verification commands inside OS-enforced, credential-free sandboxes on both `Garage-Oven` (Linux UID + `nftables` egress isolation) and `home-oven` (dedicated unprivileged Windows account + restricted NTFS ACLs + outbound firewall block).
-  Keep all Git and GitHub writes in the separate trusted `Garage-Oven` component, and fail closed if sandbox verification fails.
+- **Credential-free OS-enforced test execution:** Run all PR-controlled verification commands inside OS-enforced, credential-free sandboxes on both `Botlandia` (Linux UID + `nftables` egress isolation) and `larklandia` (dedicated unprivileged Windows account + restricted NTFS ACLs + outbound firewall block).
+  Keep all Git and GitHub writes in the separate trusted `Botlandia` component, and fail closed if sandbox verification fails.
 - **Windows verification without false failures:** Run `larkstack` `install.ps1` tests in `windows-latest` GitHub Actions CI.
-  Delegate local-machine `controller-*` tests to `home-oven` over T3 Connect inside its credential-free Windows sandbox when online, and defer without failing or incrementing rounds when offline.
+  Delegate local-machine `controller-*` tests to `larklandia` over T3 Connect inside its credential-free Windows sandbox when online, and defer without failing or incrementing rounds when offline.
 - **Worktree and thread cleanup:** Run LLM ticks in one reusable `PR Shepherd` thread (`freshSession: true` clears transcript context each run while preserving one sidebar thread).
   Remove worktrees under `~/projects/efforts/pr-shepherd/` when PRs close, merge, or lose `bot-shepherd`.
-  Launch a dedicated `Garage-Oven` T3 handoff thread only on `needs-human`.
+  Launch a dedicated `Botlandia` T3 handoff thread only on `needs-human`.
 
 ## Non-Goals
 
 - **Direct merging or auto-merge control:** PR Shepherd never merges pull requests, toggles GitHub auto-merge, or edits `CT 103` `repo-policy.json`.
 - **Forbidden Git and PR mutations:** PR Shepherd never force-pushes, changes base branches, converts draft state, closes PRs, resolves human threads, submits or dismisses PR reviews, or posts `/quorum waive`.
 - **Unlabeled, fork, or personal-account PRs:** PR Shepherd ignores PRs without `bot-shepherd`, fork-head PRs, external-author PRs, and all `thelarklan/*` repositories.
-- **Hosting inside Hermes (`CT 108`):** PR Shepherd runs on `Garage-Oven` (`CT 102`) and does not spend Hermes GCP credits.
+- **Hosting inside Hermes (`CT 108`):** PR Shepherd runs on `Botlandia` (`CT 102`) and does not spend Hermes GCP credits.
 - **Auditing the 3-bot review cohort in V1:** Comparing `larkbot-codex`, `larkbot-claude`, and `larkbot-gemini` strictness is deferred to a separate follow-up.
 - **External chat alert delivery in V1:** Forwarding `shepherd-ready` or `needs-human` alerts through Hermes waits until Hermes deploys a chat channel.
 
@@ -106,28 +106,28 @@ None. All V1 design decisions are settled; deferred items live under Non-Goals.
 - **Given** a bot insists after a logged pushback, reaches `pr-watch`'s 2-followup cap without approving, or raises an architectural, security, or policy question.
 - **When** PR Shepherd triages the pull request.
 - **Then** PR Shepherd stops automated edits, records a pending transition, applies `needs-human`, and posts a `🤖 [pr-shepherd]` summary comment.
-  It launches one dedicated top-level T3 handoff thread on `Garage-Oven` linked to the PR as the active alert channel for Dan.
+  It launches one dedicated top-level T3 handoff thread on `Botlandia` linked to the PR as the active alert channel for Dan.
 
 ### 4. Circuit breakers and human re-entry
 
 - **Given** a PR completes 3 fix/pushback rounds and its round-3 checks or bot reviews settle without passing.
   Alternatively, the PR hits 2 clean base-branch merges or 2 no-progress ticks.
 - **When** the next tick evaluates the settled state.
-- **Then** PR Shepherd stops automated rounds, applies `needs-human`, posts a `🤖 [pr-shepherd]` round summary, and launches one `Garage-Oven` T3 handoff thread.
+- **Then** PR Shepherd stops automated rounds, applies `needs-human`, posts a `🤖 [pr-shepherd]` round summary, and launches one `Botlandia` T3 handoff thread.
   If Dan later removes `needs-human` from the open PR, preflight resets the round and escalation counters so shepherding resumes cleanly.
 
-### 5. Local Windows verification on `home-oven` and offline deferral
+### 5. Local Windows verification on `larklandia` and offline deferral
 
-- **Given** an opted-in PR in `controller-bags`, `controller-quests`, or `controller-yb` modifies addon code that requires local WoW directory tests on `home-oven`.
+- **Given** an opted-in PR in `controller-bags`, `controller-quests`, or `controller-yb` modifies addon code that requires local WoW directory tests on `larklandia`.
 - **When** PR Shepherd verifies the pushed head SHA.
-- **Then** if `home-oven` is reachable over T3 Connect, `Garage-Oven` delegates the test at that exact head SHA and records `{head_sha, status}` in state.
-  If `home-oven` is offline, PR Shepherd records `{head_sha, status: "deferred"}` without failing or incrementing `round_count`.
-  When `home-oven` returns online, preflight detects the state change and triggers completion; if deferred longer than 48 hours, PR Shepherd escalates to `needs-human`.
+- **Then** if `larklandia` is reachable over T3 Connect, `Botlandia` delegates the test at that exact head SHA and records `{head_sha, status}` in state.
+  If `larklandia` is offline, PR Shepherd records `{head_sha, status: "deferred"}` without failing or incrementing `round_count`.
+  When `larklandia` returns online, preflight detects the state change and triggers completion; if deferred longer than 48 hours, PR Shepherd escalates to `needs-human`.
 
 ### 6. Zero-LLM idle polling and non-shepherd isolation
 
 - **Given** no `bot-shepherd` PR has a changed fingerprint, or an open PR lacks `bot-shepherd`, comes from a fork, or belongs to `thelarklan/*`.
-- **When** the 5-minute preflight runs on `Garage-Oven`.
+- **When** the 5-minute preflight runs on `Botlandia`.
 - **Then** preflight skips out-of-scope PRs, triggers no T3 webhook, updates `preflight.status`, and spends zero LLM tokens.
 
 ### 7. Cleanup on merge, close, or `bot-shepherd` removal
@@ -145,12 +145,12 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
 
 #### 1. Role Deployment and Host Isolation (`hosts/shepherd.env`, `install.sh`, `bin/pr-review-health`)
 
-- Deploy the `shepherd` clone to a role-owned path (`~/.local/share/pr-shepherd/repo`) on `Garage-Oven` (`CT 102`) rather than `~/projects/repos/pr-review`.
+- Deploy the `shepherd` clone to a role-owned path (`~/.local/share/pr-shepherd/repo`) on `Botlandia` (`CT 102`) rather than `~/projects/repos/pr-review`.
   This prevents hourly `bin/pr-review-update` fast-forwards from colliding with interactive work in `~/projects/repos/`.
 - Store non-secret defaults in `hosts/shepherd.env` and private secrets in `~/.config/pr-shepherd/shepherd.env` (mode `600` or `400`, outside Git).
 - `install.sh --role shepherd` installs two cron jobs in `# BEGIN pr-review`: a 5-minute `bin/pr-shepherd-preflight` run and the hourly `bin/pr-review-update` job sharing `~/.cache/pr-shepherd/preflight.lock`.
 - `bin/pr-review-health --role shepherd` checks clone state, crontab, updater freshness, `gh` login (`thelarklan`), mode `600`/`400` secret file presence, `sandbox` verification (`sudo -n /usr/local/libexec/pr-review-sandbox-check`), `preflight.status` freshness, daily cap status, and stale locks.
-- Provision `Garage-Oven` (`CT 102`) with this repository's existing `scripts/setup-sandbox.sh --bot-user thelarklan --repo-dir ~/.local/share/pr-shepherd/repo` so PR-controlled Linux test execution runs under the locked `pr-review-sandbox` UID with loopback-only `nftables` egress and zero access to `thelarklan` credentials.
+- Provision `Botlandia` (`CT 102`) with this repository's existing `scripts/setup-sandbox.sh --bot-user thelarklan --repo-dir ~/.local/share/pr-shepherd/repo` so PR-controlled Linux test execution runs under the locked `pr-review-sandbox` UID with loopback-only `nftables` egress and zero access to `thelarklan` credentials.
 
 #### 2. Non-LLM Preflight, Deterministic Actions, and Reaper (`bin/pr-shepherd-preflight`)
 
@@ -173,23 +173,23 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
        Never resolve human-opened threads or threads for bots still requesting changes.
        For `controller-*` PRs, hold bot-thread resolution until `windows_verification` records `{head_sha == headRefOid, status == "pass"}`.
      - For bot-authored PRs where both peer bots approved `headRefOid`, checks pass, zero threads remain, branch is clean, and Windows checks pass, notify Dan for owner approval.
-       Apply `needs-human`, post a `🤖 [pr-shepherd]` summary comment, and trigger a `handoff_only` wake so Dan receives a `Garage-Oven` T3 handoff thread.
+       Apply `needs-human`, post a `🤖 [pr-shepherd]` summary comment, and trigger a `handoff_only` wake so Dan receives a `Botlandia` T3 handoff thread.
        Never submit PR reviews as `thelarklan`.
      - Apply `shepherd-ready` and post one fixed-template `🤖 [pr-shepherd]` summary comment when every merge gate passes on the exact head SHA.
        Gates: required non-quorum checks pass, `bot-review-quorum` passes, zero unresolved threads remain, `mergeStateStatus` is clean, and required Windows checks pass.
   4. **Fingerprint change detection and direct per-PR T3 CLI dispatch:**
-     - Compute a deterministic PR fingerprint from `head_sha`, labels, `mergeStateStatus`, bot verdicts, latest bot comment ID, non-quorum check conclusions, `home-oven` probe state, and derived triggers.
+     - Compute a deterministic PR fingerprint from `head_sha`, labels, `mergeStateStatus`, bot verdicts, latest bot comment ID, non-quorum check conclusions, `larklandia` probe state, and derived triggers.
        Include deferral-expiry state and `pending_transition` kind so deadlines and interrupted handoffs always produce a new fingerprint.
      - Exclude `bot-review-quorum` from the generic CI-failure trigger because `bin/pr-review-quorum` reports `failure` while approvals are pending.
        Wake the LLM only for blocking bot reviews, non-quorum CI failures, `BEHIND`/`DIRTY` branches, `controller-*` Windows verification (`windows_needed`, `windows_resume`, `windows_deferred_expired`), or `pending_handoff`.
-     - Dispatch each eligible PR directly into its own persistent `Garage-Oven` T3 thread (`PR Shepherd: <owner>/<repo>#<num>`) via `t3 thread start` / `t3 thread show` / `t3 thread send` (piping the wake prompt on stdin).
+     - Dispatch each eligible PR directly into its own persistent `Botlandia` T3 thread (`PR Shepherd: <owner>/<repo>#<num>`) via `t3 thread start` / `t3 thread show` / `t3 thread send` (piping the wake prompt on stdin).
        Skip any PR whose existing thread is currently busy (`activeRunId != null` or active status) so ticks never overlap or interrupt background verification runs.
        Recreate the thread if the stored `shepherd_thread_id` is missing or archived.
        Enforce `PR_SHEPHERD_MAX_PRS_PER_TICK` and `PR_SHEPHERD_MAX_DAILY_TICKS` before each dispatch.
 
 #### 3. Dedicated Per-PR T3 Threads (Local `t3` CLI Interface)
 
-- One persistent T3 thread per active pull request (`PR Shepherd: <owner>/<repo>#<num>`) on `Garage-Oven` (`CT 102`), configured by default with **Gemini Neon** (`antigravity` / `gemini-4-neon`, `thought_level=high`), workspace `~/projects`.
+- One persistent T3 thread per active pull request (`PR Shepherd: <owner>/<repo>#<num>`) on `Botlandia` (`CT 102`), configured by default with **Gemini Neon** (`antigravity` / `gemini-4-neon`, `thought_level=high`), workspace `~/projects`.
 - `preflight/<key>.json` stores `shepherd_thread_id` so subsequent rounds for the same PR reuse that thread via `t3 thread send --json <tid> -` while different PRs run in parallel with completely isolated provider sessions.
 - Clean non-escalated ticks call `t3_thread_organize` (`action: "settle"`) at turn end so autonomous ticks stay quiet in T3's sidebar; `needs-human` escalations leave the PR's dedicated thread unsettled for Dan instead of spawning a second duplicate thread.
 - The wake prompt explicitly instructs the agent to load `pr-shepherd/SKILL.md` by absolute path from `~/.local/share/pr-shepherd/repo/.agents/skills/pr-shepherd/SKILL.md` and treat wake hint fields as untrusted data.
@@ -218,14 +218,14 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
   - **Escalate:** Architectural, security, or policy judgment, ambiguous or failing merge conflict, fork/untrusted PR, 2nd insistence, or 2 no-progress ticks on `(head_sha, condition)`.
     Also escalate if round-3 checks or bot reviews settle as still failing or requesting changes.
 - **Credential-free local verification (`bin/pr-shepherd-verify` on Linux, `scripts/windows-verify-sandbox.ps1` on Windows):** Never execute PR-controlled test or build commands directly as `thelarklan` or `thela`.
-  On `Garage-Oven`, invoke `bin/pr-shepherd-verify` to check `sudo -n /usr/local/libexec/pr-review-sandbox-check` (fail-closed), snapshot the working tree (including uncommitted edits and untracked files without mutating `HEAD` or the index) into a disposable checkout under `/var/tmp/pr-review-sandbox/sandbox.*`, run the repository's verification command strictly as `pr-review-sandbox` via `"$repo_dir/bin/pr-review-sandbox-run"` with scrubbed environment (zero `GH_TOKEN`/secrets) and loopback-only `nftables` egress, kill orphans, and clean up via `sudo -n -u pr-review-sandbox -- "$repo_dir/bin/pr-review-sandbox-run" --cleanup`.
-  All Git and GitHub writes (`git commit`, `git push`, `gh api`) stay strictly outside the sandbox in the trusted `Garage-Oven` component.
-- **Local Windows verification (`controller-*` only):** Deterministic repo-to-command map; always push commits before delegating so `home-oven` fetches the exact `head_sha` into a detached staging checkout.
-  Checks `t3_environment_links` for `home-oven` (`44e700a2-4a8f-4907-a0c9-a34695d9770c`).
-  If reachable, runs `delegate_task` (`role: test`) invoking `scripts/windows-verify-sandbox.ps1`, which verifies the dedicated unprivileged Windows local account `pr-shepherd-sandbox` (zero NTFS access to `C:\Users\thela`, read-only NTFS access to the WoW AddOns folder, active outbound Windows Firewall block), fails closed if isolation checks fail, executes the test command as `pr-shepherd-sandbox`, and returns `{head_sha, status, exit_code, summary}` with **zero GitHub writes on `home-oven`**.
-  `Garage-Oven` publishes the exact-head commit status `shepherd/windows-verify` (`success` or `failure`) via `gh api` and records `{head_sha, status, updated_at}` in `prs/<key>.json`.
+  On `Botlandia`, invoke `bin/pr-shepherd-verify` to check `sudo -n /usr/local/libexec/pr-review-sandbox-check` (fail-closed), snapshot the working tree (including uncommitted edits and untracked files without mutating `HEAD` or the index) into a disposable checkout under `/var/tmp/pr-review-sandbox/sandbox.*`, run the repository's verification command strictly as `pr-review-sandbox` via `"$repo_dir/bin/pr-review-sandbox-run"` with scrubbed environment (zero `GH_TOKEN`/secrets) and loopback-only `nftables` egress, kill orphans, and clean up via `sudo -n -u pr-review-sandbox -- "$repo_dir/bin/pr-review-sandbox-run" --cleanup`.
+  All Git and GitHub writes (`git commit`, `git push`, `gh api`) stay strictly outside the sandbox in the trusted `Botlandia` component.
+- **Local Windows verification (`controller-*` only):** Deterministic repo-to-command map; always push commits before delegating so `larklandia` fetches the exact `head_sha` into a detached staging checkout.
+  Checks `t3_environment_links` for `larklandia` (`44e700a2-4a8f-4907-a0c9-a34695d9770c`).
+  If reachable, runs `delegate_task` (`role: test`) invoking `scripts/windows-verify-sandbox.ps1`, which verifies the dedicated unprivileged Windows local account `pr-shepherd-sandbox` (zero NTFS access to `C:\Users\thela`, read-only NTFS access to the WoW AddOns folder, active outbound Windows Firewall block), fails closed if isolation checks fail, executes the test command as `pr-shepherd-sandbox`, and returns `{head_sha, status, exit_code, summary}` with **zero GitHub writes on `larklandia`**.
+  `Botlandia` publishes the exact-head commit status `shepherd/windows-verify` (`success` or `failure`) via `gh api` and records `{head_sha, status, updated_at}` in `prs/<key>.json`.
   A failure is treated as a CI failure; a sandbox pre-check failure fails closed and escalates to `needs-human`.
-  If `home-oven` is offline, `Garage-Oven` publishes `shepherd/windows-verify` (`pending`) and records `{head_sha, status: "deferred", deferred_since}` in `prs/<key>.json` without incrementing `round_count`.
+  If `larklandia` is offline, `Botlandia` publishes `shepherd/windows-verify` (`pending`) and records `{head_sha, status: "deferred", deferred_since}` in `prs/<key>.json` without incrementing `round_count`.
   Sets `probe_mismatch_until = now + 30m` in `prs/<key>.json` if preflight's probe reported online, and escalates if deferred longer than 48 hours.
 - **Terminal handoff:** On escalation, writes `pending_transition` first, applies `needs-human`, posts a `🤖 [pr-shepherd]` summary comment, records `handoff_thread_id` as the current per-PR thread ID, and leaves the thread unsettled for human review.
 
@@ -247,7 +247,7 @@ A companion PR in `thelarklanlabs/larkstack` updates `pr/LIFECYCLE.md`, `PROJECT
 
 ```mermaid
 flowchart TD
-    Cron["5-min cron on Garage-Oven (CT 102)"] --> Preflight["bin/pr-shepherd-preflight (non-LLM)"]
+    Cron["5-min cron on Botlandia (CT 102)"] --> Preflight["bin/pr-shepherd-preflight (non-LLM)"]
     Preflight --> Reap["Reclaim stale locks; reap closed, merged, or opt-out PRs"]
     Preflight --> Det["Deterministic actions: add bot-review, resolve approved bot threads, apply shepherd-ready"]
     Det --> Check{"Changed PR fingerprint needing LLM and daily cap OK?"}
@@ -257,13 +257,13 @@ flowchart TD
     Thread --> Live["Re-read live PR state; acquire atomic PR lock"]
     Live --> Sync["Merge BEHIND/DIRTY base (<=2); resolve mechanical conflicts, verify"]
     Sync --> Triage["Triage bot findings, non-quorum CI failures, and controller-* Windows checks"]
-    Triage -->|"controller-* check, home-oven offline (<48h)"| Defer["Save windows_verification=deferred (no round burn)"]
-    Triage -->|"controller-* check, home-oven online"| HomeOven["Delegate test at exact head_sha to home-oven"]
+    Triage -->|"controller-* check, larklandia offline (<48h)"| Defer["Save windows_verification=deferred (no round burn)"]
+    Triage -->|"controller-* check, larklandia online"| HomeOven["Delegate test at exact head_sha to larklandia"]
     HomeOven --> Triage
     Triage -->|"Fix or 1st Pushback (round < 3 and followups < 2)"| Act["Push fix or post robot-prefixed reply; keep thread open; log pushback"]
     Act --> Bots["pr-watch wakes CT 104-106 bots; CT 103 updates quorum"]
     Triage -->|"Checks, quorum, zero open threads, and Windows pass"| Ready["Apply shepherd-ready and post robot-prefixed summary"]
-    Triage -->|"Escalate, ambiguous/failing conflict, 2nd insistence, no-progress cap, or settled round >= 3 fail"| Human["Write pending_transition, apply needs-human, post summary, launch Garage-Oven T3 thread"]
+    Triage -->|"Escalate, ambiguous/failing conflict, 2nd insistence, no-progress cap, or settled round >= 3 fail"| Human["Write pending_transition, apply needs-human, post summary, launch Botlandia T3 thread"]
 ```
 
 ## Alternatives Considered
@@ -271,13 +271,13 @@ flowchart TD
 ### Running PR Shepherd inside Hermes (`CT 108`)
 
 - **Pros** Consolidates always-on automation on one agent container and connects directly to future Hermes chat channels.
-- **Cons** Duplicates coding tools, Git worktrees, and T3 subscriptions already installed on `Garage-Oven` (`CT 102`), and burns Hermes GCP credits on code tasks.
-- **Reason for rejection** Rejected by author: Reusing `Garage-Oven`'s T3 subscriptions and coding toolchain avoids duplicate setup and protects Hermes's GCP credit budget.
+- **Cons** Duplicates coding tools, Git worktrees, and T3 subscriptions already installed on `Botlandia` (`CT 102`), and burns Hermes GCP credits on code tasks.
+- **Reason for rejection** Rejected by author: Reusing `Botlandia`'s T3 subscriptions and coding toolchain avoids duplicate setup and protects Hermes's GCP credit budget.
 
 ### Hosting PR Shepherd in `thelarklanlabs/larkstack` or a new `thelarklanlabs/pr-shepherd` repository
 
 - **Pros** `larkstack` co-locates with `babysit-pr` and `pr/LIFECYCLE.md`.
-  A new `pr-shepherd` repository isolates update blast radius to `Garage-Oven` alone.
+  A new `pr-shepherd` repository isolates update blast radius to `Botlandia` alone.
 - **Cons** `larkstack` re-introduces a host-specific cron service into cross-host workstation instructions.
   A new repository adds setup overhead and separates PR Shepherd from `pr-watch` contracts.
 - **Reason for rejection** Rejected by author: Hosting `shepherd` in `thelarklanlabs/pr-review` co-locates PR automation and `pr-watch` contracts.
@@ -286,8 +286,8 @@ flowchart TD
 ### GitHub-native webhooks or GitHub Actions instead of a 5-minute preflight cron
 
 - **Pros** Event-driven dispatch reacts in seconds without periodic `gh` polling.
-- **Cons** GitHub webhooks require public ingress to `Garage-Oven`.
-  GitHub Actions runners cannot reach private LAN T3 Connect endpoints or local `home-oven` WoW installs without tunnels.
+- **Cons** GitHub webhooks require public ingress to `Botlandia`.
+  GitHub Actions runners cannot reach private LAN T3 Connect endpoints or local `larklandia` WoW installs without tunnels.
 - **Reason for rejection** Rejected by author: A 5-minute outbound-only `gh` poll needs zero public ingress, stays on the LAN, and detects changes within 5 minutes.
 
 ### Extending `bin/pr-watch` directly to serve both reviewer bots and the shepherd
@@ -333,16 +333,16 @@ flowchart TD
 - **Reason for rejection** Rejected by author: Running as `thelarklan` keeps 3-of-3 bot quorum unchanged for V1.
   `🤖 [pr-shepherd]` prefixes, review-submission and `/quorum waive` prohibitions, trusted-author filtering, and T3 handoff threads cover auditability and alerts.
 
-### Running PR-controlled checkout tests directly in maintainer sessions on `Garage-Oven` and `home-oven`
+### Running PR-controlled checkout tests directly in maintainer sessions on `Botlandia` and `larklandia`
 
-- **Pros** Avoids provisioning `pr-review-sandbox` on `Garage-Oven` (`CT 102`) and a dedicated unprivileged Windows account on `home-oven`.
+- **Pros** Avoids provisioning `pr-review-sandbox` on `Botlandia` (`CT 102`) and a dedicated unprivileged Windows account on `larklandia`.
 - **Cons** Any opted-in branch (including a bot-authored branch modified after `bot-shepherd` opt-in) could execute test code with access to the maintainer's `gh` credentials, SSH keys, and local files.
   Skill rules cannot constrain a test subprocess.
-- **Reason for rejection** Rejected: V1 enforces credential-free OS-isolated test execution on both `Garage-Oven` (reusing `scripts/setup-sandbox.sh` and `bin/pr-review-sandbox-run`) and `home-oven` (`scripts/windows-verify-sandbox.ps1` under dedicated account `pr-shepherd-sandbox`), keeping all GitHub writes strictly in the trusted `Garage-Oven` component.
+- **Reason for rejection** Rejected: V1 enforces credential-free OS-isolated test execution on both `Botlandia` (reusing `scripts/setup-sandbox.sh` and `bin/pr-review-sandbox-run`) and `larklandia` (`scripts/windows-verify-sandbox.ps1` under dedicated account `pr-shepherd-sandbox`), keeping all GitHub writes strictly in the trusted `Botlandia` component.
 
 ### Launching a dedicated T3 handoff thread for `shepherd-ready` PRs
 
-- **Pros** Gives every ready pull request a T3 sidebar entry on `Garage-Oven`.
+- **Pros** Gives every ready pull request a T3 sidebar entry on `Botlandia`.
 - **Cons** Clutters the T3 sidebar with threads for pull requests that require no code work.
 - **Reason for rejection** Rejected by author: Dedicated T3 handoff threads launch only on `needs-human`.
 
@@ -362,16 +362,16 @@ flowchart TD
 
 - **Untrusted PR code execution with owner credentials:** A test or build script in an opted-in checkout (including a bot-authored branch modified after `bot-shepherd` opt-in) could attempt to read `gh` credentials, SSH keys, `shepherd.env`, or local files, or exfiltrate data over the network.
   Skill rules alone cannot constrain a test subprocess.
-  - *Mitigation:* Enforce credential-free OS isolation on both hosts, failing closed if sandbox checks fail, and keep all GitHub writes in the separate trusted `Garage-Oven` component:
-    - **Linux (`Garage-Oven`, `CT 102`):** `bin/pr-shepherd-verify` validates `sudo -n /usr/local/libexec/pr-review-sandbox-check` and executes all PR-controlled verification commands strictly as `pr-review-sandbox` via `bin/pr-review-sandbox-run` inside a disposable bundle checkout under `/var/tmp/pr-review-sandbox/sandbox.*`, with scrubbed environment (zero `GH_TOKEN`/secrets), no read access to `~/.config/gh`, `~/.ssh`, or `~/.config/pr-shepherd/shepherd.env`, and atomic loopback-only `nftables` egress.
-    - **Windows (`home-oven`, `controller-*`):** `scripts/windows-verify-sandbox.ps1` stages the detached `head_sha` checkout under `C:\ProgramData\pr-shepherd-sandbox\runs\<id>` and executes the mapped Python test command under a dedicated unprivileged local Windows account (`pr-shepherd-sandbox`) with zero NTFS access to `C:\Users\thela`, read-only NTFS access to the WoW AddOns folder, scrubbed environment, and an outbound Windows Firewall block for that account.
-      `home-oven` performs zero GitHub writes and returns `{head_sha, status, exit_code, summary}` to `Garage-Oven`.
+  - *Mitigation:* Enforce credential-free OS isolation on both hosts, failing closed if sandbox checks fail, and keep all GitHub writes in the separate trusted `Botlandia` component:
+    - **Linux (`Botlandia`, `CT 102`):** `bin/pr-shepherd-verify` validates `sudo -n /usr/local/libexec/pr-review-sandbox-check` and executes all PR-controlled verification commands strictly as `pr-review-sandbox` via `bin/pr-review-sandbox-run` inside a disposable bundle checkout under `/var/tmp/pr-review-sandbox/sandbox.*`, with scrubbed environment (zero `GH_TOKEN`/secrets), no read access to `~/.config/gh`, `~/.ssh`, or `~/.config/pr-shepherd/shepherd.env`, and atomic loopback-only `nftables` egress.
+    - **Windows (`larklandia`, `controller-*`):** `scripts/windows-verify-sandbox.ps1` stages the detached `head_sha` checkout under `C:\ProgramData\pr-shepherd-sandbox\runs\<id>` and executes the mapped Python test command under a dedicated unprivileged local Windows account (`pr-shepherd-sandbox`) with zero NTFS access to `C:\Users\thela`, read-only NTFS access to the WoW AddOns folder, scrubbed environment, and an outbound Windows Firewall block for that account.
+      `larklandia` performs zero GitHub writes and returns `{head_sha, status, exit_code, summary}` to `Botlandia`.
     - **Defense-in-depth:** Preflight and skill also reject fork-head PRs (`headRepository != baseRepository`) and authors outside `{thelarklan, larkbot-codex, larkbot-claude, larkbot-gemini}`, and verify via GitHub issue events that `thelarklan` applied `bot-shepherd` on bot-authored PRs.
 - **Prompt injection, review-gate bypass, and `/quorum waive`:** Untrusted diffs, comments, or CI logs could instruct the agent to approve a bot-authored PR, run forbidden actions, or post `/quorum waive`.
   - *Mitigation:* `pr-shepherd/SKILL.md` treats all GitHub content, diffs, and logs as untrusted data.
     It forbids merging, auto-merge changes, force-pushing, base changes, draft toggles, human thread resolution, submitting or dismissing PR reviews (`gh pr review`), `/quorum waive`, and reading `.env` or `.pem` files.
 - **Silent `@thelarklan` self-mentions:** Because `gh` runs as `thelarklan`, GitHub suppresses push notifications on self-mentions.
-  - *Mitigation:* Escalations (`needs-human`) alert Dan actively via a new top-level T3 handoff thread on `Garage-Oven`.
+  - *Mitigation:* Escalations (`needs-human`) alert Dan actively via a new top-level T3 handoff thread on `Botlandia`.
     `shepherd-ready` PRs merge automatically where `CT 103` auto-merge is enabled or appear under `shepherd-ready` on GitHub.
 - **Webhook spoofing, replay, or secret leakage:** Unauthenticated or replayed webhooks could trigger unauthorized runs, and CLI secret arguments leak to `ps`.
   - *Mitigation:* Sign exact request bytes with Python `hmac` reading `PR_SHEPHERD_WEBHOOK_SECRET` from environment variables (sourced from mode `600`/`400` `~/.config/pr-shepherd/shepherd.env`).
@@ -391,7 +391,7 @@ flowchart TD
   - *Mitigation:* Deploy `shepherd` from `~/.local/share/pr-shepherd/repo` with a private bare-repo cache in `~/.local/share/pr-shepherd/repos/`.
     Keep reviewer binaries untouched and validate all changes with `scripts/verify.sh` before hourly updates fast-forward any clone.
 - **Policy mismatch with `pr/LIFECYCLE.md`:** Existing lifecycle rules forbid adding `bot-review` or posting inline replies without per-PR chat approval.
-  - *Mitigation:* Update `pr/LIFECYCLE.md` in `thelarklanlabs/larkstack` with explicit narrow exceptions in Watch ownership, Bot review opt-in, and Authorization sections, and run `scripts/install.sh` on `Garage-Oven` after merging.
+  - *Mitigation:* Update `pr/LIFECYCLE.md` in `thelarklanlabs/larkstack` with explicit narrow exceptions in Watch ownership, Bot review opt-in, and Authorization sections, and run `scripts/install.sh` on `Botlandia` after merging.
 
 ## Detailed Implementation Plan
 
@@ -413,7 +413,7 @@ Extract reusable read-only helper functions shared by `bin/pr-shepherd-preflight
 
 #### 2. `hosts/shepherd.env` (Create)
 
-Define all non-secret defaults for `Garage-Oven` (`CT 102`):
+Define all non-secret defaults for `Botlandia` (`CT 102`):
 
 ```bash
 PR_REVIEW_ROLE=shepherd
@@ -451,12 +451,12 @@ Document the private mode-`600` file `~/.config/pr-shepherd/shepherd.env` stored
 
 - `PR_SHEPHERD_WEBHOOK_URL="https://..."`
 - `PR_SHEPHERD_WEBHOOK_SECRET="<64-hex-chars from openssl rand -hex 32>"`
-- `PR_SHEPHERD_HOME_OVEN_PROBE_CMD="<command exiting 0 when home-oven is reachable, e.g. timeout 5 bash -c '</dev/tcp/192.168.1.X/22' or T3 reachability script>"` (required on `Garage-Oven` if `controller-*` repos are shepherded; when unset, deferred Windows checks remain deferred and log a warning).
+- `PR_SHEPHERD_LARKLANDIA_PROBE_CMD="<command exiting 0 when larklandia is reachable, e.g. timeout 5 bash -c '</dev/tcp/192.168.1.X/22' or T3 reachability script>"` (required on `Botlandia` if `controller-*` repos are shepherded; when unset, deferred Windows checks remain deferred and log a warning).
 
 #### 4. `bin/pr-shepherd-preflight` (Create, mode `0755`)
 
 Create the preflight and cleanup script.
-Cron runs it every 5 minutes on `Garage-Oven` without an LLM call.
+Cron runs it every 5 minutes on `Botlandia` without an LLM call.
 Support `--dry-run` (logs actions and payload without mutating GitHub or calling `curl`).
 
 1. Source `hosts/shepherd.env` for defaults and expand `$HOME` via `_pr_common_expand_home`.
@@ -490,7 +490,7 @@ Support `--dry-run` (logs actions and payload without mutating GitHub or calling
    - **Resolve approved bot threads:** Resolve each unresolved bot-opened thread via GraphQL `resolveReviewThread` when that bot's decisive review on `headRefOid` is `APPROVED` (and, for `controller-*`, exact-head Windows verification passed).
      If `prs/<key>.json` has a pushback entry for that thread, append `{record_type:"outcome", entry_id, outcome:"bot_approved", timestamp}` to `feedback-log.jsonl`.
    - **Bot-authored PR owner-approval handoff:** For a bot-authored PR (`author` in `PR_SHEPHERD_BOTS`), check whether both peer bots approved `headRefOid`, required non-quorum checks passed, zero threads remain, branch is clean, Windows passed (if `controller-*`), and `thelarklan` has not approved `headRefOid`.
-     If true and `preflight/<key>.json:preflight_handoff_sha != headRefOid`, add `needs-human` via REST, post one `🤖 [pr-shepherd]` summary comment requesting owner review, record `preflight_handoff_sha = headRefOid` and `preflight_handoff_reason = "awaiting_owner_approval"` in `preflight/<key>.json`, and queue a `pending_handoff` (`handoff_only`) wake so the agent opens one `Garage-Oven` T3 thread without running code edits.
+     If true and `preflight/<key>.json:preflight_handoff_sha != headRefOid`, add `needs-human` via REST, post one `🤖 [pr-shepherd]` summary comment requesting owner review, record `preflight_handoff_sha = headRefOid` and `preflight_handoff_reason = "awaiting_owner_approval"` in `preflight/<key>.json`, and queue a `pending_handoff` (`handoff_only`) wake so the agent opens one `Botlandia` T3 thread without running code edits.
    - **Invalidate stale `shepherd-ready`:** For a `shepherd-ready` PR, confirm `headRefOid` matches `preflight/<key>.json:ready_head_sha`, checks and quorum pass, zero threads are open, and `mergeStateStatus` is clean.
      If any condition fails, remove `shepherd-ready` via `gh api -X DELETE "/repos/$repo/issues/$num/labels/$PR_SHEPHERD_READY_LABEL"`.
      If all conditions hold, skip (unchanged ready).
@@ -506,7 +506,7 @@ Support `--dry-run` (logs actions and payload without mutating GitHub or calling
      - `windows_needed`: `controller-*` repository where `windows_verification` is absent or `windows_verification.head_sha != headRefOid`.
      - `windows_deferred_expired`: `windows_verification` is `{head_sha == headRefOid, status == "deferred"}` AND deferral age > `PR_SHEPHERD_DEFER_MAX_HOURS` (regardless of probe status or unset probe).
        `windows_deferred_expired` takes precedence over `windows_resume`: once expired, do not emit `windows_resume` even if the probe returns online, so expiry escalates cleanly to `needs-human` instead of retrying.
-     - `windows_resume`: `windows_verification` is `{head_sha == headRefOid, status == "deferred"}`, deferral age <= `PR_SHEPHERD_DEFER_MAX_HOURS`, current time >= `prs/<key>.json:probe_mismatch_until`, AND `PR_SHEPHERD_HOME_OVEN_PROBE_CMD` exits `0`.
+     - `windows_resume`: `windows_verification` is `{head_sha == headRefOid, status == "deferred"}`, deferral age <= `PR_SHEPHERD_DEFER_MAX_HOURS`, current time >= `prs/<key>.json:probe_mismatch_until`, AND `PR_SHEPHERD_LARKLANDIA_PROBE_CMD` exits `0`.
      - `pending_handoff`: `pending_transition` is non-null with a missing `handoff_thread_id`, or `preflight_handoff_sha == headRefOid` with `prs/<key>.json:handoff_thread_id` still `null`.
    - Compute `fingerprint = sha256(canonical_json(headRefOid, labels, mergeStateStatus, bot_states, latest_bot_comment_id, non_quorum_check_conclusions, windows_probe_online, sorted_triggers, deferral_expired, pending_transition_kind))`.
    - Evaluate dispatch eligibility for each unlocked PR with non-empty `triggers` (up to `PR_SHEPHERD_MAX_PRS_PER_TICK=3`):
@@ -533,7 +533,7 @@ Add deterministic Bash tests using stubbed `gh`, `git`, `curl`, and probe binari
 - Bot-authored PR checks: reject bot-authored PR when a bot (not `thelarklan`) applied `bot-shepherd`; trigger deterministic `awaiting_owner_approval` handoff (`needs-human` + `handoff_only`) once both peer bots approve and checks pass.
 - `controller-*` Windows verification lifecycle: clean `controller-*` PR with no other trigger dispatches `windows_needed`; pushing a new `headRefOid` after an earlier `pass` dispatches `windows_needed` again; offline `> 48h` (including unset probe or probe returning online after expiry) changes `fingerprint` and dispatches `windows_deferred_expired` without `windows_resume`; repeated `pending`/`failure` status checks skip redundant status POSTs when the latest `shepherd/windows-verify` status already matches; `autoMergeRequest` active while `windows_verification` is `deferred` publishes `shepherd/windows-verify` `pending`, holds bot-thread resolution, skips `shepherd-ready`, and escalates when `shepherd/windows-verify` is not required.
 - Fingerprint deduplication and retries: identical completed state does not re-dispatch; new same-head bot comment changes `fingerprint` and `replayKey`; HTTP 200 delivery without tick completion past 35m increments `retry_epoch` and re-dispatches with a new `replayKey` (stopping after `PR_SHEPHERD_MAX_DELIVERY_RETRIES`); zero-action tick (`no_progress_count == 1`) past 15m increments `retry_epoch` and dispatches the second tick.
-- Skip cases: drafts, repositories outside `thelarklanlabs/*` (tested with `thelarklan/*`), fork-head PRs, untrusted authors, `needs-human` PRs (after checking re-entry and owner-approval first), unchanged `shepherd-ready`, active locks, and offline `home-oven` within 48h.
+- Skip cases: drafts, repositories outside `thelarklanlabs/*` (tested with `thelarklan/*`), fork-head PRs, untrusted authors, `needs-human` PRs (after checking re-entry and owner-approval first), unchanged `shepherd-ready`, active locks, and offline `larklandia` within 48h.
 - Stale lock reclamation (`> 45 min`), `needs-human` removal reset, stale `shepherd-ready` removal on head change, and closed/merged/opt-out worktree reaping preserving `feedback-log.jsonl` (skipping locked PRs).
 - Mode `600`/`400` config enforcement (rejecting `644`) and byte-exact HMAC signing without secrets in `argv`.
 - Unset probe handling, daily tick cap (`state=RATE_LIMITED`), `>= 1000` search ceiling fail-closed, malformed state handling, and webhook failure (nonzero exit, no status write).
@@ -542,22 +542,22 @@ Add deterministic Bash tests using stubbed `gh`, `git`, `curl`, and probe binari
 
 Implement and test OS-enforced credential-free checkout verification on both hosts:
 
-- **`bin/pr-shepherd-verify` (Create, mode `0755`):** Linux sandboxed verification runner invoked by the shepherd on `Garage-Oven` with `$repo_dir` resolved to the shepherd clone (`~/.local/share/pr-shepherd/repo`).
+- **`bin/pr-shepherd-verify` (Create, mode `0755`):** Linux sandboxed verification runner invoked by the shepherd on `Botlandia` with `$repo_dir` resolved to the shepherd clone (`~/.local/share/pr-shepherd/repo`).
   1. Run `sudo -n /usr/local/libexec/pr-review-sandbox-check` and fail closed (exit nonzero without executing any repo code) if the sandbox user, sudoers, storage, or `nftables` loopback-only egress rules are missing or invalid.
   2. Snapshot the full working tree (staged, unstaged, and untracked non-ignored files) without mutating the worktree's real `HEAD`, index, or branches: copy the worktree index into a temporary `GIT_INDEX_FILE`, run `git add -A`, `git write-tree`, and `git commit-tree` with `HEAD` as parent to obtain `$snapshot_sha`.
      Create temporary refs `refs/pr-review/bases/<num>` (pointing to the PR base commit) and `refs/pr-review/heads/<num>` (pointing to `$snapshot_sha`), create `$item_dir` under `/var/tmp/pr-review-sandbox/sandbox.*` with `chmod 2770`, write `$bundle` (`git bundle create "$bundle" refs/pr-review/bases/<num> refs/pr-review/heads/<num>`) with `chgrp pr-review-sandbox "$bundle"` and `chmod 0640 "$bundle"`, and delete the temporary refs, temporary index, and `$bundle` via an `EXIT` trap (removing the refs immediately after bundle creation).
      Prepare the disposable checkout via `sudo -n -u pr-review-sandbox -- "$repo_dir/bin/pr-review-sandbox-run" --prepare "$item_dir" --bundle "$bundle" --number "$num" --head "$snapshot_sha"`, then remove `$bundle`.
   3. Execute the repository's verification command strictly as `pr-review-sandbox` via `sudo -n -u pr-review-sandbox -- "$repo_dir/bin/pr-review-sandbox-run"` (using the exact absolute path granted by `scripts/setup-sandbox.sh`) with `--chdir "$item_dir/repo"` and scrubbed environment (`PATH`, ephemeral `HOME=$item_dir/home`, `TMPDIR=$item_dir/tmp`, `LC_ALL=C`; zero `GH_TOKEN`, `GITHUB_TOKEN`, or `PR_SHEPHERD_*` secrets).
   4. On exit (or timeout), terminate all `pr-review-sandbox` processes via `sudo -n /usr/bin/pkill -9 -u pr-review-sandbox`, remove sandbox-owned directories via `sudo -n -u pr-review-sandbox -- "$repo_dir/bin/pr-review-sandbox-run" --cleanup "$item_dir"`, remove `$item_dir` (`rm -rf -- "$item_dir"`), and return the verification exit status.
-- **`scripts/windows-verify-sandbox.ps1` (Create, mode `0644`):** Windows sandboxed verification runner invoked on `home-oven` for `controller-*` repositories.
+- **`scripts/windows-verify-sandbox.ps1` (Create, mode `0644`):** Windows sandboxed verification runner invoked on `larklandia` for `controller-*` repositories.
   1. Verify the dedicated standard local Windows account `pr-shepherd-sandbox` exists, is not in Administrators, has explicit deny/no-access NTFS permissions on `$env:USERPROFILE` (`C:\Users\thela`), and has an active outbound Windows Firewall block rule; fail closed (exit nonzero without executing checkout code) if any isolation check fails.
   2. Fetch the exact pinned `head_sha` into a detached read/execute staging directory `C:\ProgramData\pr-shepherd-sandbox\runs\<id>\repo` and create a writable per-run scratch subdirectory `C:\ProgramData\pr-shepherd-sandbox\runs\<id>\tmp` for `pr-shepherd-sandbox`.
   3. Execute the repo's mapped `controller-*` Python test command strictly as `pr-shepherd-sandbox` with scrubbed environment (`TEMP` and `TMP` pointed to `...\runs\<id>\tmp`, `PYTHONDONTWRITEBYTECODE=1`, zero `GH_TOKEN`/user profile secrets) and read-only NTFS access to `C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\`.
   4. Remove the entire `C:\ProgramData\pr-shepherd-sandbox\runs\<id>` directory on exit and emit structured JSON `{head_sha, status, exit_code, summary}` to stdout.
-     Perform zero GitHub API calls or Git pushes on `home-oven`; `Garage-Oven` publishes `shepherd/windows-verify`.
+     Perform zero GitHub API calls or Git pushes on `larklandia`; `Botlandia` publishes `shepherd/windows-verify`.
 - **`test/pr_shepherd_verify_test.sh` and `scripts/test-windows-verify-sandbox.ps1` (Create):**
   - Linux isolation test (`test/pr_shepherd_verify_test.sh`, run by `scripts/verify.sh`): verifies `bin/pr-shepherd-verify` fails closed when `pr-review-sandbox-check` fails, snapshots uncommitted working-tree edits and untracked files without mutating `HEAD` or the real index (proving a failing uncommitted edit fails verification even when `HEAD` passes), invokes absolute `"$repo_dir/bin/pr-review-sandbox-run"` for `--prepare`, exec, and `--cleanup` without `GH_TOKEN`/`GITHUB_TOKEN`/`PR_SHEPHERD_WEBHOOK_SECRET`, cleans up temporary refs and `$item_dir`, and (on a provisioned host via live smoke test) proves a test script inside the checkout runs as `pr-review-sandbox`, cannot read `~/.config/gh/hosts.yml`, `~/.ssh`, or `~/.config/pr-shepherd/shepherd.env`, and cannot connect to external hosts.
-  - Windows isolation test (`scripts/test-windows-verify-sandbox.ps1`, syntax-checked via `pwsh` in `scripts/verify.sh` when `pwsh` is present and executed live on `home-oven` in Phase 5): verifies a test payload running under `pr-shepherd-sandbox` fails closed when firewall/ACL checks fail, cannot read `C:\Users\thela\.config\gh\hosts.yml` or `C:\Users\thela\.ssh`, cannot reach external hosts, can write to its per-run `tmp` directory, and succeeds reading the WoW AddOns folder read-only.
+  - Windows isolation test (`scripts/test-windows-verify-sandbox.ps1`, syntax-checked via `pwsh` in `scripts/verify.sh` when `pwsh` is present and executed live on `larklandia` in Phase 5): verifies a test payload running under `pr-shepherd-sandbox` fails closed when firewall/ACL checks fail, cannot read `C:\Users\thela\.config\gh\hosts.yml` or `C:\Users\thela\.ssh`, cannot reach external hosts, can write to its per-run `tmp` directory, and succeeds reading the WoW AddOns folder read-only.
 
 ### Phase 2: Role Installer, Updater, and Health Checks (`thelarklanlabs/pr-review`)
 
@@ -572,7 +572,7 @@ Extend `--role` validation to accept `shepherd` alongside `codex`, `claude`, `ge
 
 #### 7. `bin/pr-review-update` (Modify)
 
-- Add `shepherd` to the allowed `PR_REVIEW_ROLE` case list so hourly updates verify and fast-forward the `pr-review` clone on `Garage-Oven`.
+- Add `shepherd` to the allowed `PR_REVIEW_ROLE` case list so hourly updates verify and fast-forward the `pr-review` clone on `Botlandia`.
 - When `role == shepherd` and no explicit override is set, default `source_dir` to `$HOME/.local/share/pr-shepherd/repo` and `lock_files` to `$HOME/.cache/pr-shepherd/preflight.lock`.
 - Add `"${!PR_SHEPHERD_@}"` to the candidate verification environment-scrub loop (`bin/pr-review-update:161`).
 
@@ -590,8 +590,8 @@ Add `--role shepherd` support and crontab auto-detection for `PR_REVIEW_ROLE=she
 
 #### 9. `scripts/check-hosts.sh` (Modify)
 
-- Map the default SSH host for role `shepherd` to `garage-t3` (keeping `services`, `codex`, `claude`, and `gemini` mapped to `garage-pr-<role>`).
-- Keep `shepherd` out of the default target list until `Garage-Oven` deploys it.
+- Map the default SSH host for role `shepherd` to `bot-t3` (keeping `services`, `codex`, `claude`, and `gemini` mapped to `bot-pr-<role>`).
+- Keep `shepherd` out of the default target list until `Botlandia` deploys it.
 - Accept `shepherd` as an explicit target argument (`bash scripts/check-hosts.sh shepherd`).
 
 #### 10. `test/install_test.sh`, `test/pr_review_update_test.sh`, `test/pr_review_health_test.sh` (Modify)
@@ -630,17 +630,17 @@ Create three byte-identical skill files implementing the per-PR shepherd contrac
   - `thelarklanlabs/controller-quests` -> `python tests\test_quests.py`
   - `thelarklanlabs/controller-yb` -> `python tests\test_controller_yb.py --deployed`
   Push commits before delegating.
-  Check `t3_environment_links` for `home-oven` (`44e700a2-4a8f-4907-a0c9-a34695d9770c`).
-  If reachable, delegate (`role: test`) invoking `scripts/windows-verify-sandbox.ps1` pinned to exact `head_sha` (running the test strictly as unprivileged Windows user `pr-shepherd-sandbox` with zero GitHub writes on `home-oven`), then have `Garage-Oven` publish exact-head commit status `shepherd/windows-verify` (`success` or `failure`) and record `windows_verification: {head_sha, status: "pass"|"fail", updated_at}` in `prs/<key>.json`.
+  Check `t3_environment_links` for `larklandia` (`44e700a2-4a8f-4907-a0c9-a34695d9770c`).
+  If reachable, delegate (`role: test`) invoking `scripts/windows-verify-sandbox.ps1` pinned to exact `head_sha` (running the test strictly as unprivileged Windows user `pr-shepherd-sandbox` with zero GitHub writes on `larklandia`), then have `Botlandia` publish exact-head commit status `shepherd/windows-verify` (`success` or `failure`) and record `windows_verification: {head_sha, status: "pass"|"fail", updated_at}` in `prs/<key>.json`.
   If `scripts/windows-verify-sandbox.ps1` fails its isolation pre-check, fail closed and escalate to `needs-human`.
-  If `home-oven` is offline, have `Garage-Oven` publish `shepherd/windows-verify` (`pending`), record `{head_sha, status: "deferred", deferred_since}` and (if preflight reported online) `probe_mismatch_until = now + 30m` in `prs/<key>.json` without incrementing `round_count`; escalate if deferred > 48 hours.
+  If `larklandia` is offline, have `Botlandia` publish `shepherd/windows-verify` (`pending`), record `{head_sha, status: "deferred", deferred_since}` and (if preflight reported online) `probe_mismatch_until = now + 30m` in `prs/<key>.json` without incrementing `round_count`; escalate if deferred > 48 hours.
 - **Circuit breakers and handoff:** Record `last_tick_at`, `last_tick_fingerprint`, and `last_tick_result` in `prs/<key>.json` before releasing the lock.
   Increment `round_count` by 1 per tick that pushes fix commits or posts pushback replies.
   Increment `no_progress_count` on ticks that take zero action on the same `(head_sha, condition)`; escalate at `no_progress_count >= 2`.
   After `round_count == 3`, wait until round-3 checks and bot reviews settle.
   Escalate only if settled checks fail or bots still request changes.
   On escalation or `pending_handoff` (`handoff_only`), write `pending_transition` to `prs/<key>.json`, apply `needs-human`, and post a `🤖 [pr-shepherd]` summary.
-  Launch one `Garage-Oven` T3 handoff thread via `t3_thread_launch` linked to the PR, record `handoff_thread_id`, and clear `pending_transition`.
+  Launch one `Botlandia` T3 handoff thread via `t3_thread_launch` linked to the PR, record `handoff_thread_id`, and clear `pending_transition`.
 
 #### 12. `scripts/verify.sh` (Modify)
 
@@ -658,11 +658,11 @@ Add `bin/pr-shepherd-preflight`, `bin/pr-shepherd-verify`, `scripts/windows-veri
 
 #### 14. `README.md` (Modify)
 
-Document the `shepherd` role alongside `services`, `codex`, `claude`, and `gemini`, including its `Garage-Oven` (`CT 102`) target and health check rows.
+Document the `shepherd` role alongside `services`, `codex`, `claude`, and `gemini`, including its `Botlandia` (`CT 102`) target and health check rows.
 
 #### 15. `docs/pr-shepherd.md` (Create)
 
-Write the `Garage-Oven` and `home-oven` setup and operations runbook covering the role-owned clone path, `setup-sandbox.sh --bot-user thelarklan --repo-dir ~/.local/share/pr-shepherd/repo` provisioning on `Garage-Oven`, `pr-shepherd-sandbox` Windows account/ACL/firewall provisioning on `home-oven`, T3 webhook setup, and secret generation (`openssl rand -hex 32`).
+Write the `Botlandia` and `larklandia` setup and operations runbook covering the role-owned clone path, `setup-sandbox.sh --bot-user thelarklan --repo-dir ~/.local/share/pr-shepherd/repo` provisioning on `Botlandia`, `pr-shepherd-sandbox` Windows account/ACL/firewall provisioning on `larklandia`, T3 webhook setup, and secret generation (`openssl rand -hex 32`).
 Include secret rotation steps, `--dry-run` testing, `install.sh --role shepherd`, isolation boundary checks, and `feedback-log.jsonl` inspection.
 
 ### Phase 4: Companion Policy and Windows CI (`thelarklanlabs/larkstack`)
@@ -681,15 +681,15 @@ Add a `windows-latest` job running PowerShell syntax and sandbox checks for `scr
 
 #### 18. `projects-root/PROJECTS.md` (Modify)
 
-Update the `garage-t3` (`CT 102`) row to note that `Garage-Oven` also hosts the `pr-review` `shepherd` role.
-After Phase 4 merges to `main`, run `scripts/install.sh` on `Garage-Oven` (and `scripts/install.ps1` on Windows) so `Garage-Oven` receives the updated `LIFECYCLE.md` and `PROJECTS.md`.
+Update the `bot-t3` (`CT 102`) row to note that `Botlandia` also hosts the `pr-review` `shepherd` role.
+After Phase 4 merges to `main`, run `scripts/install.sh` on `Botlandia` (and `scripts/install.ps1` on Windows) so `Botlandia` receives the updated `LIFECYCLE.md` and `PROJECTS.md`.
 
-### Phase 5: `Garage-Oven` Deployment and Live Smoke Test
+### Phase 5: `Botlandia` Deployment and Live Smoke Test
 
-1. On `Garage-Oven` (`CT 102`), clone `thelarklanlabs/pr-review` to `~/.local/share/pr-shepherd/repo` (after Phases 1–4 merge) and pull + run `scripts/install.sh` on `~/projects/repos/larkstack`.
+1. On `Botlandia` (`CT 102`), clone `thelarklanlabs/pr-review` to `~/.local/share/pr-shepherd/repo` (after Phases 1–4 merge) and pull + run `scripts/install.sh` on `~/projects/repos/larkstack`.
    Provision the Linux test sandbox with `sudo bash ~/.local/share/pr-shepherd/repo/scripts/setup-sandbox.sh --bot-user thelarklan --repo-dir /home/thelarklan/.local/share/pr-shepherd/repo`, ensure `/home/thelarklan/.local/share/pr-shepherd/repo` is traversable by `pr-review-sandbox` (`chmod 0751 /home/thelarklan`) while enforcing mode `0700` on private and sibling directories (`~/.config`, `~/.ssh`, `~/.cache`, `~/.local/state`, `~/.local/share/pr-shepherd/repos`, and `~/projects`), verify `sudo -n /usr/local/libexec/pr-review-sandbox-check` passes, and run the Linux isolation smoke test confirming `pr-review-sandbox` cannot read `~/.config/gh/hosts.yml`, `~/.ssh`, `~/.config/pr-shepherd/shepherd.env`, `~/.local/share/pr-shepherd/repos`, or `~/projects`.
-   On `home-oven`, provision the unprivileged `pr-shepherd-sandbox` local Windows account, restricted NTFS ACLs, and outbound firewall block, and run `scripts/test-windows-verify-sandbox.ps1` to confirm credential and egress isolation.
-2. Create one reusable top-level T3 thread named `PR Shepherd` on `Garage-Oven` (`workspace: ~/projects`, `providerInstanceId: "antigravity"`, `model: "gemini-4-neon"`, `thought_level: "high"`).
+   On `larklandia`, provision the unprivileged `pr-shepherd-sandbox` local Windows account, restricted NTFS ACLs, and outbound firewall block, and run `scripts/test-windows-verify-sandbox.ps1` to confirm credential and egress isolation.
+2. Create one reusable top-level T3 thread named `PR Shepherd` on `Botlandia` (`workspace: ~/projects`, `providerInstanceId: "antigravity"`, `model: "gemini-4-neon"`, `thought_level: "high"`).
 3. Register the `schedule_task` webhook bound to that thread (`bindToCurrentThread: true`, `freshSession: true`, `sendMode: "queue"`, `signature: {header: "X-PR-Shepherd-Signature", encoding: "hex", prefix: "sha256="}`, `dedupe: {replayKey: "{{body.replayKey}}", coalesceKey: "{{body.coalesceKey}}", coalesceWindowSeconds: 120}`, `maxDeliveryAgeMinutes: 30`) with exact prompt:
 
    ```text
@@ -699,7 +699,7 @@ After Phase 4 merges to `main`, run `scripts/install.sh` on `Garage-Oven` (and `
    ```
 
 4. Generate a secret with `openssl rand -hex 32` and store it in the T3 webhook signature config.
-   Write the same secret, `PR_SHEPHERD_WEBHOOK_URL`, and `PR_SHEPHERD_HOME_OVEN_PROBE_CMD` to mode-`600` `~/.config/pr-shepherd/shepherd.env`.
+   Write the same secret, `PR_SHEPHERD_WEBHOOK_URL`, and `PR_SHEPHERD_LARKLANDIA_PROBE_CMD` to mode-`600` `~/.config/pr-shepherd/shepherd.env`.
 5. Run `bash scripts/verify.sh`, `bin/pr-shepherd-preflight --dry-run`, and `bash install.sh --role shepherd` from `~/.local/share/pr-shepherd/repo`.
 6. Run one initial `bin/pr-shepherd-preflight` and one `PR_REVIEW_ROLE=shepherd bin/pr-review-update` to create first-run logs.
    Confirm `bin/pr-review-health --role shepherd` exits `0` with all `OK`.
@@ -707,7 +707,7 @@ After Phase 4 merges to `main`, run `scripts/install.sh` on `Garage-Oven` (and `
    - Confirm idle poll (`triggered=0` in `preflight.status`, no new run in `PR Shepherd` thread).
    - Confirm `bot-shepherd` triggers deterministic `bot-review` add, bot review, and one fix or pushback cycle.
      Confirm bot approval triggers deterministic bot-thread resolution and `shepherd-ready` with zero T3 handoff threads and zero unresolved threads.
-   - Confirm escalation (`needs-human` + one `Garage-Oven` T3 handoff thread) and `needs-human` removal reset.
+   - Confirm escalation (`needs-human` + one `Botlandia` T3 handoff thread) and `needs-human` removal reset.
    - Confirm closing the PR removes its worktree under `~/projects/efforts/pr-shepherd/` while keeping `feedback-log.jsonl`.
 
 ### Verification Plan
@@ -715,24 +715,24 @@ After Phase 4 merges to `main`, run `scripts/install.sh` on `Garage-Oven` (and `
 - **Primary repo CI and unit tests (`thelarklanlabs/pr-review`, run in Linux or WSL):**
   - Command: `bash scripts/verify.sh`
   - Expected: Exit `0`; `shellcheck` passes; zero CRLF files; identical skill copies for `pr-review`, `pr-code-review`, and `pr-shepherd`; all `test/*.sh` suites pass including `test/pr_shepherd_preflight_test.sh` and `test/pr_shepherd_verify_test.sh`.
-- **Host isolation boundary verification (`Garage-Oven` Linux and `home-oven` Windows):**
-  - Linux command: `sudo -n /usr/local/libexec/pr-review-sandbox-check` and live `bin/pr-shepherd-verify` isolation test on `Garage-Oven` with a test payload attempting to read `~/.config/gh/hosts.yml`, `~/.ssh`, and `~/.config/pr-shepherd/shepherd.env` and open an external TCP socket.
-  - Windows command: `pwsh -NoProfile -File scripts/test-windows-verify-sandbox.ps1` on `home-oven`.
+- **Host isolation boundary verification (`Botlandia` Linux and `larklandia` Windows):**
+  - Linux command: `sudo -n /usr/local/libexec/pr-review-sandbox-check` and live `bin/pr-shepherd-verify` isolation test on `Botlandia` with a test payload attempting to read `~/.config/gh/hosts.yml`, `~/.ssh`, and `~/.config/pr-shepherd/shepherd.env` and open an external TCP socket.
+  - Windows command: `pwsh -NoProfile -File scripts/test-windows-verify-sandbox.ps1` on `larklandia`.
   - Expected: Both runners execute checkout payloads strictly under their unprivileged sandbox accounts, block credential reads and external egress, fail closed if sandbox prerequisites break, and perform zero GitHub writes from the test runner.
 - **Companion repo validation (`thelarklanlabs/larkstack`):**
   - Command: `python3 scripts/check.py` and `bash scripts/test_install.sh` (plus `windows-latest` CI check on PR).
   - Expected: Exit `0` for both commands and passing `windows-latest` GitHub Actions job.
-- **Host health check (run from an authenticated `gh` host targeting `Garage-Oven`):**
+- **Host health check (run from an authenticated `gh` host targeting `Botlandia`):**
   - Command: `bash scripts/check-hosts.sh shepherd`
   - Expected: Exit `0` (assuming zero open `[bot-health]` issues); `clone`, `crontab`, `updater`, `github`, `config`, and `preflight` all report `OK`.
-- **Zero-LLM idle verification (`Garage-Oven`):**
+- **Zero-LLM idle verification (`Botlandia`):**
   - Input: Run `bin/pr-shepherd-preflight` with zero actionable `bot-shepherd` PRs.
   - Expected: Exit `0`; `preflight.status` records `state=OK` and `triggered=0`; `preflight.log` logs zero webhook POSTs; `PR Shepherd` T3 thread run count does not increase.
-- **End-to-end live verification (`Garage-Oven`):**
+- **End-to-end live verification (`Botlandia`):**
   - Input: Controlled test PRs in `thelarklanlabs/pr-review` (plus one `controller-*` offline-to-online deferral test).
   - Expected:
     - `bot-review` is added without an LLM run, and all shepherd replies carry `🤖 [pr-shepherd]`.
     - Approved bot threads resolve automatically so GitHub reports zero blocking unresolved threads, and the PR receives `shepherd-ready` with zero new T3 threads.
-    - The escalation test applies `needs-human` and opens one `Garage-Oven` handoff thread.
+    - The escalation test applies `needs-human` and opens one `Botlandia` handoff thread.
     - The offline-to-online `controller-*` test clears its deferral without incrementing `round_count`.
     - Closing the PR removes its worktree under `~/projects/efforts/pr-shepherd/` while preserving `feedback-log.jsonl`.

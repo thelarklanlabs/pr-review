@@ -17,12 +17,12 @@ This public repository owns the automated pull-request review bots and the `bot-
 - `bin/pr-review-cron`: Runs `bin/pr-watch`, invokes Codex, Claude, or Antigravity, confirms review submission, and emits health alerts.
 - `bin/pr-review-update`: Verifies `origin/main` in a temporary export, then fast-forwards the role clone and updates the role crontab.
 - `bin/pr-review-health`: Reports the health of one host role. `scripts/check-hosts.sh` runs it on each host.
-- `bin/pr-shepherd-preflight`: Runs 5-minute zero-LLM preflight, deterministic actions, worktree reaping, and direct per-PR T3 thread dispatch on `Garage-Oven`.
+- `bin/pr-shepherd-preflight`: Runs 5-minute zero-LLM preflight, deterministic actions, worktree reaping, and direct per-PR T3 thread dispatch on `Botlandia`.
 - `bin/pr-shepherd-verify`: Runs Linux PR checkout verification inside `pr-review-sandbox` via `bin/pr-review-sandbox-run` with a working-tree snapshot.
 - `lib/pr-common.sh`: Shared read-only helpers for `gh` timeouts, mode `600`/`400` checks, `$HOME` expansion, and paginated review-thread GraphQL.
 - `scripts/windows-verify-sandbox.ps1`: Runs `controller-*` Windows addon tests under unprivileged local user `pr-shepherd-sandbox` with zero GitHub writes.
 - `hosts/*.env` and `install.sh`: Configure non-colliding schedules per host role (`codex`, `claude`, `gemini`, `services`, `shepherd`).
-- `hosts/shepherd.env`: Non-secret defaults for the `shepherd` host role on `Garage-Oven`.
+- `hosts/shepherd.env`: Non-secret defaults for the `shepherd` host role on `Botlandia`.
 - `docs/review-quorum.md`: Runbook for the GitHub App deployment on `services`.
 - `docs/recreate.md`: Rebuild the App, the rulesets, and every host from this repository.
 - `github/app-manifest.json` and `scripts/create-app.sh`: Create the GitHub App and its private config.

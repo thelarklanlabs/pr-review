@@ -57,7 +57,7 @@ load_env_defaults() {
 # Track private-config keys supplied by caller environment so shepherd.env can
 # override hosts/shepherd.env defaults without clobbering explicit caller env.
 declare -A caller_env_keys=()
-for _k in PR_SHEPHERD_HOME_OVEN_PROBE_CMD PR_SHEPHERD_T3_PROJECT PR_SHEPHERD_T3_PROVIDER PR_SHEPHERD_T3_MODEL PR_SHEPHERD_T3_OPTION; do
+for _k in PR_SHEPHERD_LARKLANDIA_PROBE_CMD PR_SHEPHERD_HOME_OVEN_PROBE_CMD PR_SHEPHERD_T3_PROJECT PR_SHEPHERD_T3_PROVIDER PR_SHEPHERD_T3_MODEL PR_SHEPHERD_T3_OPTION; do
     if [[ -n "${!_k+x}" ]]; then
         caller_env_keys["$_k"]=1
     fi
@@ -78,7 +78,7 @@ load_private_config() {
                 val="${BASH_REMATCH[1]}"
             fi
             case "$key" in
-                PR_SHEPHERD_HOME_OVEN_PROBE_CMD | PR_SHEPHERD_T3_PROJECT | PR_SHEPHERD_T3_PROVIDER | PR_SHEPHERD_T3_MODEL | PR_SHEPHERD_T3_OPTION)
+                PR_SHEPHERD_LARKLANDIA_PROBE_CMD | PR_SHEPHERD_HOME_OVEN_PROBE_CMD | PR_SHEPHERD_T3_PROJECT | PR_SHEPHERD_T3_PROVIDER | PR_SHEPHERD_T3_MODEL | PR_SHEPHERD_T3_OPTION)
                     if [[ -z "${caller_env_keys[$key]:-}" ]]; then
                         printf -v "$key" '%s' "$val"
                     fi
@@ -217,7 +217,7 @@ if ! _pr_common_check_mode "$PR_SHEPHERD_CONFIG_FILE"; then
     fail_closed "invalid private config file: $PR_SHEPHERD_CONFIG_FILE"
 fi
 load_private_config "$PR_SHEPHERD_CONFIG_FILE"
-PR_SHEPHERD_HOME_OVEN_PROBE_CMD="${PR_SHEPHERD_HOME_OVEN_PROBE_CMD:-}"
+PR_SHEPHERD_LARKLANDIA_PROBE_CMD="${PR_SHEPHERD_LARKLANDIA_PROBE_CMD:-${PR_SHEPHERD_HOME_OVEN_PROBE_CMD:-}}"
 PR_SHEPHERD_T3_PROJECT=$(_pr_common_expand_home "${PR_SHEPHERD_T3_PROJECT-\$HOME/projects}")
 PR_SHEPHERD_T3_PROVIDER="${PR_SHEPHERD_T3_PROVIDER-antigravity}"
 PR_SHEPHERD_T3_MODEL="${PR_SHEPHERD_T3_MODEL-gemini-4-neon}"
@@ -551,17 +551,17 @@ resolve_review_thread() {
 
 probe_ran=0
 probe_online="false"
-probe_home_oven() {
+probe_larklandia() {
     if (( probe_ran == 1 )); then
         return 0
     fi
     probe_ran=1
-    if [[ -z "$PR_SHEPHERD_HOME_OVEN_PROBE_CMD" ]]; then
-        printf 'pr-shepherd-preflight: warning: PR_SHEPHERD_HOME_OVEN_PROBE_CMD is unset; deferred Windows checks stay deferred\n' >&2
+    if [[ -z "$PR_SHEPHERD_LARKLANDIA_PROBE_CMD" ]]; then
+        printf 'pr-shepherd-preflight: warning: PR_SHEPHERD_LARKLANDIA_PROBE_CMD is unset; deferred Windows checks stay deferred\n' >&2
         probe_online="false"
         return 0
     fi
-    if timeout --kill-after=5s 15s bash -c "$PR_SHEPHERD_HOME_OVEN_PROBE_CMD" </dev/null >/dev/null 2>&1; then
+    if timeout --kill-after=5s 15s bash -c "$PR_SHEPHERD_LARKLANDIA_PROBE_CMD" </dev/null >/dev/null 2>&1; then
         probe_online="true"
     else
         probe_online="false"
@@ -905,10 +905,10 @@ PY
     if (( is_controller == 1 )) && [[ "$win_passed" != "true" ]]; then
         hold_thread_resolution=1
         target_win_state="pending"
-        target_win_desc="Waiting for exact-head Windows verification on home-oven"
+        target_win_desc="Waiting for exact-head Windows verification on larklandia"
         if [[ "$(jq -r '.win_ver.head_sha // ""' "$eval_file")" == "$head_sha" && "$(jq -r '.win_ver.status // ""' "$eval_file")" == "fail" ]]; then
             target_win_state="failure"
-            target_win_desc="Windows verification failed on home-oven for this head"
+            target_win_desc="Windows verification failed on larklandia for this head"
         fi
         if [[ "$latest_win_status" != "$target_win_state" ]]; then
             if (( dry_run == 1 )); then
@@ -1098,7 +1098,7 @@ PY
     fi
 
     # Step 7: Classify LLM triggers, compute fingerprint, and evaluate dispatch eligibility.
-    # Only run home-oven probe when a controller-* PR has an active non-expired deferral.
+    # Only run larklandia probe when a controller-* PR has an active non-expired deferral.
     win_probe_val="false"
     if (( is_controller == 1 )); then
         needs_probe=$(python3 - "$eval_file" "$run_now_epoch" "$PR_SHEPHERD_DEFER_MAX_HOURS" <<'PY'
@@ -1127,7 +1127,7 @@ else:
 PY
 )
         if [[ "$needs_probe" == "1" ]]; then
-            probe_home_oven
+            probe_larklandia
             win_probe_val="$probe_online"
         fi
     fi

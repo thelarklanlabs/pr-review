@@ -9,7 +9,7 @@ outbound Windows Firewall block rule), executes the deterministic Python test co
 with a writable per-run tmp directory and PYTHONDONTWRITEBYTECODE=1, removes the run directory, and emits
 structured JSON {head_sha, status, exit_code, summary} on stdout.
 
-Performs zero GitHub API calls or Git pushes; Garage-Oven publishes shepherd/windows-verify.
+Performs zero GitHub API calls or Git pushes; Botlandia publishes shepherd/windows-verify.
 #>
 [CmdletBinding()]
 param(
